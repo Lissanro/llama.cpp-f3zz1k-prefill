@@ -358,8 +358,14 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         arg_count             = 0;
         args_buffer.clear();
         closing_quote_pending = false;
-        raw_start             = node.start;
-        raw_end               = node.start;
+        // The section opener (e.g. '<minimax:tool_call>') belongs to the first
+        // tool call in the section. Grab it here, before the call is committed to
+        // result.tool_calls, so the raw span keeps a stable prefix across the
+        // whole parse of this call (required by the streaming diff).
+        current_tool_has_section = has_section_start;
+        has_section_start        = false;
+        raw_start                = node.start;
+        raw_end                  = node.start;
     }
 
     // Track the exact span of the current tool call in the input text.
@@ -374,7 +380,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         }
         // Update the running raw text for streaming diffs.
         std::string prefix;
-        if (has_section_start && result.tool_calls.empty()) {
+        if (current_tool_has_section) {
             prefix += section_start_raw;
         }
         prefix += per_call_start_raw;

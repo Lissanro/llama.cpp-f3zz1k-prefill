@@ -31,6 +31,7 @@ class common_chat_peg_mapper {
       size_t                               raw_end   = 0;     // End position of current tool call in input
       std::string                          section_start_raw; // Raw text of section start marker
       bool                                 has_section_start = false;
+      bool                                 current_tool_has_section = false; // Current tool call carries the section opener in its raw span
       std::string                          per_call_start_raw; // Raw text of per-call start marker
 
       // Returns a reference to the active argument destination string.
