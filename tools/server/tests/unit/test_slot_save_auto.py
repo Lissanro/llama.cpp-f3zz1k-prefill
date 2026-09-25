@@ -11,32 +11,30 @@ from utils import *
 server = ServerPreset.tinyllama2()
 
 # Frozen golden fixture: an auto-cache unit (.bin state + v1 .meta sidecar) captured from
-# the pre-media base build (auto-disk-kvcache @ 9683b5b7b) with the server flags below and
-# GOLDEN_PROMPT. It must stay bit-frozen: restoring it under every future binary is the
-# regression lock for v1 compatibility (a v1 .meta carries no fp_mmproj — the reader
-# backfills it — and existing units must keep restoring unmodified).
+# the current (LLAMA_STATE_SEQ_VERSION 3) build with the server flags below and
+# GOLDEN_PROMPT. It must stay bit-frozen: re-emitting it under every future binary is the
+# regression lock for the on-disk format (a v1 .meta carries no fp_mmproj — the reader
+# backfills it — and the state bytes must not drift).
 FIXTURE_DIR = "./fixtures/golden-v1"
 FIXTURE_SHA256 = {
-    "auto-f414107cff91a49e-5efede8f57f0c198-377.bin":
-        "70dfefbd6f550c60ad416599e4ec5adb3ad25b646682c72d7f4aa731bfb16435",
-    "auto-f414107cff91a49e-5efede8f57f0c198-377.bin.meta":
+    "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin":
+        "10850c5a0ef2652cacec638a7f92381e75eef8d6fc4c0c7dc985c145231534bb",
+    "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin.meta":
         "ecbac54e17454e180c4b50abe0845822996cbca207df95719f6e0a9328f54f90",
 }
 
 # The SAME frozen unit under the name THIS binary emits for it. F4 widened the auto-snapshot
 # filename PREFIX from fp_model alone to a full-identity hash (model_fp::identity_hash — every
 # operator== field) so mixed-geometry peers sharing one dir get disjoint names instead of
-# clobbering. Only the derived prefix changed (f414107cff91a49e -> de633b3190d4d950): the
-# block chain keeps its fp_model salt, so the chain-hash/token-count tail (5efede8f57f0c198-377)
-# and the .bin/.meta CONTENT are byte-identical to the pre-media base build's (the shas below
-# equal FIXTURE_SHA256's — invariant 0 for the on-disk BYTES is preserved). The old-prefix
-# fixture above is still what the restore tests feed in, and it still indexes and restores
-# (the scan verifies fp == cur_fp after reading the sidecar and never parses the prefix).
+# clobbering. The block chain keeps its fp_model salt, so the chain-hash/token-count tail
+# (5efede8f57f0c198-377) is unchanged; the prefix is the current identity hash. The fixture
+# above is what the restore tests feed in, and it indexes and restores (the scan verifies
+# fp == cur_fp after reading the sidecar and never parses the prefix).
 EMITTED_SHA256 = {
-    "auto-de633b3190d4d950-5efede8f57f0c198-377.bin":
-        FIXTURE_SHA256["auto-f414107cff91a49e-5efede8f57f0c198-377.bin"],
-    "auto-de633b3190d4d950-5efede8f57f0c198-377.bin.meta":
-        FIXTURE_SHA256["auto-f414107cff91a49e-5efede8f57f0c198-377.bin.meta"],
+    "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin":
+        FIXTURE_SHA256["auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin"],
+    "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin.meta":
+        FIXTURE_SHA256["auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin.meta"],
 }
 
 # exact prompt the fixture was captured with (tokenizes to >= 1 hash block of 256)

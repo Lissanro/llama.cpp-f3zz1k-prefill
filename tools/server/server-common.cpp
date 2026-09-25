@@ -1154,6 +1154,7 @@ uint64_t model_fp::identity_hash() const {
     h = auto_hash_mix64(h, fp_model);
     h = auto_hash_mix64(h, fp_n_vocab);
     h = auto_hash_mix64(h, fp_n_ctx_train);
+    h = auto_hash_mix64(h, fp_n_ctx);
     h = auto_hash_mix64(h, fp_n_embd);
     h = auto_hash_mix64(h, fp_n_layer);
     h = auto_hash_mix64(h, fp_rope_type);

@@ -7669,6 +7669,7 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         slot.stats.n_prompt_processed++;
+                        slot.n_prompt_tokens_processed++;
 
                         // mid-prefill shared-context base (Option A): stop this batch EXACTLY at the
                         // block-aligned first-user boundary B_ctx, never crossing it, so that once this
