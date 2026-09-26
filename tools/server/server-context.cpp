@@ -2478,7 +2478,12 @@ private:
                     continue;
                 }
                 for (const auto_cache_entry & c : it->second) { // longest first within the boundary
-                    if (!c.fp.restore_compatible(cur_fp, auto_allow_smaller_ctx())) {
+                    // A snapshot from a different context rung is not a substitute for THIS peer's
+                    // own unit: a separate peer must cold-prefill once and publish its own, so the
+                    // exact-config restore below picks ITS unit. Cross-rung reuse would let peer B
+                    // silently reuse peer A's unit and never publish its own, which is what the
+                    // disjoint-filename fix exists to prevent.
+                    if (!c.fp.restore_compatible(cur_fp, /*allow_smaller_ctx=*/false)) {
                         continue; // invariant 3
                     }
                     if (restore_is_whole_prefix_only() && c.n_tokens > req.size()) {
@@ -3841,7 +3846,12 @@ private:
                     // the production miss this branch exists to fix. Give a shared store enough
                     // --slot-save-max-mb headroom for both identities, or point each model at its own
                     // directory.
-                    if (restore_is_whole_prefix_only() ? (c.n_tokens == toks.size()) : (c.n_tokens >= toks.size())) {
+                    // A snapshot from a different context rung (fp_n_ctx differs) is not a
+                    // substitute for THIS peer's own unit: the current config must publish its
+                    // own so an exact-config peer can restore it. Only a same-rung snapshot
+                    // suppresses the save (same-config re-use stays deterministic and idempotent).
+                    if (c.fp.fp_n_ctx == cur_fp.fp_n_ctx &&
+                        (restore_is_whole_prefix_only() ? (c.n_tokens == toks.size()) : (c.n_tokens >= toks.size()))) {
                         slot.last_disk_save_time = ggml_time_us();
                         return; // a usable snapshot for this exact prefix already exists
                     }
