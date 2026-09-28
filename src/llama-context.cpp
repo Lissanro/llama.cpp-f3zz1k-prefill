@@ -2781,11 +2781,16 @@ private:
 
 class llama_io_read_file : public llama_io_read_i {
 public:
-    llama_io_read_file(llama_file * f) : file(f) {}
+    llama_io_read_file(llama_file * f) : file(f), size_remaining(f->size() - f->tell()) {}
 
     void read(void * dst, size_t size) override {
+        // a torn state file must fail the restore, not abort on a read past its end
+        if (size > size_remaining) {
+            throw std::runtime_error("state file is truncated");
+        }
         file->read_raw(dst, size);
         size_read += size;
+        size_remaining -= size;
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
@@ -2801,6 +2806,7 @@ public:
 private:
     llama_file * file;
     size_t size_read = 0;
+    size_t size_remaining = 0;
     std::vector<uint8_t> temp_buffer;
 };
 
