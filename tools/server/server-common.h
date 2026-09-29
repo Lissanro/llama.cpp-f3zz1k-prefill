@@ -584,7 +584,8 @@ std::vector<uint64_t> auto_block_hashes(const llama_tokens & cells,
                                         const std::vector<server_media_record> & media,
                                         int B,
                                         uint64_t salt,
-                                        uint64_t fp_mmproj);
+                                        uint64_t fp_mmproj,
+                                        uint64_t * full_hash_out = nullptr);
 
 
 //

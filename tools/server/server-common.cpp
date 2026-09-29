@@ -1179,8 +1179,12 @@ std::vector<uint64_t> auto_block_hashes(const llama_tokens & cells,
                                         const std::vector<server_media_record> & media,
                                         int B,
                                         uint64_t salt,
-                                        uint64_t fp_mmproj) {
+                                        uint64_t fp_mmproj,
+                                        uint64_t * full_hash_out) {
     std::vector<uint64_t> out;
+    if (full_hash_out) {
+        *full_hash_out = 0;
+    }
     if (B <= 0) {
         return out;
     }
@@ -1238,6 +1242,9 @@ std::vector<uint64_t> auto_block_hashes(const llama_tokens & cells,
     // pre-media algorithm emits no key below one block and the text chain must stay byte-frozen.
     if (out.empty() && !media.empty() && boundary_is_chunk_safe(cells, media, cells.size())) {
         out.push_back(h);
+    }
+    if (full_hash_out) {
+        *full_hash_out = h; // chain hash over the whole prefix [0, cells.size())
     }
     return out;
 }

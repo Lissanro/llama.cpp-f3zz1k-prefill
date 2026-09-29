@@ -3742,6 +3742,68 @@ private:
                               /*why=*/ "context-base");
     }
 
+    // PROMPT-BOUNDARY whole-save ("1 message behind"): persist the whole prompt state at the instant a
+    // cold-prefilling slot has decoded EXACTLY the full prompt and nothing beyond (slot DONE_PROMPT, KV
+    // decoded, before the first generated token). The resident sequence IS the true whole state at the
+    // prompt boundary, so the whole-save (hi == toks.size() -> llama_state_seq_save_file whole-root
+    // branch) is SOUND for dense, SWA AND recurrent/hybrid - the same argument as the mid-prefill base
+    // save above. This is the snapshot a byte-identical resend of the same prompt restores on a
+    // whole-prefix-only class (SWA/FULL/RS/recurrent), which forbids rewinding a longer release tip; a
+    // PART (dense) model can already rewind that tip, so the base is redundant there and skipped.
+    void auto_save_prompt_boundary(server_slot & slot) {
+        if (!auto_cache_enabled()) {
+            return; // off by default
+        }
+        if (!restore_is_whole_prefix_only()) {
+            return; // PART (dense) can rewind the longer release snapshot; this base is redundant there
+        }
+        if (!slot.task || !slot.task->need_sampling()) {
+            return; // generative tasks only (COMPLETION/INFILL)
+        }
+        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
+            return; // fp captures the global LoRA set (invariant 3)
+        }
+        // slot is DONE_PROMPT: prompt.tokens holds EXACTLY the full prompt (n_decoded == 0), KV decoded.
+        const bool prompt_has_media = slot.prompt.tokens.has_media();
+        std::vector<server_media_record> media;
+        if (prompt_has_media) {
+            try {
+                media = slot.prompt.tokens.extract_media_records();
+            } catch (const std::exception & e) {
+                SLT_WRN(slot, "prompt-boundary save: skipped, %s\n", e.what());
+                return;
+            }
+        }
+        const llama_tokens toks = prompt_has_media ? slot.prompt.tokens.get_cell_tokens()
+                                                   : slot.prompt.tokens.get_text_tokens();
+        const int32_t n_prompt = (int32_t) toks.size();
+        const int B = params_base.slot_save_block;
+        const int save_floor = std::max(B, params_base.slot_save_min_tokens);
+        if (B <= 0 || n_prompt < save_floor) {
+            return; // below the floor: not worth a multi-GB write
+        }
+        // media-aware chain over the whole prompt; full_hash names the snapshot (chain hash at n_prompt).
+        uint64_t full_hash = 0;
+        const auto bhs = auto_block_hashes(toks, media, B, cur_fp.fp_model, cur_fp.fp_mmproj, &full_hash);
+        if (bhs.empty()) {
+            return;
+        }
+        // redundant-write dedup: a snapshot covering this exact prompt already published at its deepest
+        // boundary (a same-prompt re-prefill, e.g. a regenerate, writes nothing the second time).
+        {
+            std::lock_guard<std::mutex> lk(auto_idx.mtx);
+            if (auto_index_has_exact_locked(bhs.back(), (uint32_t) n_prompt)) {
+                return;
+            }
+        }
+        // whole-save the prompt state (hi == toks.size() -> whole-root branch), indexed at every prompt
+        // boundary so a byte-identical resend's longest-prefix lookup finds it at the deepest one.
+        auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/n_prompt,
+                              full_hash, bhs, /*kb=*/ bhs.size() - 1, cur_fp,
+                              /*media=*/ media, /*parent_id=*/0, /*allow_compact=*/ true,
+                              /*why=*/ "prompt-boundary");
+    }
+
     // `why` names the save trigger (idle flush, slot reassign, RAM eviction, shutdown, ...)
     // so every persisted snapshot is attributable to its cause in the INFO log line.
     void auto_save_slot_if_useful(server_slot & slot, const char * why) {
@@ -7962,7 +8024,9 @@ private:
 
                 GGML_ASSERT(slot.task->need_sampling());
 
-                // prompt evaluated for next-token prediction
+                // prompt evaluated for next-token prediction: the slot is resident at exactly the full
+                // prompt with KV decoded - persist the "1 message behind" prompt-boundary snapshot.
+                auto_save_prompt_boundary(slot);
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
