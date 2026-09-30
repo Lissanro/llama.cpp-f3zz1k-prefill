@@ -529,8 +529,11 @@ def test_vision_save_persists_generation():
     vs.stop()  # shutdown flush publishes the v2 unit
 
     v2 = read_v2_metas()
-    assert len(v2) == 1
-    _, toks, media = v2[0]
+    # the prompt-boundary save (--slot-save-prompt-boundary, default on) also persists a v2 unit
+    # of exactly the prompt; select the unit that spans prompt+generation (the longest) rather
+    # than asserting a single unit on disk.
+    assert len(v2) >= 1
+    _, toks, media = max(v2, key=lambda v: len(v[1]))
     # the snapshot is the prompt cells PLUS the generated cells (== prompt+generation);
     # a prompt-prefix-only save would stop at prompt_n. Allow a 1-cell slack for the single
     # in-flight sampled token that a mid-generation boundary can leave unpersisted.
@@ -577,6 +580,7 @@ def make_vision_server(auto: bool) -> ServerProcess:
         vs.slot_save_auto = True
         vs.slot_save_block = 16
         vs.slot_save_min_tokens = 0  # short-prompt test: keep the floor at the hash block size
+        vs.slot_save_image_boundary = True  # extra pre-image checkpoint for the different-image tests
     return vs
 
 
@@ -665,6 +669,7 @@ def test_vision_incremental_writes_v4_delta_node():
     # session 1: a media turn -> a v2 media whole root on disk (the base).
     s1 = make_vision_server(auto=True)
     s1.slot_save_incremental = True
+    s1.slot_save_image_boundary = False  # incremental cache is incompatible with boundary snapshots
     s1.start()
     r1 = s1.make_request("POST", "/chat/completions", data={
         "temperature": 0, "max_tokens": 4, "id_slot": 0,
@@ -687,6 +692,7 @@ def test_vision_incremental_writes_v4_delta_node():
     # from disk (proving U8) and the extending turn is saved as a v4 delta chained to it.
     s2 = make_vision_server(auto=True)
     s2.slot_save_incremental = True
+    s2.slot_save_image_boundary = False  # incremental cache is incompatible with boundary snapshots
     s2.start()
     r2 = s2.make_request("POST", "/chat/completions", data={
         "temperature": 0, "max_tokens": 4, "id_slot": 0,
@@ -731,6 +737,7 @@ def test_vision_incremental_writes_v4_delta_node():
     v4_bin_name = os.path.basename(v4_meta_path[:-len(".meta")])
     s3 = make_vision_server(auto=True)
     s3.slot_save_incremental = True
+    s3.slot_save_image_boundary = False  # incremental cache is incompatible with boundary snapshots
     s3.server_slots = True  # expose the manual /slots endpoints
     s3.start()
     mres = s3.make_request("POST", "/slots/0?action=restore", data={"filename": v4_bin_name})
@@ -894,34 +901,48 @@ def test_adjacent_images_second_mismatch():
     s2 = rec2["start_idx"]
     assert s2 - end1 >= 32  # the mid text really spans blocks (test-shape sanity)
 
-    # image A unchanged, image B -> C: the first record verifies, the second mismatches
+    # image A unchanged, image B -> C. The optional first-image-boundary checkpoint only snapshots
+    # BEFORE the first image, so a second-image mismatch reuses just the leading text prefix and both
+    # images are re-processed; reuse PAST the first image would need partial restore of a longer
+    # snapshot, which whole-prefix-only (SWA) models forbid.
     vs = make_vision_server(auto=True)
     vs.start()
     _, cache_n_warm, content_warm = vision_request(
         vs, [VISION_TEXT_PRE, IMG_DATA_URI, VISION_TEXT_MID, IMG3_DATA_URI])
     vs.stop()
-    assert cache_n_warm > end1  # reuse extends PAST the first image (it was verified)
-    assert cache_n_warm <= s2   # and truncates at the mismatched second record
-    assert content_warm == content_ac_ref
+    assert 16 <= cache_n_warm <= rec1["start_idx"]  # only the pre-image prefix is restored from disk
+    assert content_warm == content_ac_ref           # but the answer still matches a cold run
 
 
 def test_corrupt_v2_meta_fallback():
-    """Corrupt v2 sidecars degrade cleanly: a torn/invalid meta is skipped (full
-    prefill), a wrong id hard-mismatches (pre-image reuse only) — never a crash, and
-    the answer never changes."""
+    """Corrupt v2 sidecars degrade cleanly: a torn/invalid meta is skipped, a wrong id
+    hard-mismatches - in both cases the restore falls back to the pre-image checkpoint
+    (--slot-save-image-boundary), never a crash, and the answer never changes."""
     vs = make_vision_server(auto=True)
     vs.start()
     prompt_n_cold, _, content_cold = vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI])
     vs.stop()
+
+    # read every unit (bin + meta bytes) so the fresh cache can hold the pre-image
+    # checkpoint (the fallback) alongside the corrupted exact-resend candidate
+    units = {}
+    for bp in glob.glob(os.path.join(CACHE_DIR, "auto-*.bin")):
+        with open(bp, "rb") as f:
+            bin_data = f.read()
+        with open(bp + ".meta", "rb") as f:
+            meta_data = f.read()
+        units[bp] = (bin_data, meta_data)
+
+    # the corruption target is the EXACT-resend candidate (prompt-boundary, toks == prompt_n_cold):
+    # the longer release tip is SWA-skipped regardless of corruption, so corrupting it would test
+    # nothing. The pre-image checkpoint (image-boundary) survives uncorrupted as the fallback.
     metas = read_v2_metas()
-    assert len(metas) >= 1
-    meta_path, toks, media = metas[0]
+    cand = [m for m in metas if len(m[1]) == prompt_n_cold]
+    assert len(cand) == 1
+    meta_path, toks, media = cand[0]
     s1 = media[0]["start_idx"]
     bin_path = meta_path[:-len(".meta")]
-    with open(meta_path, "rb") as f:
-        pristine_meta = f.read()
-    with open(bin_path, "rb") as f:
-        pristine_bin = f.read()
+
     # offset of the first media record (and of its id) in the v2 layout
     rec_off = SLOT_META_TOKS_OFF + 4 + 8 + 4 * len(toks) + 8 + 4
     id_off = rec_off + 28
@@ -942,30 +963,25 @@ def test_corrupt_v2_meta_fallback():
         out[id_off] ^= 0x01
         return bytes(out)
 
-    for corrupt, full_prefill in [
-        (corrupt_truncated, True),
-        (corrupt_tiling, True),
-        (corrupt_id, False),
-    ]:
+    for corrupt in [corrupt_truncated, corrupt_tiling, corrupt_id]:
         shutil.rmtree(CACHE_DIR)
         os.makedirs(CACHE_DIR)
-        with open(bin_path, "wb") as f:
-            f.write(pristine_bin)
-        with open(meta_path, "wb") as f:
-            f.write(corrupt(pristine_meta))
+        # write back all units, with only the exact candidate's meta corrupted
+        for bp, (bin_data, meta_data) in units.items():
+            with open(bp, "wb") as f:
+                f.write(bin_data)
+            with open(bp + ".meta", "wb") as f:
+                f.write(corrupt(meta_data) if bp == bin_path else meta_data)
         vs = make_vision_server(auto=True)
         vs.start()
         prompt_n, cache_n, content = vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI])
         vs.stop()
         assert content == content_cold, corrupt.__name__
-        if full_prefill:
-            # unparseable unit: skipped and remembered, clean cold prefill
-            assert cache_n == 0 and prompt_n == prompt_n_cold, corrupt.__name__
-        else:
-            # parseable unit with a foreign id: hard mismatch truncates to the
-            # pre-image prefix — reuse stops before the image, which is re-processed
-            assert 16 <= cache_n <= s1, corrupt.__name__
-            assert prompt_n >= prompt_n_cold - s1, corrupt.__name__
+        # the corrupted exact candidate is skipped/mismatched (cache_n < prompt_n_cold), and the
+        # restore falls back to the pre-image checkpoint: reuse stops before the image, which is
+        # re-processed. This verifies both the corruption handling and the image-boundary fallback.
+        assert 16 <= cache_n <= s1, corrupt.__name__
+        assert prompt_n >= prompt_n_cold - s1, corrupt.__name__
 
 
 def test_cross_process_share():
@@ -1300,6 +1316,10 @@ def test_idle_flush_media():
     cells), after the delay, with no follow-up request and no shutdown."""
     vs = make_vision_server(auto=True)
     vs.slot_save_idle_seconds = IDLE_SECONDS
+    # isolate the idle-delay flush from the boundary snapshots (both write during the request,
+    # which is a separate feature this test is not exercising)
+    vs.slot_save_image_boundary = False
+    vs.slot_save_prompt_boundary = False
     vs.start()
 
     prompt_n, _, _ = vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI], id_slot=0)

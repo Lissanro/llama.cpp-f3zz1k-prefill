@@ -1140,6 +1140,15 @@ struct server_slot {
     // prefills [B_ctx, N) normally. -1 = not armed (no boundary / warm restore / small preamble).
     int32_t ctx_save_pos = -1;
 
+    // --- first-image-boundary checkpoint (--slot-save-image-boundary) ---
+    // When > 0, this cold-prefilling MEDIA slot is ARMED to whole-save the pre-image text prefix
+    // [0, media_save_pos) (block-aligned, strictly before the first media chunk). Same mechanism as
+    // ctx_save_pos: the prefill loop clamps the batch there and the post-decode hook whole-saves the
+    // prefix the instant the slot is resident at exactly media_save_pos (sound for SWA/FULL/RS/dense).
+    // At most one per prompt (only the FIRST image boundary, even with multiple media chunks). One-shot:
+    // armed once per task, cleared (-> -1) after the save. -1 = not armed (option off / no media).
+    int32_t media_save_pos = -1;
+
     // --- KV restore-reuse (logits sidecar) ---
     // Full-vocab logits of this slot's most recently sampled token, captured at sample time
     // (only populated for FULL models when --slot-save-path is set; RS/recurrent contexts are
@@ -3188,15 +3197,13 @@ private:
     void auto_compact_after_save_locked(const std::string & new_path,
                                         const llama_tokens & new_toks,
                                         const std::vector<server_media_record> & new_media) {
-        if (params_base.slot_save_incremental || !params_base.slot_save_compact || new_toks.empty()) {
-            return;
-        }
-        // FULL/recurrent/hybrid and SWA models cannot partially rewind a restored snapshot
-        // (restore accepts only a whole-snapshot prefix), so a shorter exact-prefix snapshot is
-        // NOT redundant there: it is the only snapshot able to serve a request whose length falls
-        // between the short and the long one. Compacting it would silently delete that mid-range
-        // coverage. Only dense attention models (partial seq_rm, no SWA window) may compact.
-        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || n_swa_mem > 0) {
+        // trailing compaction (--slot-save-trailing N): runs only when N >= 1. Keeps the N most
+        // recent trailing snapshots of the chain (the new tip plus the next N-1 longest smaller
+        // exact prefixes) and removes the rest. Unlike the deprecated --slot-save-compact, this
+        // applies to ALL model types (the dense-only gate was a design mistake: it silently left
+        // the feature useless for FULL/recurrent/hybrid and SWA models, the very class that most
+        // needs the mid-range coverage). N == 1 keeps only the tip (= the old compaction).
+        if (params_base.slot_save_incremental || params_base.slot_save_trailing < 1 || new_toks.empty()) {
             return;
         }
         // only auto-cache files are candidates; manual filenames are user-owned and never compacted
@@ -3273,7 +3280,9 @@ private:
             }
         }
 
-        std::unordered_set<std::string> to_delete;
+        // compaction candidates with their token length; longest first so the trailing keep picks
+        // the most recent snapshots of the chain
+        std::vector<std::pair<size_t, std::string>> candidates;
         for (const auto & e : all) {
             // only WHOLE-ROOT snapshots are compaction candidates. A delta node (parent_id != 0)
             // is part of an incremental checkpoint tree and is never compacted here — its space
@@ -3322,7 +3331,22 @@ private:
             if (!media_ok) {
                 continue;
             }
-            to_delete.insert(e.path);
+            candidates.push_back({e.toks.size(), e.path});
+        }
+
+        // keep the (trailing - 1) longest candidates; the new tip is the Nth trailing item, so the
+        // N - 1 longest smaller exact prefixes round out the trail and everything older goes.
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const std::pair<size_t, std::string> & a, const std::pair<size_t, std::string> & b) {
+                      return a.first > b.first;
+                  });
+        const int keep = std::max(0, params_base.slot_save_trailing - 1);
+        std::unordered_set<std::string> to_delete;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if ((int) i < keep) {
+                continue; // this candidate survives as a trailing item
+            }
+            to_delete.insert(candidates[i].second);
         }
 
         for (const auto & path : to_delete) {
@@ -3742,6 +3766,66 @@ private:
                               /*why=*/ "context-base");
     }
 
+    // FIRST-IMAGE-BOUNDARY whole-save (--slot-save-image-boundary): persist the pre-image text prefix
+    // [0, media_save_pos) at the instant a cold-prefilling media slot is resident at exactly
+    // media_save_pos (clamped there, this batch decoded, strictly before the first media chunk). The
+    // resident sequence IS the true whole state at the boundary, so the whole-save is sound for dense,
+    // SWA AND recurrent/hybrid - the same argument as the mid-prefill base save above. The prefix is
+    // text-only, so the dense block-hash positional index applies (as in auto_save_context_base). A
+    // resend carrying a DIFFERENT image restores this shared pre-image prefix on a whole-prefix-only
+    // model, which forbids rewinding the longer prompt-boundary tip to it.
+    void auto_save_media_boundary(server_slot & slot) {
+        if (!auto_cache_enabled()) {
+            return; // off by default
+        }
+        if (params_base.slot_save_incremental) {
+            return; // delta cache is incompatible: a whole pre-image root cannot join a delta chain
+        }
+        if (!params_base.slot_save_image_boundary) {
+            return; // standalone option disabled
+        }
+        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
+            return; // fp captures the global LoRA set (invariant 3)
+        }
+        // slot is resident at EXACTLY media_save_pos (clamped there and this batch decoded), strictly
+        // before the first media chunk: prompt.tokens is the pre-image TEXT prefix (no media yet).
+        const int32_t B_img = slot.media_save_pos;
+        if (B_img <= 0) {
+            return;
+        }
+        if (slot.prompt.tokens.has_media()) {
+            return; // defensive: the pre-image prefix must be text-only
+        }
+        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
+        if ((int32_t) toks.size() != B_img) {
+            return; // defensive: the hook must fire with the slot resident at exactly B_img
+        }
+        const int B = params_base.slot_save_block;
+        if (B <= 0 || (B_img % B) != 0) {
+            return; // defensive: B_img is block-aligned by construction
+        }
+        // dense (text) block-hash chain over [0, B_img); the boundary hash names the checkpoint.
+        const auto bhs = auto_block_hashes(toks, {}, B, cur_fp.fp_model, cur_fp.fp_mmproj);
+        const size_t kb = (size_t) (B_img / B) - 1;                  // bhs dense (text) => positional index OK
+        if (kb >= bhs.size()) {
+            return;                                                  // defensive: never index past the chain
+        }
+        const uint64_t ckpt_hash = bhs[kb];                         // NO re-hash: the boundary hash is in bhs
+        // EXACT-LENGTH redundant-write dedup: a same-prefix resend finds the checkpoint already published.
+        {
+            std::lock_guard<std::mutex> lk(auto_idx.mtx);
+            if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) B_img)) {
+                return;
+            }
+        }
+        // Write cells [0, B_img) as a WHOLE-state v1 ROOT: lo == 0 and hi == B_img == toks.size() so
+        // auto_publish_snapshot takes the whole-root branch (text-only prefix => media empty, parent_id 0).
+        auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/B_img,
+                              ckpt_hash, bhs, /*kb=*/kb, cur_fp,
+                              /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,
+                              /*why=*/ "image-boundary");
+    }
+
     // PROMPT-BOUNDARY whole-save ("1 message behind"): persist the whole prompt state at the instant a
     // cold-prefilling slot has decoded EXACTLY the full prompt and nothing beyond (slot DONE_PROMPT, KV
     // decoded, before the first generated token). The resident sequence IS the true whole state at the
@@ -3753,6 +3837,19 @@ private:
     void auto_save_prompt_boundary(server_slot & slot) {
         if (!auto_cache_enabled()) {
             return; // off by default
+        }
+        if (params_base.slot_save_incremental) {
+            return; // delta cache is incompatible: a whole prompt root cannot join a delta chain
+        }
+        // standalone option (--slot-save-prompt-boundary): disabled when trailing compaction governs
+        // (--slot-save-trailing >= 1). Trailing keeps its own trail and the 1-behind is just another
+        // item in it (present at N >= 2), never a special case - so the two are not compatible and
+        // trailing takes priority regardless of command-line order.
+        if (params_base.slot_save_trailing >= 1) {
+            return;
+        }
+        if (!params_base.slot_save_prompt_boundary) {
+            return; // standalone option disabled
         }
         if (!restore_is_whole_prefix_only()) {
             return; // PART (dense) can rewind the longer release snapshot; this base is redundant there
@@ -6716,6 +6813,12 @@ private:
                 auto_save_context_base(slot);
                 slot.ctx_save_pos = -1; // one-shot: neither re-clamp nor re-save this task
             }
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT &&
+                slot.media_save_pos > 0 &&
+                slot.prompt.n_tokens() == slot.media_save_pos) {
+                auto_save_media_boundary(slot);
+                slot.media_save_pos = -1; // one-shot: neither re-clamp nor re-save this task
+            }
         }
         // ===== end MID-PREFILL BASE =====================================================
     }
@@ -7618,6 +7721,38 @@ private:
                         }
                         // ===== end ARM =============================================================
 
+                        // ===== ARM the first-image-boundary checkpoint (--slot-save-image-boundary) ====
+                        // A COLD-prefilling MEDIA prompt on a whole-prefix-only model: persist an extra
+                        // whole snapshot of the pre-image text prefix, so a resend carrying a DIFFERENT
+                        // image can restore that shared prefix (the whole-prefix rule forbids rewinding
+                        // the longer prompt-boundary tip to it). The prefix is text-only (dense hashes).
+                        slot.media_save_pos = -1;
+                        if (auto_cache_enabled() &&
+                            params_base.slot_save_image_boundary &&
+                            restore_is_whole_prefix_only() &&
+                            slot.task->need_sampling() &&
+                            slot.alora_invocation_start <= 0 &&
+                            are_lora_equal(slot.lora, params_base.lora_adapters) &&
+                            input_tokens.has_media()) {
+                            try {
+                                const auto recs = input_tokens.extract_media_records();
+                                if (!recs.empty()) {
+                                    const int B = params_base.slot_save_block;
+                                    const int floor = std::max(B, params_base.slot_save_min_tokens);
+                                    // block-align DOWN to stay strictly before the first media chunk
+                                    const int32_t s1 = recs.front().start_idx;
+                                    const int32_t B_img = s1 > 0 ? s1 - (s1 % B) : -1;
+                                    // COLD only: n_past < B_img means the prefix was NOT reused/restored
+                                    if (B_img >= floor && B_img < slot.task->n_tokens() && n_past < B_img) {
+                                        slot.media_save_pos = B_img;
+                                    }
+                                }
+                            } catch (const std::exception &) {
+                                // identity-less chunk: not arm-able (invariant 4)
+                            }
+                        }
+                        // ===== end ARM =============================================================
+
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
@@ -7751,6 +7886,12 @@ private:
                         // B_ctx exceeds n_batch the loop's own batch.size() < n_batch cap stops it first
                         // and a later update_slots() iteration re-enters here to reach B_ctx.
                         if (slot.ctx_save_pos > 0 && slot.prompt.n_tokens() == slot.ctx_save_pos) {
+                            break;
+                        }
+
+                        // first-image-boundary checkpoint (--slot-save-image-boundary): stop this batch
+                        // EXACTLY at the pre-image boundary, the same mechanism as the ctx_save_pos clamp.
+                        if (slot.media_save_pos > 0 && slot.prompt.n_tokens() == slot.media_save_pos) {
                             break;
                         }
 

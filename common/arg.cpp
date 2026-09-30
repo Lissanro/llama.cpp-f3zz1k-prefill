@@ -3705,16 +3705,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--slot-save-compact"},
         {"--no-slot-save-compact"},
-        "for the auto disk cache in whole-snapshot mode (without --slot-save-incremental), delete "
-        "shorter exact-prefix auto-cache snapshots after a successful save to reclaim disk space. "
-        "Only effective for dense attention models: FULL/recurrent/hybrid and SWA models cannot "
-        "partially rewind a restore, so their shorter prefixes stay useful and are never compacted. "
-        "Manual saves and snapshots that are still parents of a delta chain are never compacted "
-        "(default: enabled)",
+        "DEPRECATED alias for --slot-save-trailing 1 (compacting smaller exact-prefix snapshots). "
+        "The old default ON silently deleted useful snapshots; use --slot-save-trailing instead "
+        "(default 0 = no compaction). Kept for backward compat only.",
         [](common_params & params, bool value) {
             params.slot_save_compact = value;
+            if (!params.slot_save_trailing_set) {
+                params.slot_save_trailing = value ? 1 : 0;
+                params.slot_save_trailing_set = true; // the alias is an explicit compaction choice
+            }
         }
     ).set_env("LLAMA_ARG_SLOT_SAVE_COMPACT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-trailing"}, "N",
+        "trailing compaction for the auto disk cache: keep the N most recent trailing snapshots of a "
+        "conversation chain (0 = disabled, no compaction). N >= 1 removes smaller exact-prefix "
+        "whole-root snapshots for ALL model types, keeping the N most recent trailing items (the new "
+        "tip plus the next N-1 longest). N = 1 keeps only the tip (= the old --slot-save-compact); "
+        "N >= 2 also keeps the 1-message-behind prompt-boundary snapshot (see "
+        "--slot-save-prompt-boundary). Image-boundary checkpoints are removed only with their main "
+        "counterpart (default: 0)",
+        [](common_params & params, int value) {
+            params.slot_save_trailing = value;
+            params.slot_save_trailing_set = true;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_TRAILING").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-prompt-boundary"},
+        {"--no-slot-save-prompt-boundary"},
+        "persist a whole snapshot of exactly the prompt at prefill completion (\"1 message behind\"), "
+        "so a byte-identical resend on a whole-prefix-only model (SWA/FULL/RS/recurrent) restores it "
+        "whole instead of cold-prefilling (the release tip can never be rewound to it). Implicitly "
+        "disabled at --slot-save-trailing 1 (tip compaction would remove it as a smaller exact "
+        "prefix), implicitly enabled at --slot-save-trailing >= 2 (kept as a trailing item) "
+        "(default: enabled)",
+        [](common_params & params, bool value) {
+            params.slot_save_prompt_boundary = value;
+            params.slot_save_prompt_boundary_set = true;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_PROMPT_BOUNDARY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--slot-save-auto-clean"},
         {"--no-slot-save-auto-clean"},
@@ -3752,6 +3781,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.slot_save_context_min_tokens = value;
         }
     ).set_env("LLAMA_ARG_SLOT_SAVE_CONTEXT_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-image-boundary"},
+        {"--no-slot-save-image-boundary"},
+        "persist an additional whole snapshot of the prefix up to the first media chunk in a media "
+        "prompt (the pre-image text), so a resend carrying a different image can restore the shared "
+        "pre-image prefix on a whole-prefix-only model (SWA/FULL/RS/recurrent), which forbids "
+        "rewinding a longer tip. At most one extra snapshot per prompt, only the first image "
+        "boundary even with multiple media chunks (default: disabled)",
+        [](common_params & params, bool value) {
+            params.slot_save_image_boundary = value;
+            params.slot_save_image_boundary_set = true;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_IMAGE_BOUNDARY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--slot-restore-min-tokens"}, "N",
         string_format("skip an auto disk cache restore (reprocess the prompt instead) when the verified, "

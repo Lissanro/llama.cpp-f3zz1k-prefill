@@ -703,11 +703,28 @@ struct common_params {
     bool    slot_save_auto  = false;  // master switch; requires slot_save_path to be set
     bool    slot_save_incremental = false; // save only the KV delta since the last checkpoint instead
                                            // of a complete snapshot each time; requires slot_save_auto
-    bool    slot_save_compact = true; // when not using --slot-save-incremental, delete shorter
-                                      // exact-prefix auto-cache snapshots after a whole save to
-                                      // reclaim disk space; manual saves are never compacted; only
-                                      // effective for dense attention models (FULL/SWA keep shorter
-                                      // prefixes: they cannot partially rewind a restore)
+    bool    slot_save_compact = true; // DEPRECATED alias for --slot-save-trailing 1 (compacting
+                                      // smaller exact-prefix snapshots). The old default ON silently
+                                      // deleted useful snapshots; superseded by --slot-save-trailing
+                                      // (default 0 = no compaction). Kept for backward compat only.
+    // trailing compaction: keep the N most recent trailing snapshots of a conversation chain
+    // (0 = disabled, no compaction). N >= 1 removes smaller exact-prefix whole-root snapshots for
+    // ALL model types, keeping the N most recent trailing items (the new tip plus the next N-1
+    // longest). N = 1 keeps only the tip (= the old compaction); N >= 2 also keeps the 1-message-
+    // behind prompt-boundary snapshot. Image-boundary checkpoints are removed only with their main
+    // counterpart, never on their own. NOT compatible with --slot-save-incremental (it would remove
+    // delta items and break the chain): explicitly enabling both is a startup error.
+    int32_t slot_save_trailing = 0;
+    bool    slot_save_trailing_set = false; // true once --slot-save-trailing is given explicitly
+    // persist a whole snapshot of exactly the prompt at prefill completion ("1 message behind"), so
+    // a byte-identical resend on a whole-prefix-only model (SWA/FULL/RS/recurrent) restores it whole
+    // instead of cold-prefilling (the release tip can never be rewound to it). On by default.
+    // Governed by --slot-save-trailing: at trailing >= 1 this standalone option is disabled (trailing
+    // keeps its own trail and the 1-behind is just another item in it at N >= 2, never a special
+    // case). NOT compatible with --slot-save-incremental: silently disabled at its default when
+    // incremental is on; explicitly enabling both is a startup error.
+    bool    slot_save_prompt_boundary = true;
+    bool    slot_save_prompt_boundary_set = false; // true once --slot-save-prompt-boundary is given
     bool    slot_save_auto_clean = true; // on low disk space, evict oldest auto-cache snapshots
                                          // (LRU, tree-aware, pinned excluded) to make room for a new
                                          // save; disabled => halt and retry until space is freed
@@ -720,6 +737,14 @@ struct common_params {
     // leading context shared by N chats). Effective floor is max(slot_save_block, this); a base
     // below a few k tokens is not worth a distinct file. Larger than slot_save_min_tokens on purpose.
     int32_t slot_save_context_min_tokens = 4096;
+    // optional first-image-boundary checkpoint: persist an additional whole snapshot of the prefix
+    // up to the first media chunk in a media prompt (the pre-image text), so a resend carrying a
+    // DIFFERENT image can still restore the shared pre-image prefix on a whole-prefix-only model
+    // (which forbids rewinding a longer tip). At most one extra snapshot per prompt (only the first
+    // image boundary, even with multiple media chunks). Off by default. NOT compatible with
+    // --slot-save-incremental: explicitly enabling both is a startup error.
+    bool    slot_save_image_boundary = false;
+    bool    slot_save_image_boundary_set = false; // true once --slot-save-image-boundary is given
     // restore-side absolute floor: skip the disk load (reprocess instead) when the verified,
     // block-aligned matched prefix (n_keep_disk) is below this. Default 0 = opt-in / no behaviour
     // change; a nonzero value silently suppresses short-match restores that ship today. Must be

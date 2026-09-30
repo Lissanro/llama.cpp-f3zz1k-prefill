@@ -108,6 +108,25 @@ int llama_server(int argc, char ** argv) {
         return 1;
     }
 
+    // the incremental (delta) cache is fundamentally incompatible with the trailing compaction and
+    // the boundary snapshots: compaction would delete delta items and break the chain, and the
+    // boundary saves publish whole roots that a delta chain cannot parent on. A default-on option
+    // is silently disabled under incremental; explicitly enabling one alongside it is an error.
+    if (params.slot_save_incremental) {
+        if (params.slot_save_trailing_set && params.slot_save_trailing >= 1) {
+            SRV_ERR("%s", "--slot-save-trailing is not compatible with --slot-save-incremental\n");
+            return 1;
+        }
+        if (params.slot_save_prompt_boundary_set && params.slot_save_prompt_boundary) {
+            SRV_ERR("%s", "--slot-save-prompt-boundary is not compatible with --slot-save-incremental\n");
+            return 1;
+        }
+        if (params.slot_save_image_boundary_set && params.slot_save_image_boundary) {
+            SRV_ERR("%s", "--slot-save-image-boundary is not compatible with --slot-save-incremental\n");
+            return 1;
+        }
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
 
