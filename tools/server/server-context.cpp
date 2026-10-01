@@ -5766,18 +5766,6 @@ private:
         queue_results.send(std::move(res));
     }
 
-    // Gate slot save/restore/erase on slot content (does it hold media),
-    // not model capability: a multimodal model may hold a pure-text slot.
-    bool check_slot_no_media(const server_slot & slot, const int id_task) {
-        if (slot.prompt.tokens.has_media()) {
-            send_error(id_task,
-                "This operation is not supported while the slot holds image/audio tokens (a pure-text prefix is supported)",
-                ERROR_TYPE_NOT_SUPPORTED);
-            return false;
-        }
-        return true;
-    }
-
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
@@ -6332,9 +6320,6 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (!check_slot_no_media(*slot, task.id)) {
-                        break;
-                    }
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
@@ -6347,7 +6332,7 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    // per-slot media gate (a server-wide check_no_mtmd used to 501 every manual
+                    // per-slot media handling (a server-wide check_no_mtmd used to 501 every manual
                     // save under --mmproj, even for text-only slots): a text slot persists its
                     // plain token-id list, byte-identical to the pre-media format; a media slot
                     // persists its cell-aligned list (media cells LLAMA_TOKEN_NULL) plus a v2
@@ -6560,10 +6545,6 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    // Gate on slot content, consistent with save/restore.
-                    if (!check_slot_no_media(*slot, task.id)) {
-                        break;
-                    }
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
@@ -6571,7 +6552,8 @@ private:
                         break;
                     }
 
-                    // Erase token cache
+                    // Erase token cache (a media slot erases exactly like a text one: the cell list
+                    // and its media records are dropped together)
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();

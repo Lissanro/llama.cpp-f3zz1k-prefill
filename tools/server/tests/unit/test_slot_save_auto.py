@@ -1096,7 +1096,9 @@ def raw_media_request(vs: ServerProcess, prompt_string: str, files: list, n_pred
 
 def test_manual_slots_text_on_vision_server():
     """Manual save/restore/erase of a TEXT slot works under --mmproj (per-slot gate
-    replacing the server-wide 501) and keeps the base on-disk shape: no .meta."""
+    replacing the server-wide 501). A manual save always writes a .meta sidecar in the
+    same format as the auto cache (a manual name encodes nothing, so the .meta carries
+    everything a later auto-restore prefix match needs)."""
     prompt_a = "Tell me a very long story about a dog named Spot. " * 2
 
     # prompt-only snapshot (see the n_predict=0 note above)
@@ -1114,9 +1116,11 @@ def test_manual_slots_text_on_vision_server():
     assert res.status_code == 200
     n_saved = res.body["n_saved"]
     assert n_saved == prompt_n_full  # prompt-only snapshot
-    # text snapshots keep the pre-media on-disk shape: no identity sidecar
+    # a manual text snapshot writes a v1 .meta sidecar (always written, same format as the
+    # auto cache) with no media records
     assert os.path.exists(os.path.join(CACHE_DIR, "text.bin"))
-    assert not os.path.exists(os.path.join(CACHE_DIR, "text.bin.meta"))
+    version, _, media = parse_meta(os.path.join(CACHE_DIR, "text.bin.meta"))
+    assert version == 1 and media == []
     vs.stop()
 
     # fresh process: cold reference, then erase + restore + identical resend reuses it
@@ -1544,10 +1548,11 @@ def test_manual_save_no_auto_never_evicts():
     assert os.path.exists(unrelated), "an unrelated user file was wrongly deleted"
 
 
-def test_manual_save_with_auto_still_evicts():
-    """With --slot-save-auto owning the directory, the same count cap DOES enforce the bounded
-    store: after saving 4 snapshots with a cap of 2, only the 2 most-recent survive. Confirms
-    F1 scoped eviction to the auto cache without disabling it there."""
+def test_manual_save_with_auto_never_evicts():
+    """With --slot-save-auto owning the directory, manual saves still persist: they are never
+    counted against the caps and never evicted by the LRU (only auto-* snapshots are). The count
+    cap bounds the auto cache, not the user's manual snapshots, which persist until manually
+    deleted."""
     s = _manual_save_server(with_auto=True)
     s.start()
 
@@ -1561,13 +1566,12 @@ def test_manual_save_with_auto_still_evicts():
     for name in names:
         r = s.make_request("POST", "/slots/0?action=save", data={"filename": name})
         assert r.status_code == 200
-        time.sleep(0.05)  # ensure strictly increasing mtimes for the LRU order
+        time.sleep(0.05)
 
-    # assert BEFORE stopping: the shutdown auto-flush would add its own auto-* unit and shift the
-    # LRU. At this point only the 4 manual saves have run, each enforcing the cap of 2: exactly the
-    # last two saved remain, the older two were evicted.
-    surviving = sorted(b for b in os.listdir(CACHE_DIR) if b.endswith(".bin"))
-    assert surviving == ["session-c.bin", "session-d.bin"], f"unexpected survivors: {surviving}"
+    # all 4 manual saves persist even though they exceed the count cap of 2: manual snapshots are
+    # permanent (never evicted, never counted against the cap - only auto-* units are)
+    for name in names:
+        assert os.path.exists(os.path.join(CACHE_DIR, name)), f"{name} was wrongly evicted"
     s.stop()
 
 
