@@ -359,6 +359,9 @@ def test_unknown_meta_version_skipped():
     server.slot_save_auto = True
     server.cache_ram = 0    # reuse below could then only come from the disk unit
     server.server_slots = True  # for the slot erase below
+    # the on-release periodic flush would persist the just-prefilled KV to a fresh indexed unit
+    # and shadow the rejection-remembrance probe; rely on the idle/shutdown sites only
+    server.slot_save_flush_interval_sec = -1
     server.start()
 
     # skipped cleanly: full prefill, unchanged output, no crash
@@ -1291,6 +1294,7 @@ def test_idle_flush_text():
     server.slot_save_auto = True
     server.slot_save_block = 16
     server.slot_save_idle_seconds = IDLE_SECONDS
+    server.slot_save_flush_interval_sec = -1  # isolate the idle-delay flush from the on-release periodic flush
     server.start()
 
     res = server.make_request("POST", "/completion", data={
@@ -1351,6 +1355,7 @@ def test_idle_flush_disabled_legacy():
     server.slot_save_auto = True
     server.slot_save_block = 16
     server.slot_save_idle_seconds = -1
+    server.slot_save_flush_interval_sec = -1  # isolate from the on-release periodic flush
     server.start()
 
     res = server.make_request("POST", "/completion", data={
@@ -1460,6 +1465,7 @@ def test_idle_flush_completes_before_sleep():
     server.slot_save_block = 16
     server.sleep_idle_seconds = 2
     server.slot_save_idle_seconds = 6  # flush deadline strictly later than the sleep threshold
+    server.slot_save_flush_interval_sec = -1  # isolate from the on-release periodic flush
     server.start()
 
     res = server.make_request("POST", "/completion", data={

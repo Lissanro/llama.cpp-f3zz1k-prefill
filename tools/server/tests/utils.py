@@ -85,6 +85,7 @@ class ServerProcess:
     slot_save_prompt_boundary: bool | None = None
     slot_restore_min_tokens: int | None = None
     slot_save_idle_seconds: int | None = None
+    slot_save_flush_interval_sec: int | None = None
     slot_save_max_count: int | None = None
     slot_save_max_mb: int | None = None
     id_slot: int | None = None
@@ -254,6 +255,8 @@ class ServerProcess:
             server_args.extend(["--slot-restore-min-tokens", self.slot_restore_min_tokens])
         if self.slot_save_idle_seconds is not None:
             server_args.extend(["--slot-save-idle-seconds", self.slot_save_idle_seconds])
+        if self.slot_save_flush_interval_sec is not None:
+            server_args.extend(["--slot-save-flush-interval", self.slot_save_flush_interval_sec])
         if self.slot_save_max_count is not None:
             server_args.extend(["--slot-save-max-count", self.slot_save_max_count])
         if self.slot_save_max_mb is not None:
