@@ -757,6 +757,56 @@ def _expected_trailing(n_turns: int, trailing: int):
     return states
 
 
+def _run_trailing_turn(messages, trailing):
+    """One trailing-conversation turn on a fresh server: start, send a chat completion, stop (the
+    shutdown flush persists the new full cache and runs the trailing compaction). Returns
+    (reply_text, prompt_n, cache_n) so callers can verify what was restored."""
+    s = ServerPreset.tinygemma3()
+    s.n_ctx = 2048
+    s.n_slots = 1
+    s.temperature = 0.0
+    s.slot_save_path = CACHE_DIR
+    s.slot_save_auto = True
+    s.slot_save_trailing = trailing
+    s.slot_save_min_tokens = 0
+    s.slot_save_block = 16
+    s.start()
+    res = s.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": messages,
+    })
+    assert res.status_code == 200
+    reply = res.body["choices"][0]["message"]["content"]
+    timings = res.body["timings"]
+    s.stop()
+    return reply, timings["prompt_n"], timings["cache_n"]
+
+
+def test_trailing_dead_leaf_after_fork():
+    """Forking the dialog (editing an earlier message) abandons the old branch: its full cache
+    becomes a dead leaf - no longer an exact prefix of the new branch, so the trailing compaction
+    never touches it and it is left behind on disk (a duplicate message count beside the kept
+    branch snapshot), while the new branch's trail is maintained and restores from the correct
+    prefix. The dead leaf is reclaimed later by the LRU, not by the compaction."""
+    trailing = 4
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    u1 = {"role": "user", "content": "Message number 1."}
+    r1, _, _ = _run_trailing_turn([u1], trailing)
+    a1 = {"role": "assistant", "content": r1}
+    # turn 2: the branch that gets abandoned once the dialog forks
+    r2, _, _ = _run_trailing_turn([u1, a1, {"role": "user", "content": "Message number 2."}], trailing)
+    # fork: edit message 2 and regenerate the reply on the new branch
+    u2e = {"role": "user", "content": "Message number 2, edited."}
+    r2p, _, _ = _run_trailing_turn([u1, a1, u2e], trailing)
+    a2p = {"role": "assistant", "content": r2p}
+    # turn 3 continues the new branch; it must restore the fork's full cache, not the dead leaf
+    _, prompt_n3, _ = _run_trailing_turn([u1, a1, u2e, a2p, {"role": "user", "content": "Message number 3."}], trailing)
+    # the disk holds the new branch's chain gb1(2), gb2'(4), gb3(6) plus the dead leaf gb2(4)
+    assert _trailing_disk_counts() == sorted([(2, 0), (4, 0), (4, 0), (6, 0)])
+    # turn 3 restored from the fork's full cache (only the new user turn is decoded), not a cold prefill
+    assert prompt_n3 <= 16
+
+
 def test_trailing_compaction_n4():
     """--slot-save-trailing 4 keeps the tip plus trailing offsets {1, 2} and the largest filler at
     or below anchor 4 (oldest 2^(4-2)=4): the snapshots two and four messages back stay on disk,
