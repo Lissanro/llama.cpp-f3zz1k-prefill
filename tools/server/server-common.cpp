@@ -838,7 +838,11 @@ bool slot_meta_write(const std::string & state_filepath,
                      bool     is_node,
                      uint64_t parent_id,
                      uint32_t range_lo,
-                     uint32_t range_hi) {
+                     uint32_t range_hi,
+                     uint32_t msg_count,
+                     uint32_t boundary) {
+    // msg_count > 0 selects the msg-meta tail (message count + boundary type); a text completion
+    // passes 0 and keeps the byte-frozen v1-v4 base layout.
     // (is_node, media.empty()) selects v1/v2/v3/v4 — the combination is_node && !media.empty()
     // is a v4 media delta node (media tail + node tail), no longer refused.
     // caps mirror the reader's: an over-cap or identity-less record would produce a
@@ -872,8 +876,8 @@ bool slot_meta_write(const std::string & state_filepath,
         put_u32((uint32_t)(v >> 32));
     };
     put_u32(SLOT_META_MAGIC);
-    // single write-side version mapping point (the 2x2 of {whole|node} x {text|media}).
-    put_u32(slot_meta_version_for(is_node, !media.empty()));
+    // single write-side version mapping point ({whole|node} x {text|media} x {msg-tail}).
+    put_u32(slot_meta_version_for(is_node, !media.empty(), msg_count > 0));
     put_u64(fp.fp_model);
     put_u32(fp.fp_n_vocab);
     put_u32(fp.fp_n_ctx_train);
@@ -928,6 +932,11 @@ bool slot_meta_write(const std::string & state_filepath,
         put_u32(range_lo);
         put_u32(range_hi);
     }
+    if (msg_count > 0) {
+    // v5-v8: appended msg-meta section (message count + boundary type), after any media/node tail.
+        put_u32(msg_count);
+        put_u32(boundary);
+    }
     f.flush();
     if (!f.good()) {
         f.close();
@@ -952,7 +961,9 @@ bool slot_meta_read(const std::string & state_filepath,
                     std::vector<server_media_record> & media_out,
                     uint64_t * parent_out,
                     uint32_t * range_lo_out,
-                    uint32_t * range_hi_out) {
+                    uint32_t * range_hi_out,
+                    uint32_t * msg_count_out,
+                    uint32_t * boundary_out) {
     fp_out = model_fp{};
     toks_out.clear();
     media_out.clear();
@@ -1019,6 +1030,9 @@ bool slot_meta_read(const std::string & state_filepath,
     if (parent_out)   { *parent_out   = 0; }
     if (range_lo_out) { *range_lo_out = 0; }
     if (range_hi_out) { *range_hi_out = tok_count; }
+    // msg-meta defaults: a pre-msg-meta (v1-v4) file is a 0-behind full cache of unknown count.
+    if (msg_count_out) { *msg_count_out = 0; }
+    if (boundary_out)  { *boundary_out  = SLOT_BOUNDARY_GENERATED; }
 
     // Every violation below rejects the whole file (invariant 4: fall back to a normal
     // prefill, never trust a corrupt unit).
@@ -1120,6 +1134,20 @@ bool slot_meta_read(const std::string & state_filepath,
         if (parent_out)   { *parent_out   = node_parent; }
         if (range_lo_out) { *range_lo_out = node_lo; }
         if (range_hi_out) { *range_hi_out = node_hi; }
+    }
+
+    if (feat.has_msg_meta) {
+        // v5-v8 msg-meta tail: message count + boundary type, appended after any media/node tail.
+        uint32_t msg_count = 0;
+        uint32_t boundary  = 0;
+        if (!get_u32(msg_count) || !get_u32(boundary)) {
+            return fail();
+        }
+        if (boundary > SLOT_BOUNDARY_IMAGE) {
+            return fail(); // unknown boundary type: corrupt or a newer format this binary rejects
+        }
+        if (msg_count_out) { *msg_count_out = msg_count; }
+        if (boundary_out)  { *boundary_out  = boundary; }
     }
 
     // every known layout ends exactly here — trailing bytes mean a relabelled/corrupt file

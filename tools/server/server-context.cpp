@@ -3393,6 +3393,8 @@ private:
                                const std::vector<server_media_record> & media = {},
                                uint64_t parent_id = 0,
                                bool allow_compact = true,
+                               uint32_t msg_count = 0,
+                               uint32_t boundary = SLOT_BOUNDARY_GENERATED,
                                const char * why = "unknown") {
         bool     is_node   = lo > 0;      // lo > 0 <=> a delta parented at parent_hi == lo
         uint32_t parent_hi = (uint32_t) lo; // both cleared below if the U6 delta cell-count check fails
@@ -3603,7 +3605,8 @@ private:
             const bool meta_ok = is_node
                 ? slot_meta_write(tmp, fp, snap_toks, hash, /*media=*/media, /*is_node=*/true,
                                   parent_id, parent_hi, (uint32_t) snap_toks.size())
-                : slot_meta_write(tmp, fp, snap_toks, hash, media);
+                : slot_meta_write(tmp, fp, snap_toks, hash, media, /*is_node=*/false, /*parent_id=*/0,
+                                  /*range_lo=*/0, /*range_hi=*/0, msg_count, boundary);
             if (!meta_ok) {
                 std::error_code ec;
                 std::filesystem::remove(tmp, ec);
@@ -3763,6 +3766,7 @@ private:
         auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/B_ctx,
                               ckpt_hash, bhs, /*kb=*/kb, cur_fp,
                               /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,
+                              /*msg_count=*/0, /*boundary=*/SLOT_BOUNDARY_GENERATED,
                               /*why=*/ "context-base");
     }
 
@@ -3820,9 +3824,12 @@ private:
         }
         // Write cells [0, B_img) as a WHOLE-state v1 ROOT: lo == 0 and hi == B_img == toks.size() so
         // auto_publish_snapshot takes the whole-root branch (text-only prefix => media empty, parent_id 0).
+        // The message count matches the full prompt's (the images are cut from the last message only).
+        const uint32_t msg_count = slot.task ? (uint32_t) slot.task->params.message_spans.spans.size() : 0;
         auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/B_img,
                               ckpt_hash, bhs, /*kb=*/kb, cur_fp,
                               /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,
+                              msg_count, SLOT_BOUNDARY_IMAGE,
                               /*why=*/ "image-boundary");
     }
 
@@ -3894,10 +3901,14 @@ private:
             }
         }
         // whole-save the prompt state (hi == toks.size() -> whole-root branch), indexed at every prompt
-        // boundary so a byte-identical resend's longest-prefix lookup finds it at the deepest one.
+        // boundary so a byte-identical resend's longest-prefix lookup finds it at the deepest one. The
+        // message count is the rendered input messages (no generated reply yet); text completion leaves
+        // it 0 so the byte-frozen v1-v4 layout holds.
+        const uint32_t msg_count = (uint32_t) slot.task->params.message_spans.spans.size();
         auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/n_prompt,
                               full_hash, bhs, /*kb=*/ bhs.size() - 1, cur_fp,
                               /*media=*/ media, /*parent_id=*/0, /*allow_compact=*/ true,
+                              msg_count, SLOT_BOUNDARY_PROMPT,
                               /*why=*/ "prompt-boundary");
     }
 
@@ -4135,12 +4146,18 @@ private:
         // three-file temp->rename (meta last) with orphan cleanup, per-boundary index insert + LRU.
         // Whole root: lo=0, hi=N => byte-identical save_file path. Delta (have_parent): lo=parent_hi>0
         // => v3 node cells [parent_hi, N). Both index every boundary (kb = bhs.size()-1).
+        // Message count for the msg-meta tail: chat completions carry message spans (one per
+        // rendered message); text completion leaves it 0 so the byte-frozen v1-v4 layout holds.
+        // +1 accounts for the newly generated reply (this is the 0-behind full cache).
+        const uint32_t base_msgs = (uint32_t) wtask->params.message_spans.spans.size();
+        const uint32_t msg_count = base_msgs == 0 ? 0 : base_msgs + 1;
         auto_publish_snapshot(slot, ctx_tgt, toks,
                               /*lo=*/ have_parent ? (int32_t) parent_hi : 0,
                               /*hi=*/ (int32_t) toks.size(),
                               full_hash, bhs, /*kb=*/ bhs.size() - 1, cur_fp,
                               /*media=*/ media, /*parent_id=*/ have_parent ? parent_id : 0,
-                              /*allow_compact=*/ true, why);
+                              /*allow_compact=*/ true,
+                              msg_count, SLOT_BOUNDARY_GENERATED, why);
 
         // stamp the flush timer: the slot's KV is now on disk.
         slot.last_disk_save_time = ggml_time_us();
@@ -6392,7 +6409,15 @@ private:
                     // unit and errors the save; a failed text .meta is a warning (the .bin is still
                     // usable for a manual /slots restore, just not auto-restorable).
                     if (nwrite > 0) {
-                        if (!slot_meta_write(filepath, cur_fp, tokens, 0, media)) {
+                        // message count for the msg-meta tail (chat only; text completion stays 0 /
+                        // byte-frozen v1-v2). +1 accounts for the generated reply (a manual save is a
+                        // 0-behind full cache), so trailing compaction can place it in the chain.
+                        const auto & mtask = slot->task ? slot->task : slot->task_prev;
+                        const uint32_t base_msgs = mtask ? (uint32_t) mtask->params.message_spans.spans.size() : 0;
+                        const uint32_t msg_count = base_msgs == 0 ? 0 : base_msgs + 1;
+                        if (!slot_meta_write(filepath, cur_fp, tokens, 0, media,
+                                             /*is_node=*/false, /*parent_id=*/0, /*range_lo=*/0, /*range_hi=*/0,
+                                             msg_count, SLOT_BOUNDARY_GENERATED)) {
                             if (slot_has_media) {
                                 std::error_code ec;
                                 std::filesystem::remove(filepath, ec);

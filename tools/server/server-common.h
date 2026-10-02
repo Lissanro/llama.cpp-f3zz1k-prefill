@@ -307,6 +307,18 @@ static constexpr uint32_t SLOT_META_VERSION_MEDIA_NODE = 4u;        // v1 header
                                                                     // cell-token array while its .bin holds only
                                                                     // cells [range_lo, range_hi). The ONLY format
                                                                     // with both NULL media cells AND a delta range.
+// msg-meta tail (message count + boundary type): signalled by version + 4 over the corresponding
+// v1-v4 base layout (v5 = v1+msg, v6 = v2+msg, v7 = v3+msg, v8 = v4+msg), appended after any
+// media/node tail. New snapshots carry it only when the caller has a real message count (chat
+// completion); text completion writes the byte-frozen v1-v4 base (msg_count == 0 means no tail).
+static constexpr uint32_t SLOT_META_VERSION_MSG_TAIL = 4u;
+// boundary type recorded in the msg-meta tail. GENERATED (gb) is the 0-behind full cache (prompt +
+// newest generated reply) and the implicit value of every pre-msg-meta (v1-v4) file; PROMPT (pb) is
+// the 1-behind prompt state (without the newest generated reply); IMAGE (ib) is the pre-image
+// checkpoint of a media prompt (same message count as the prompt, images cut from the last message).
+static constexpr uint32_t SLOT_BOUNDARY_GENERATED = 0u;
+static constexpr uint32_t SLOT_BOUNDARY_PROMPT    = 1u;
+static constexpr uint32_t SLOT_BOUNDARY_IMAGE     = 2u;
 // Version map (the 2x2 of {whole|delta-node} x {text|media}): v1 whole text, v2 whole media,
 // v3 text delta node, v4 media delta node. The mapping between a (is_node, has_media) pair and
 // the version byte lives in exactly ONE place per direction — slot_meta_version_for (write) and
@@ -325,26 +337,32 @@ static constexpr uint32_t SLOT_META_ID_MAX        = 256u;        // cap: bytes p
 struct slot_meta_features {
     bool has_media_tail = false;
     bool has_node_tail  = false;
+    bool has_msg_meta   = false;
     bool valid          = false;
 };
 
 // (is_node, has_media) -> version byte. The single write-side mapping point (used by
 // slot_meta_write). Keep in lock-step with slot_meta_features_for.
-static inline uint32_t slot_meta_version_for(bool is_node, bool has_media) {
-    return is_node ? (has_media ? SLOT_META_VERSION_MEDIA_NODE : SLOT_META_VERSION_NODE)
-                   : (has_media ? SLOT_META_VERSION_MEDIA       : SLOT_META_VERSION);
+static inline uint32_t slot_meta_version_for(bool is_node, bool has_media, bool has_msg_meta = false) {
+    const uint32_t base = is_node ? (has_media ? SLOT_META_VERSION_MEDIA_NODE : SLOT_META_VERSION_NODE)
+                                  : (has_media ? SLOT_META_VERSION_MEDIA       : SLOT_META_VERSION);
+    return has_msg_meta ? base + SLOT_META_VERSION_MSG_TAIL : base;
 }
 
 // version byte -> feature set. The single read-side mapping point (used by slot_meta_read to
 // both whitelist the version and drive which tails/validation apply). Keep in lock-step with
 // slot_meta_version_for.
 static inline slot_meta_features slot_meta_features_for(uint32_t version) {
-    switch (version) {
-        case SLOT_META_VERSION:            return { /*media*/false, /*node*/false, /*valid*/true };
-        case SLOT_META_VERSION_MEDIA:      return { /*media*/true,  /*node*/false, /*valid*/true };
-        case SLOT_META_VERSION_NODE:       return { /*media*/false, /*node*/true,  /*valid*/true };
-        case SLOT_META_VERSION_MEDIA_NODE: return { /*media*/true,  /*node*/true,  /*valid*/true };
-        default:                           return { /*media*/false, /*node*/false, /*valid*/false };
+    // v5..v8 carry the msg-meta tail over the v1..v4 base layout; decode the base from version - 4.
+    const bool has_msg = version >= SLOT_META_VERSION           + SLOT_META_VERSION_MSG_TAIL &&
+                         version <= SLOT_META_VERSION_MEDIA_NODE + SLOT_META_VERSION_MSG_TAIL;
+    const uint32_t base = has_msg ? version - SLOT_META_VERSION_MSG_TAIL : version;
+    switch (base) {
+        case SLOT_META_VERSION:            return { /*media*/false, /*node*/false, /*msg*/has_msg, /*valid*/true };
+        case SLOT_META_VERSION_MEDIA:      return { /*media*/true,  /*node*/false, /*msg*/has_msg, /*valid*/true };
+        case SLOT_META_VERSION_NODE:       return { /*media*/false, /*node*/true,  /*msg*/has_msg, /*valid*/true };
+        case SLOT_META_VERSION_MEDIA_NODE: return { /*media*/true,  /*node*/true,  /*msg*/has_msg, /*valid*/true };
+        default:                           return { /*media*/false, /*node*/false, /*msg*/false,   /*valid*/false };
     }
 }
 
@@ -507,7 +525,9 @@ bool slot_meta_write(const std::string & state_filepath,
                      bool     is_node   = false, // true => v3 delta-node meta (with parent + range)
                      uint64_t parent_id = 0,     // parent node's chain_hash (0 = root)
                      uint32_t range_lo  = 0,     // this node's .bin holds KV cells [range_lo,
-                     uint32_t range_hi  = 0);    // range_hi); ignored for a whole snapshot
+                     uint32_t range_hi  = 0,     // range_hi); ignored for a whole snapshot
+                     uint32_t msg_count = 0,     // message count for the msg-meta tail; 0 = no tail
+                     uint32_t boundary  = 0);    // SLOT_BOUNDARY_*, written only when msg_count > 0
 
 // Read a .meta sidecar (version-aware: v1, v2, v3 and v4). Returns true and fills the
 // outputs iff a valid sidecar exists; any short read / bad magic / unknown version /
@@ -532,7 +552,9 @@ bool slot_meta_read(const std::string & state_filepath,
                     std::vector<server_media_record> & media_out,
                     uint64_t * parent_out   = nullptr,
                     uint32_t * range_lo_out = nullptr,
-                    uint32_t * range_hi_out = nullptr);
+                    uint32_t * range_hi_out = nullptr,
+                    uint32_t * msg_count_out = nullptr, // msg-meta tail; 0 when absent (v1-v4)
+                    uint32_t * boundary_out  = nullptr); // SLOT_BOUNDARY_*, GENERATED when absent
 
 //
 // auto disk cache block chain hashing
