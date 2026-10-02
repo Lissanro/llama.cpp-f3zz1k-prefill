@@ -3376,6 +3376,13 @@ private:
                 if (c.boundary == SLOT_BOUNDARY_CONTEXT) {
                     continue; // system-prompt base: never compacted
                 }
+                // image-boundary pairing: a pre-image checkpoint's main is its turn's full cache
+                // (gb), which shares its message count. The current turn's checkpoint (same count
+                // as the new tip) is kept with the tip; an older one shares its gb's offset below
+                // and is kept or dropped with it — never removed on its own.
+                if (c.boundary == SLOT_BOUNDARY_IMAGE && c.msg_count == new_msg_count) {
+                    continue; // kept with its full cache (the new tip)
+                }
                 const bool placeable = c.msg_count > 0 && c.msg_count < new_msg_count;
                 if (!placeable) {
                     to_delete.insert(c.path); // old/text unit: cannot be placed, pushed away
@@ -3899,8 +3906,9 @@ private:
         }
         // Write cells [0, B_img) as a WHOLE-state v1 ROOT: lo == 0 and hi == B_img == toks.size() so
         // auto_publish_snapshot takes the whole-root branch (text-only prefix => media empty, parent_id 0).
-        // The message count matches the full prompt's (the images are cut from the last message only).
-        const uint32_t msg_count = slot.task ? (uint32_t) slot.task->params.msg_count : 0;
+        // The message count matches its turn's full cache (gb = prompt + reply), so the trailing
+        // compaction keeps or drops this pre-image checkpoint in lock-step with that full cache.
+        const uint32_t msg_count = slot.task ? (uint32_t) slot.task->params.msg_count + 1 : 0;
         auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/B_img,
                               ckpt_hash, bhs, /*kb=*/kb, cur_fp,
                               /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,

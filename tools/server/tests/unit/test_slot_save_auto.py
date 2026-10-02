@@ -778,6 +778,63 @@ def test_trailing_compaction_n6():
     assert _grow_trailing_conversation(6, 10) == _expected_trailing(10, 6)
 
 
+def _expected_trailing_media(n_turns: int, trailing: int):
+    """Expected disk set for a media trailing conversation. The first turn carries the first
+    image, so its pre-image checkpoint (msg_count matching turn 1's full cache) is the only
+    image-boundary unit — later turns restore past it rather than cold-prefilling through the
+    first-image boundary again. It pairs with turn 1's full cache and is kept or dropped with it
+    by the trailing compaction; every turn's full cache (gb) follows the anchor-representative
+    rule."""
+    out = []
+    for state in _expected_trailing(n_turns, trailing):
+        msgs = [m for m, _ in state]
+        entry = [(m, 0) for m in msgs]
+        if 2 in msgs:  # turn 1's full cache is kept => its paired pre-image checkpoint is too
+            entry.append((2, 2))
+        out.append(sorted(entry))
+    return out
+
+
+def _grow_trailing_media_conversation(trailing: int, n_turns: int):
+    """Grow a multi-turn media conversation (every user turn carries the same frozen image),
+    restarting each turn so the shutdown flush persists the full cache and the trailing compaction
+    pairs each pre-image checkpoint with its full cache. Returns the disk (msg_count, boundary)
+    set after each turn."""
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    history = []
+    states = []
+    for turn in range(1, n_turns + 1):
+        s = make_vision_server(auto=True)
+        s.n_ctx = 2048  # tinygemma3 n_ctx_train is small; keep the media conversation short
+        s.slot_save_trailing = trailing
+        s.start()
+        history.append({"role": "user", "content": [
+            # a pre-image text long enough to span a chunk-safe block, or the pre-image
+            # checkpoint is not armed (B_img below the hash block size)
+            {"type": "text", "text": f"Message number {turn}. Describe the picture in detail. " * 2},
+            {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
+        ]})
+        res = s.make_request("POST", "/chat/completions", data={
+            "temperature": 0, "max_tokens": 4, "messages": list(history),
+        })
+        assert res.status_code == 200
+        reply = res.body["choices"][0]["message"]["content"]
+        s.stop()
+        history.append({"role": "assistant", "content": reply})
+        states.append(_trailing_disk_counts())
+    return states
+
+
+def test_trailing_compaction_image_boundary():
+    """An image-boundary checkpoint pairs with its turn's full cache (gb), sharing its message
+    count, so the trailing compaction keeps or drops them together: a turn's pre-image checkpoint
+    survives exactly as long as its full cache does, and is never compacted away on its own.
+    trailing=3 makes the compaction bite by turn 3 so a short media conversation (bounded by the
+    tiny model's context) still exercises the pairing."""
+    assert _grow_trailing_media_conversation(3, 4) == _expected_trailing_media(4, 3)
+
+
 def test_vision_incremental_writes_v4_delta_node():
     """End-to-end media delta: with --slot-save-incremental, a conversation turn that EXTENDS an
     already-persisted media prefix is restored from disk and re-saved as a v4 media delta node —
