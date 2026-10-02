@@ -842,7 +842,9 @@ bool slot_meta_write(const std::string & state_filepath,
                      uint32_t msg_count,
                      uint32_t boundary) {
     // msg_count > 0 selects the msg-meta tail (message count + boundary type); a text completion
-    // passes 0 and keeps the byte-frozen v1-v4 base layout.
+    // passes 0 and keeps the byte-frozen v1-v4 base layout. A non-default boundary (e.g. the
+    // system-prompt CONTEXT base) forces the tail too, so its type survives even at msg_count 0.
+    const bool has_msg_meta = msg_count > 0 || boundary != SLOT_BOUNDARY_GENERATED;
     // (is_node, media.empty()) selects v1/v2/v3/v4 — the combination is_node && !media.empty()
     // is a v4 media delta node (media tail + node tail), no longer refused.
     // caps mirror the reader's: an over-cap or identity-less record would produce a
@@ -877,7 +879,7 @@ bool slot_meta_write(const std::string & state_filepath,
     };
     put_u32(SLOT_META_MAGIC);
     // single write-side version mapping point ({whole|node} x {text|media} x {msg-tail}).
-    put_u32(slot_meta_version_for(is_node, !media.empty(), msg_count > 0));
+    put_u32(slot_meta_version_for(is_node, !media.empty(), has_msg_meta));
     put_u64(fp.fp_model);
     put_u32(fp.fp_n_vocab);
     put_u32(fp.fp_n_ctx_train);
@@ -932,7 +934,7 @@ bool slot_meta_write(const std::string & state_filepath,
         put_u32(range_lo);
         put_u32(range_hi);
     }
-    if (msg_count > 0) {
+    if (has_msg_meta) {
     // v5-v8: appended msg-meta section (message count + boundary type), after any media/node tail.
         put_u32(msg_count);
         put_u32(boundary);
@@ -1143,7 +1145,7 @@ bool slot_meta_read(const std::string & state_filepath,
         if (!get_u32(msg_count) || !get_u32(boundary)) {
             return fail();
         }
-        if (boundary > SLOT_BOUNDARY_IMAGE) {
+        if (boundary > SLOT_BOUNDARY_CONTEXT) {
             return fail(); // unknown boundary type: corrupt or a newer format this binary rejects
         }
         if (msg_count_out) { *msg_count_out = msg_count; }

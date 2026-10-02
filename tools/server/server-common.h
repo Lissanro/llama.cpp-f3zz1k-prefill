@@ -319,6 +319,10 @@ static constexpr uint32_t SLOT_META_VERSION_MSG_TAIL = 4u;
 static constexpr uint32_t SLOT_BOUNDARY_GENERATED = 0u;
 static constexpr uint32_t SLOT_BOUNDARY_PROMPT    = 1u;
 static constexpr uint32_t SLOT_BOUNDARY_IMAGE     = 2u;
+// CONTEXT (cb) is the shared system-prompt base (the mid-prefill context checkpoint). It is a
+// special case the trailing compaction never removes: the shared preamble stays reusable no
+// matter how far behind the tip it falls.
+static constexpr uint32_t SLOT_BOUNDARY_CONTEXT   = 3u;
 // Version map (the 2x2 of {whole|delta-node} x {text|media}): v1 whole text, v2 whole media,
 // v3 text delta node, v4 media delta node. The mapping between a (is_node, has_media) pair and
 // the version byte lives in exactly ONE place per direction — slot_meta_version_for (write) and

@@ -403,17 +403,21 @@ LLAMA_TOKEN_NULL = -1
 
 
 def parse_meta(path: str):
-    """Parse a .meta sidecar (v1 or v2) per the slot_meta_write layout; asserts exact EOF."""
+    """Parse a .meta sidecar (v1/v2 base layout, or v5/v6 with the msg-meta tail) per the
+    slot_meta_write layout; asserts exact EOF. Returns the BASE version (v1/v2): a msg-meta unit
+    normalizes onto its pre-msg-meta layout (v5 -> v1, v6 -> v2)."""
     with open(path, "rb") as f:
         data = f.read()
     magic, version = struct.unpack_from("<II", data, 0)
     assert magic == SLOT_META_MAGIC
+    has_msg = 5 <= version <= 8  # v5..v8 = v1..v4 + msg-meta tail
+    base = version - 4 if has_msg else version
     tok_count = struct.unpack_from("<I", data, SLOT_META_TOKS_OFF)[0]
     off = SLOT_META_TOKS_OFF + 4 + 8  # skip tok_count + chain_hash
     toks = list(struct.unpack_from(f"<{tok_count}i", data, off))
     off += 4 * tok_count
     media = []
-    if version == 2:
+    if base == 2:
         fp_mmproj = struct.unpack_from("<Q", data, off)[0]
         assert fp_mmproj != 0
         off += 8
@@ -429,8 +433,10 @@ def parse_meta(path: str):
                 "id": data[off:off + id_len],
             })
             off += id_len
+    if has_msg:
+        off += 8  # msg-meta tail: message count + boundary type
     assert off == len(data), f"trailing bytes in {path}"
-    return version, toks, media
+    return base, toks, media
 
 
 def test_vision_save_writes_v2_unit():
@@ -619,14 +625,18 @@ def read_v2_metas():
 
 
 def parse_meta_node(path: str):
-    """Parse a .meta sidecar of ANY version (v1..v4), returning the media tail AND the delta-node
-    tail. Mirrors parse_meta but does not stop at v2: a v3 text-delta / v4 media-delta node appends
-    parent_id + range_lo + range_hi (media-then-node order). A whole snapshot reports the implicit
-    root (parent_id=0, range_lo=0, range_hi=tok_count). Asserts exact EOF."""
+    """Parse a .meta sidecar of ANY version (v1..v4, or v5..v8 with the msg-meta tail), returning
+    the media tail AND the delta-node tail. Mirrors parse_meta but does not stop at the base media
+    version: a v3/v7 text-delta / v4/v8 media-delta node appends parent_id + range_lo + range_hi
+    (media-then-node order). A whole snapshot reports the implicit root (parent_id=0, range_lo=0,
+    range_hi=tok_count). The returned "version" is the BASE version (v1..v4): a msg-meta unit
+    normalizes onto its pre-msg-meta layout (v5->v1 .. v8->v4). Asserts exact EOF."""
     with open(path, "rb") as f:
         data = f.read()
     magic, version = struct.unpack_from("<II", data, 0)
     assert magic == SLOT_META_MAGIC
+    has_msg = 5 <= version <= 8  # v5..v8 = v1..v4 + msg-meta tail
+    base = version - 4 if has_msg else version
     tok_count = struct.unpack_from("<I", data, SLOT_META_TOKS_OFF)[0]
     off = SLOT_META_TOKS_OFF + 4
     chain_hash = struct.unpack_from("<Q", data, off)[0]
@@ -634,7 +644,7 @@ def parse_meta_node(path: str):
     toks = list(struct.unpack_from(f"<{tok_count}i", data, off))
     off += 4 * tok_count
     media = []
-    if version in (2, 4):
+    if base in (2, 4):
         off += 8  # fp_mmproj
         n_media = struct.unpack_from("<I", data, off)[0]
         off += 4
@@ -646,11 +656,13 @@ def parse_meta_node(path: str):
                           "nx": nx, "ny": ny, "is_audio": is_audio, "id": data[off:off + id_len]})
             off += id_len
     parent_id, range_lo, range_hi = 0, 0, tok_count
-    if version in (3, 4):
+    if base in (3, 4):
         parent_id, range_lo, range_hi = struct.unpack_from("<QII", data, off)
         off += 16
+    if has_msg:
+        off += 8  # msg-meta tail: message count + boundary type
     assert off == len(data), f"trailing bytes in {path}"
-    return {"version": version, "tok_count": tok_count, "toks": toks, "chain_hash": chain_hash,
+    return {"version": base, "tok_count": tok_count, "toks": toks, "chain_hash": chain_hash,
             "media": media, "parent_id": parent_id, "range_lo": range_lo, "range_hi": range_hi}
 
 
