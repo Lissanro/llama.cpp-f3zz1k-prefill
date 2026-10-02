@@ -666,6 +666,118 @@ def parse_meta_node(path: str):
             "media": media, "parent_id": parent_id, "range_lo": range_lo, "range_hi": range_hi}
 
 
+def _read_msg_boundary(path: str):
+    """Read the msg-meta tail (message count + boundary type) of a v5-v8 sidecar, (0, GENERATED)
+    for a pre-msg-meta file. The tail is always the last 8 bytes of the sidecar."""
+    with open(path, "rb") as f:
+        data = f.read()
+    version = struct.unpack_from("<I", data, 4)[0]
+    if 5 <= version <= 8:
+        return struct.unpack_from("<II", data, len(data) - 8)
+    return 0, 0
+
+
+def _trailing_disk_counts():
+    """Sorted (msg_count, boundary) of every auto-cache unit currently on disk."""
+    out = []
+    for f in glob.glob(os.path.join(CACHE_DIR, "*.bin.meta")):
+        out.append(_read_msg_boundary(f))
+    return sorted(out)
+
+
+def _grow_trailing_conversation(trailing: int, n_turns: int):
+    """Drive a chat conversation that grows by one user+reply per turn, restarting the server each
+    turn so the shutdown flush persists the new full (gb) snapshot and the trailing compaction runs
+    on it. The reply is fed back into the history so consecutive snapshots are exact prefixes of
+    each other. Returns the disk (msg_count, boundary) set after each turn."""
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    history = []
+    states = []
+    for turn in range(1, n_turns + 1):
+        s = ServerPreset.tinygemma3()
+        s.n_ctx = 2048
+        s.n_slots = 1
+        s.temperature = 0.0
+        s.slot_save_path = CACHE_DIR
+        s.slot_save_auto = True
+        s.slot_save_trailing = trailing
+        s.slot_save_min_tokens = 0
+        s.slot_save_block = 16
+        s.start()
+        history.append({"role": "user", "content": f"Message number {turn}."})
+        res = s.make_request("POST", "/chat/completions", data={
+            "temperature": 0, "max_tokens": 4, "messages": list(history),
+        })
+        assert res.status_code == 200
+        reply = res.body["choices"][0]["message"]["content"]
+        s.stop()  # shutdown flush persists gb(msg=2*turn) and compacts the trail
+        history.append({"role": "assistant", "content": reply})
+        states.append(_trailing_disk_counts())
+    return states
+
+
+def _expected_trailing(n_turns: int, trailing: int):
+    """Expected disk (msg_count, boundary) set after each turn of a trailing-compaction
+    conversation, mirroring the server-side anchor-representative rule. The message count grows
+    by 2 each turn (a user message + the generated reply), so turn t has tip msg_count 2*t and a
+    snapshot msg_count m sits at offset (2*t - m). Offsets {1, 2} (capped by the item limit)
+    survive plus, for each power-of-two anchor 4..oldest (oldest = 2^(trailing-2)), the largest
+    offset past the previous anchor's pick — a filler under a missing anchor is kept so the far
+    coverage is not lost before it can reach the anchor."""
+    oldest = (1 << (trailing - 2)) if trailing >= 2 else 0
+    disk = []  # msg_counts currently on disk
+    states = []
+    for turn in range(1, n_turns + 1):
+        tip = 2 * turn
+        cands = disk[:]     # the older snapshots; the tip is the new save
+        disk.append(tip)
+        keep = []
+        trail = []
+        for m in cands:
+            off = tip - m
+            if off <= 2 and off <= oldest:
+                keep.append(m)
+            else:
+                trail.append((off, m))
+        prev = 2
+        trail.sort()
+        anchor = 4
+        while anchor <= oldest:
+            best = None
+            for off, m in trail:
+                if prev < off <= anchor:
+                    best = off
+            if best is not None:
+                keep.append(tip - best)
+                prev = best
+            anchor <<= 1
+        disk = keep + [tip]
+        states.append(sorted((m, 0) for m in disk))
+    return states
+
+
+def test_trailing_compaction_n4():
+    """--slot-save-trailing 4 keeps the tip plus trailing offsets {1, 2} and the largest filler at
+    or below anchor 4 (oldest 2^(4-2)=4): the snapshots two and four messages back stay on disk,
+    the rest of the trail is compacted away. Verified per-turn against the anchor-representative
+    rule."""
+    assert _grow_trailing_conversation(4, 7) == _expected_trailing(7, 4)
+
+
+def test_trailing_compaction_n5():
+    """--slot-save-trailing 5 (oldest 2^(5-2)=8) keeps a filler under the missing offset-8 anchor
+    so it survives to reach that anchor, where trailing=4 would have dropped it at offset 6.
+    Verified per-turn against the anchor-representative rule."""
+    assert _grow_trailing_conversation(5, 8) == _expected_trailing(8, 5)
+
+
+def test_trailing_compaction_n6():
+    """--slot-save-trailing 6 (oldest 2^(6-2)=16) keeps the offset-8 and offset-16 anchors covered
+    across a longer conversation. Verified per-turn against the anchor-representative rule."""
+    assert _grow_trailing_conversation(6, 10) == _expected_trailing(10, 6)
+
+
 def test_vision_incremental_writes_v4_delta_node():
     """End-to-end media delta: with --slot-save-incremental, a conversation turn that EXTENDS an
     already-persisted media prefix is restored from disk and re-saved as a v4 media delta node —

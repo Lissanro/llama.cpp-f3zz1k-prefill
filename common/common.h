@@ -762,6 +762,7 @@ struct common_params {
     // most one interval of work without forcing a multi-GB write on every response. 0 = flush on
     // every task completion (no interval gating). Default: 1800 (30 min). Requires --slot-save-auto.
     int32_t slot_save_flush_interval_sec = 1800;
+    bool    slot_save_flush_interval_sec_set = false; // true once --slot-save-flush-interval is given
     std::string media_path; // path to directory for loading media files
 
     float slot_prompt_similarity = 0.1f;

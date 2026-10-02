@@ -93,6 +93,10 @@ struct task_params {
 
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
+    // number of chat messages in the request (0 for a text completion); the trailing compaction
+    // uses it to compute how many messages behind each auto-cache snapshot is. Robust (the
+    // request message count), unlike the delimiter-based message_spans which can come up empty.
+    int32_t msg_count = 0;
 
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)

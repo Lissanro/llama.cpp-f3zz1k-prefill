@@ -3365,16 +3365,46 @@ private:
         const uint32_t oldest_allowed = N >= 2 ? (uint32_t) (1u << (N - 2)) : 0u;
         std::unordered_set<std::string> to_delete;
         if (new_msg_count > 0) {
+            // trailing-offset keep: offsets {1, 2} (capped by the item limit) always survive; for
+            // each power-of-two anchor 4..oldest (oldest = 2^(N-2)) the largest offset past the
+            // previous anchor's pick survives, so a filler under a missing anchor is not dropped
+            // before it can reach a far anchor (a powers-only rule would lose that coverage).
+            // Everything else on the trail is compacted away. CONTEXT and non-placeable old/text
+            // units are handled out of band.
+            std::vector<std::pair<uint32_t, std::string>> trail; // (offset, path) past the {1,2} cap
             for (const auto & c : candidates) {
                 if (c.boundary == SLOT_BOUNDARY_CONTEXT) {
-                    continue;
+                    continue; // system-prompt base: never compacted
                 }
                 const bool placeable = c.msg_count > 0 && c.msg_count < new_msg_count;
-                const uint32_t offset = placeable ? new_msg_count - c.msg_count : 0;
-                const bool keep = placeable && offset <= oldest_allowed &&
-                                  (offset <= 2 || (offset & (offset - 1)) == 0);
-                if (!keep) {
-                    to_delete.insert(c.path);
+                if (!placeable) {
+                    to_delete.insert(c.path); // old/text unit: cannot be placed, pushed away
+                    continue;
+                }
+                const uint32_t offset = new_msg_count - c.msg_count;
+                if (offset <= 2 && offset <= oldest_allowed) {
+                    continue; // {1, 2} within the item limit always survive
+                }
+                trail.push_back({offset, c.path});
+            }
+            std::sort(trail.begin(), trail.end()); // offset ascending
+            std::unordered_set<uint32_t> keep_offsets;
+            uint32_t prev = 2;
+            for (uint32_t anchor = 4; anchor <= oldest_allowed; anchor <<= 1) {
+                uint32_t best = 0;
+                for (const auto & t : trail) {
+                    if (t.first > prev && t.first <= anchor) {
+                        best = t.first; // ascending scan: last in-range is the largest
+                    }
+                }
+                if (best != 0) {
+                    keep_offsets.insert(best);
+                    prev = best;
+                }
+            }
+            for (const auto & t : trail) {
+                if (keep_offsets.count(t.first) == 0) {
+                    to_delete.insert(t.second);
                 }
             }
         } else {
@@ -3870,7 +3900,7 @@ private:
         // Write cells [0, B_img) as a WHOLE-state v1 ROOT: lo == 0 and hi == B_img == toks.size() so
         // auto_publish_snapshot takes the whole-root branch (text-only prefix => media empty, parent_id 0).
         // The message count matches the full prompt's (the images are cut from the last message only).
-        const uint32_t msg_count = slot.task ? (uint32_t) slot.task->params.message_spans.spans.size() : 0;
+        const uint32_t msg_count = slot.task ? (uint32_t) slot.task->params.msg_count : 0;
         auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/B_img,
                               ckpt_hash, bhs, /*kb=*/kb, cur_fp,
                               /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,
@@ -3949,7 +3979,7 @@ private:
         // boundary so a byte-identical resend's longest-prefix lookup finds it at the deepest one. The
         // message count is the rendered input messages (no generated reply yet); text completion leaves
         // it 0 so the byte-frozen v1-v4 layout holds.
-        const uint32_t msg_count = (uint32_t) slot.task->params.message_spans.spans.size();
+        const uint32_t msg_count = (uint32_t) slot.task->params.msg_count;
         auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/n_prompt,
                               full_hash, bhs, /*kb=*/ bhs.size() - 1, cur_fp,
                               /*media=*/ media, /*parent_id=*/0, /*allow_compact=*/ true,
@@ -4194,7 +4224,7 @@ private:
         // Message count for the msg-meta tail: chat completions carry message spans (one per
         // rendered message); text completion leaves it 0 so the byte-frozen v1-v4 layout holds.
         // +1 accounts for the newly generated reply (this is the 0-behind full cache).
-        const uint32_t base_msgs = (uint32_t) wtask->params.message_spans.spans.size();
+        const uint32_t base_msgs = (uint32_t) wtask->params.msg_count;
         const uint32_t msg_count = base_msgs == 0 ? 0 : base_msgs + 1;
         auto_publish_snapshot(slot, ctx_tgt, toks,
                               /*lo=*/ have_parent ? (int32_t) parent_hi : 0,
@@ -6458,7 +6488,7 @@ private:
                         // byte-frozen v1-v2). +1 accounts for the generated reply (a manual save is a
                         // 0-behind full cache), so trailing compaction can place it in the chain.
                         const auto & mtask = slot->task ? slot->task : slot->task_prev;
-                        const uint32_t base_msgs = mtask ? (uint32_t) mtask->params.message_spans.spans.size() : 0;
+                        const uint32_t base_msgs = mtask ? (uint32_t) mtask->params.msg_count : 0;
                         const uint32_t msg_count = base_msgs == 0 ? 0 : base_msgs + 1;
                         if (!slot_meta_write(filepath, cur_fp, tokens, 0, media,
                                              /*is_node=*/false, /*parent_id=*/0, /*range_lo=*/0, /*range_hi=*/0,
@@ -8635,6 +8665,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
 
             task.params.message_spans = task.tokens.find_message_spans(delimiters);
+            task.params.msg_count = json_value(data, "message_count", 0);
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;

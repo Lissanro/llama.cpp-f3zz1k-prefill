@@ -3825,6 +3825,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("--slot-save-flush-interval must be >= -1");
             }
             params.slot_save_flush_interval_sec = value;
+            params.slot_save_flush_interval_sec_set = true;
         }
     ).set_env("LLAMA_ARG_SLOT_SAVE_FLUSH_INTERVAL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

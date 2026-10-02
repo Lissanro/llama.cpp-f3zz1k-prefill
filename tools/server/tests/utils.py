@@ -83,6 +83,7 @@ class ServerProcess:
     slot_save_context_min_tokens: int | None = None
     slot_save_image_boundary: bool = False
     slot_save_prompt_boundary: bool | None = None
+    slot_save_trailing: int | None = None
     slot_restore_min_tokens: int | None = None
     slot_save_idle_seconds: int | None = None
     slot_save_flush_interval_sec: int | None = None
@@ -251,6 +252,8 @@ class ServerProcess:
             server_args.append("--slot-save-image-boundary")
         if self.slot_save_prompt_boundary is not None:
             server_args.append("--slot-save-prompt-boundary" if self.slot_save_prompt_boundary else "--no-slot-save-prompt-boundary")
+        if self.slot_save_trailing is not None:
+            server_args.extend(["--slot-save-trailing", self.slot_save_trailing])
         if self.slot_restore_min_tokens is not None:
             server_args.extend(["--slot-restore-min-tokens", self.slot_restore_min_tokens])
         if self.slot_save_idle_seconds is not None:

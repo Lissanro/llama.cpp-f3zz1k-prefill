@@ -127,6 +127,17 @@ int llama_server(int argc, char ** argv) {
         }
     }
 
+    // the trailing compaction flushes every turn (on the shutdown/idle/reassign save sites), so
+    // the periodic on-completion flush is redundant with it. A default-on flush interval is
+    // silently disabled under trailing; explicitly setting one alongside it is an error.
+    if (params.slot_save_trailing_set && params.slot_save_trailing >= 1) {
+        if (params.slot_save_flush_interval_sec_set && params.slot_save_flush_interval_sec >= 0) {
+            SRV_ERR("%s", "--slot-save-flush-interval is not compatible with --slot-save-trailing (the trailing compaction already flushes every turn)\n");
+            return 1;
+        }
+        params.slot_save_flush_interval_sec = -1; // trailing governs: disable the periodic flush
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
 
