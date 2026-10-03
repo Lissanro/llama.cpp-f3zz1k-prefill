@@ -1485,14 +1485,18 @@ struct server_slot {
             state             = SLOT_STATE_IDLE;
             auto_idle_flushed = false; // fresh idle period: eligible for a timed idle flush again
 
-            // do not keep context of the child slots - the parent's context is enough
-            if (task->is_child()) {
-                prompt_clear();
-            }
+            // do not keep context of the child slots - the parent's context is enough. But flush
+            // first: the clear must run AFTER callback_on_release (which carries the periodic flush)
+            // so the child's cache is persisted to disk before it is dropped, never purged unsaved.
+            const bool was_child = task->is_child();
 
             reset();
 
             callback_on_release(id);
+
+            if (was_child) {
+                prompt_clear();
+            }
         }
     }
 
@@ -6595,6 +6599,14 @@ private:
                         }
                     }
 
+                    // Flush the slot's current KV to disk before do_slot_restore clears it to load
+                    // the chosen snapshot: the cache must never be purged without a disk copy first
+                    // (the operator may later return to this conversation or extend it). Dedup makes
+                    // this a no-op when the state was already persisted.
+                    if (auto_cache_enabled()) {
+                        auto_save_slot_if_useful(*slot, "pre-restore");
+                    }
+
                     // Shared restore body (also used by the transparent auto-restore path): loads the
                     // composed chain into seq slot->id, sets just_restored + restored_logits, rebuilds
                     // the FULL-model checkpoint. On a load failure the slot seq is cleared and we error.
@@ -6955,6 +6967,15 @@ private:
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
+                // Flush the full pre-shift state to disk before the seq_rm below discards
+                // [n_keep, n_keep + n_discard): the cache must never be shifted/purged/truncated
+                // without a disk copy first (a later return to the un-shifted prompt, a context
+                // extension, or another branch may need it). Dedup makes this a no-op when the
+                // state was already persisted.
+                if (auto_cache_enabled()) {
+                    auto_save_slot_if_useful(slot, "pre-context-shift");
+                }
+
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
@@ -7223,6 +7244,46 @@ private:
                             if (slot.task->params.cache_prompt) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+
+                                // Flush the slot's full current state to disk BEFORE anything below can
+                                // destroy it: the auto-restore may CLEAR the slot to load a disk
+                                // snapshot, and keep_first(n_past) + the seq_rm after it truncate the
+                                // divergent tail [n_past, old_end). When the incoming prompt does not
+                                // match the resident cache (n_past < size) that tail would otherwise be
+                                // lost - the get_available_slot save only fires for f_keep < 0.5 or an
+                                // LRU pick, so a [0.5, 1.0) branch point is never saved there. A pure
+                                // extension (n_past == size) has no tail, so this is a no-op; the
+                                // callee's dedup makes it cheap whenever the state was already persisted.
+                                // A just-restored state is itself already on disk (auto or manual
+                                // snapshot), so re-saving it here would only duplicate a multi-GB file.
+                                if (auto_cache_enabled() && !slot.just_restored && n_past < (int) slot.prompt.tokens.size()) {
+                                    auto_save_slot_if_useful(slot, "pre-truncation");
+                                }
+
+                                // A just-restored state whose continuation must roll the resident
+                                // sequence back past the memory's limit is unusable HERE: do_slot_restore
+                                // cleared its context checkpoints, so the checkpoint search below cannot
+                                // salvage the over-limit rollback (the seq_rm would abort, see the
+                                // do_reset guard). Clear it so the auto-restore below treats the slot as
+                                // empty and loads the longest on-disk snapshot that IS a legal restore
+                                // (whole-prefix for FULL/RS, block-clamped for PART) instead of falling
+                                // through to a cold prefill. The resident state is itself a disk
+                                // snapshot, so clearing it loses nothing.
+                                if (slot.just_restored) {
+                                    const llama_pos resident_rollback = slot.prompt.tokens.pos_next() - n_past;
+                                    const bool resident_rollback_too_far =
+                                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                         resident_rollback > (llama_pos) llama_n_rs_seq(ctx_tgt));
+                                    if (resident_rollback_too_far) {
+                                        SLT_INF(slot, "resident restored state needs a %d-token rollback beyond the memory's limit; clearing it so auto-restore can load a usable snapshot\n", resident_rollback);
+                                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
+                                        slot.prompt.tokens.clear();
+                                        slot.prompt.checkpoints.clear();
+                                        slot.just_restored = false;
+                                        n_past = 0;
+                                    }
+                                }
 
                                 // ===== AUTO-RESTORE: cold/cross-process KV reuse from disk (opt-in) ==========
                                 // If the in-memory match (n_past) is POOR and the disk index holds a snapshot
@@ -7722,24 +7783,6 @@ private:
 
                         slot.n_prompt_tokens_cache = n_past;
                         slot.n_prompt_tokens_processed = 0;
-
-                        // Persist the slot's full pre-truncation state to disk before keep_first
-                        // below (and the seq_rm after it) discard the divergent tail [n_past,
-                        // old_end). The get_available_slot save site only fires when update_cache is
-                        // set (f_keep < 0.5 or an LRU pick); a branch point with f_keep in
-                        // [0.5, 1.0) reuses the slot (update_cache == false) so its old full state is
-                        // never saved there, and the tail is about to be lost forever. A pure
-                        // extension (f_keep == 1.0, n_past == old length) has no tail, so this is a
-                        // no-op for the common growing-conversation turn. The callee's dedup makes it
-                        // a cheap no-op whenever the state was already persisted (get_available_slot,
-                        // idle flush, or periodic flush), so it only writes for the genuinely-unsaved
-                        // branch. Placed before keep_first so the saved token stream and KV still
-                        // describe the full old state; after an auto_restore the slot's tokens equal
-                        // the restored snapshot (n_past == n_tokens) so this is skipped, and the
-                        // restore-continue fast path returns above before reaching here.
-                        if (auto_cache_enabled() && n_past < (int) slot.prompt.tokens.size()) {
-                            auto_save_slot_if_useful(slot, "context-shift");
-                        }
 
                         slot.prompt.tokens.keep_first(n_past);
 
