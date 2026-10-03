@@ -7657,7 +7657,19 @@ private:
                                     }
 
                                     if (do_reset) {
-                                        if (slot_was_restored) {
+                                        // A disk-restored state whose continuation must roll the resident
+                                        // sequence back past the memory's limit cannot keep n_past: the
+                                        // seq_rm after keep_first below would ggml_abort (FULL cannot roll
+                                        // back at all; RS is bounded by n_rs_seq). A manual load that does
+                                        // not match the request must never crash, so fall back to a cold
+                                        // re-processing of the whole prompt instead of keeping n_past.
+                                        const llama_pos rollback = slot.prompt.tokens.pos_next() - n_past;
+                                        const bool rollback_too_far =
+                                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                             rollback > (llama_pos) llama_n_rs_seq(ctx_tgt));
+
+                                        if (slot_was_restored && !rollback_too_far) {
                                             // After an auto-restore the KV already holds the restored
                                             // prefix and checkpoints were cleared, so do_reset (no
                                             // checkpoint found) must NOT discard it — keep n_past so
@@ -7666,8 +7678,12 @@ private:
                                             // defeating the restore.
                                             SLT_INF(slot, "no checkpoint found but slot was disk-restored, keeping n_past = %d\n", n_past);
                                         } else {
-                                            SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
-                                                    "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                            if (slot_was_restored) {
+                                                SLT_WRN(slot, "disk-restored state needs a %d-token rollback, beyond the memory's rollback limit - forcing full prompt re-processing\n", rollback);
+                                            } else {
+                                                SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                                        "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                            }
                                             pos_next = 0;
                                             n_past = 0;
                                         }
