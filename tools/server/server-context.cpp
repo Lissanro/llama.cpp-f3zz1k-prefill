@@ -7340,12 +7340,28 @@ private:
                                     // how many candidates were considered and why each was not loaded, so a
                                     // cache that fails to restore is diagnosable from the normal log.
                                     if (restored == 0) {
-                                        if (cands.empty()) {
-                                            SLT_INF(slot, "auto-restore: no indexed snapshot candidates for this %zu-token request; full prefill\n",
-                                                    input_tokens.size());
+                                        // n_past is the resident in-memory prefix actually reused (recomputed
+                                        // after every candidate attempt). The rejections above concern DISK
+                                        // snapshots only - the in-memory cache is a separate, still-usable
+                                        // source of reuse, so report the real prefill scope instead of an
+                                        // unconditional (misleading) "full prefill".
+                                        const size_t n_suffix = input_tokens.size() - (size_t) std::max(n_past, 0);
+                                        if (n_past > 0) {
+                                            if (cands.empty()) {
+                                                SLT_INF(slot, "auto-restore: no indexed disk-snapshot candidates for this %zu-token request; reusing the in-memory cache (%d tokens), prefilling the %zu-token suffix\n",
+                                                        input_tokens.size(), n_past, n_suffix);
+                                            } else {
+                                                SLT_INF(slot, "auto-restore: no usable disk snapshot among %zu candidate(s) for this %zu-token request [%s]; reusing the in-memory cache (%d tokens), prefilling the %zu-token suffix\n",
+                                                        cands.size(), input_tokens.size(), rej_summary.c_str(), n_past, n_suffix);
+                                            }
                                         } else {
-                                            SLT_INF(slot, "auto-restore: no usable snapshot among %zu candidate(s) for this %zu-token request [%s]; full prefill\n",
-                                                    cands.size(), input_tokens.size(), rej_summary.c_str());
+                                            if (cands.empty()) {
+                                                SLT_INF(slot, "auto-restore: no indexed disk-snapshot candidates for this %zu-token request; full prefill (no in-memory cache either)\n",
+                                                        input_tokens.size());
+                                            } else {
+                                                SLT_INF(slot, "auto-restore: no usable disk snapshot among %zu candidate(s) for this %zu-token request [%s]; full prefill (no in-memory cache either)\n",
+                                                        cands.size(), input_tokens.size(), rej_summary.c_str());
+                                            }
                                         }
                                     }
                                 }
