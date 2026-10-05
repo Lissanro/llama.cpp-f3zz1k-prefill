@@ -4219,14 +4219,18 @@ private:
         // persists; `media` tiles its NULL cells exactly.
         llama_tokens toks = prompt_has_media ? slot.prompt.tokens.get_cell_tokens()
                                              : slot.prompt.tokens.get_text_tokens();
-        // Strip trailing EOG tokens before saving. The model's termination EOG is a stop marker, not
-        // part of the conversation: the next turn's re-rendered request omits it, and the resident KV
-        // does not hold it either, so prompt.tokens runs one cell past the real state. Saving it makes
-        // the snapshot diverge from the request at its last token, so the restore rejects the whole
-        // snapshot and the cache is lost. A whole-state save at the stripped length serialises the
-        // true pre-EOG state.
-        while (!toks.empty() && llama_vocab_is_eog(vocab, toks.back())) {
-            toks.pop_back();
+        // Truncate to the resident KV length before saving. prompt.tokens runs one token past the
+        // real state: the last sampled token is appended to prompt.tokens for the next decode batch
+        // but is NOT decoded into the KV once generation stops (EOS, cancel, or a stop limit), so it
+        // is a stale suffix the in-memory cache never holds - and it is whatever was sampled last,
+        // not necessarily an EOG. Saving it makes the snapshot one token longer than the real state
+        // and diverges from the request at its last token, so the restore rejects the whole snapshot
+        // and the cache is lost (the in-memory cache, at kv_len tokens, stays usable). Truncate to
+        // the resident KV length so the saved stream is exactly the state the in-memory cache holds.
+        const llama_pos kv_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        const size_t kv_len = kv_pos_max >= 0 ? (size_t) kv_pos_max + 1 : 0;
+        if (kv_len > 0 && toks.size() > kv_len) {
+            toks.resize(kv_len);
         }
         if (!media.empty()) {
             // chunk-completeness tripwire: process_mtmd_chunk() only ever appends whole chunks
