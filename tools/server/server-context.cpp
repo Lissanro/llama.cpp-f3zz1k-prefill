@@ -1153,6 +1153,28 @@ struct server_slot {
     // armed once per task, cleared (-> -1) after the save. -1 = not armed (option off / no media).
     int32_t media_save_pos = -1;
 
+    // --- trailing-cache chain reconstruction (--slot-save-trailing) ---
+    // On a MULTI-MESSAGE prefill (continuing a large chat in one prompt, returning to a fork,
+    // adding a scripted batch), the trailing chain must be rebuilt as if the chat had been built
+    // turn-by-turn: a checkpoint at each trailing offset (behind 1,2,4,8...) whose message
+    // boundary lies inside the prefill range. Armed once at task launch (sorted ascending by
+    // pos). The prefill loop clamps the batch at the NEXT boundary (front), and the post-decode
+    // hook whole-saves [0, front.pos) with front.msg_count the instant the slot is resident
+    // there (sound for dense/SWA/RS/FULL, same argument as ctx_save_pos), then pops the front.
+    // behind-1 (msg M, the full prompt) is saved separately at DONE_PROMPT, not in this list.
+    struct trailing_save_point {
+        int32_t  pos;        // block-aligned, chunk-safe token boundary (the prompt-of-msg_count state)
+        uint32_t msg_count;  // the trailing offset's message count (tip M+1 minus behind-k)
+    };
+    std::vector<trailing_save_point> trailing_saves;
+
+    // The reused prefix length (n_past) captured at task launch, before this task's prefill ran.
+    // 0 means a fully cold prefill (nothing reused/restored); > 0 means the prompt prefix came
+    // from a restore or in-memory reuse. Used to gate the trailing prompt-boundary (behind-1)
+    // save to cold prefills: on a warm turn the restored trailing item already covers the
+    // regenerate case, so the exact-prompt snapshot would only add a redundant transient file.
+    int32_t n_past_at_launch = -1;
+
     // --- KV restore-reuse (logits sidecar) ---
     // Full-vocab logits of this slot's most recently sampled token, captured at sample time
     // (only populated for FULL models when --slot-save-path is set; RS/recurrent contexts are
@@ -3447,6 +3469,24 @@ private:
         if (!to_delete.empty()) {
             auto_index_drop_missing_locked();
         }
+        // Log the resulting trailing chain (INFO, visible without verbose) so the current cache state
+        // is inspectable: the new tip plus every kept older snapshot with its boundary marker (gb =
+        // full cache, pb = prompt-boundary, ib = image-boundary) and message-count offset. CONTEXT
+        // bases are permanent and omitted; compacted files are listed individually above.
+        if (new_msg_count > 0) {
+            std::string chain;
+            for (const auto & c : candidates) {
+                if (c.boundary == SLOT_BOUNDARY_CONTEXT || to_delete.count(c.path)) {
+                    continue;
+                }
+                const char * b = c.boundary == SLOT_BOUNDARY_IMAGE ? "ib" : c.boundary == SLOT_BOUNDARY_PROMPT ? "pb" : "gb";
+                char tmp[64];
+                snprintf(tmp, sizeof tmp, "%s msg=%u (off %u)", b, c.msg_count, new_msg_count - c.msg_count);
+                chain += chain.empty() ? tmp : std::string(", ") + tmp;
+            }
+            SRV_INF("auto cache: trailing tip gb msg=%u; chain [%s]; compacted %zu file(s)\n",
+                    new_msg_count, chain.c_str(), to_delete.size());
+        }
     }
 
     // AUTO-SAVE: persist a slot's KV before it is discarded, keyed by its token-prefix block hash.
@@ -3856,6 +3896,119 @@ private:
                               /*why=*/ "context-base");
     }
 
+    // Compute the trailing-chain reconstruction boundaries for a multi-message prefill (a large
+    // continued chat submitted in one request). When the whole history is prefilled in one shot the
+    // turn-by-turn trailing snapshots were never persisted, so the chain is rebuilt here: a save point
+    // is armed at each keep-rule offset (powers of two 2,4,8... up to 2^(N-2); behind-1 is the full
+    // prompt and is saved at DONE_PROMPT by auto_save_prompt_boundary, so only k >= 2 get mid-prefill
+    // points). msg_count == the rendered message count is required for the position mapping
+    // (spans[num_messages + 1 - k].pos is the prompt-of-(num_messages + 1 - k)-messages boundary); a
+    // mismatch skips the reconstruction rather than misplace boundaries. Points are block-aligned down,
+    // sorted ascending, and dedup happens per-point at the save hook (exact-prefix check).
+    std::vector<server_slot::trailing_save_point> compute_trailing_save_points(server_slot & slot, int32_t n_past) {
+        std::vector<server_slot::trailing_save_point> out;
+        if (!auto_cache_enabled() || params_base.slot_save_trailing < 1 || params_base.slot_save_incremental) {
+            return out;
+        }
+        if (!slot.task || !slot.task->need_sampling() || slot.task->params.msg_count <= 0) {
+            return out;
+        }
+        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
+            return out;
+        }
+        if (slot.prompt.tokens.has_media()) {
+            return out; // text-only: media makes the block-hash chain sparse; media prompts keep behind-1 via the prompt-boundary save
+        }
+        const auto & spans = slot.task->params.message_spans.spans;
+        const int32_t num_messages = (int32_t) spans.size();
+        if (num_messages == 0) {
+            return out; // no message boundaries -> cannot map msg_counts to positions
+        }
+        if (num_messages != slot.task->params.msg_count) {
+            SLT_INF(slot, "trailing reconstruction skipped: msg_count %d != rendered messages %d (prompt_end=%d)\n",
+                    slot.task->params.msg_count, num_messages, slot.task->n_tokens());
+            return out;
+        }
+        const int32_t prompt_end = slot.task->n_tokens();
+        const int N = params_base.slot_save_trailing;
+        const uint32_t oldest = N >= 2 ? (1u << (N - 2)) : 0u;
+        const int B = params_base.slot_save_block;
+        const int32_t floor_len = std::max(B, params_base.slot_save_min_tokens);
+        for (uint32_t k = 2; k <= oldest; k <<= 1) {
+            const int32_t msg_idx = num_messages + 1 - (int32_t) k; // boundary = start of message msg_idx
+            if (msg_idx < 1 || msg_idx >= num_messages) {
+                continue; // offset reaches past the first message
+            }
+            int32_t pos = spans[msg_idx].pos;
+            pos -= B > 0 ? pos % B : 0; // block-align down
+            if (pos < floor_len || pos <= n_past || pos >= prompt_end) {
+                continue;
+            }
+            out.push_back({pos, (uint32_t) msg_idx});
+        }
+        std::sort(out.begin(), out.end(), [](const auto & a, const auto & b) { return a.pos < b.pos; });
+        for (const auto & pt : out) {
+            SLT_INF(slot, "trailing reconstruction: candidate point msg_count=%u pos=%d (n_past=%d prompt_end=%d oldest=%u)\n",
+                    pt.msg_count, pt.pos, n_past, prompt_end, oldest);
+        }
+        return out;
+    }
+
+    // Fire one armed trailing-reconstruction save point (slot.trailing_saves.front()) at the instant a
+    // cold-prefilling slot is resident at exactly point.pos (clamped there, this batch decoded). The
+    // resident sequence IS the true whole state at point.pos, so the whole-save is sound for dense, SWA
+    // and recurrent/hybrid - the same argument as the mid-prefill base save. Text-only, block-aligned,
+    // exact-prefix dedup; the point is popped on fire and on every definitive-skip path.
+    void auto_save_trailing_point(server_slot & slot) {
+        if (!auto_cache_enabled() || params_base.slot_save_incremental) {
+            slot.trailing_saves.clear();
+            return;
+        }
+        if (slot.trailing_saves.empty()) {
+            return;
+        }
+        if (slot.prompt.tokens.has_media() || !are_lora_equal(slot.lora, params_base.lora_adapters)) {
+            slot.trailing_saves.clear();
+            return;
+        }
+        const auto point = slot.trailing_saves.front();
+        const int32_t pos = point.pos;
+        if (!slot.task || pos <= 0 || pos >= slot.task->n_tokens()) {
+            slot.trailing_saves.erase(slot.trailing_saves.begin());
+            return;
+        }
+        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
+        if ((int32_t) toks.size() != pos) {
+            return; // defensive: the hook must fire with the slot resident at exactly pos
+        }
+        const int B = params_base.slot_save_block;
+        if (B <= 0 || (pos % B) != 0) {
+            slot.trailing_saves.erase(slot.trailing_saves.begin());
+            return;
+        }
+        const auto bhs = auto_block_hashes(toks, {}, B, cur_fp.fp_model, cur_fp.fp_mmproj);
+        const size_t kb = (size_t) (pos / B) - 1;
+        if (kb >= bhs.size()) {
+            slot.trailing_saves.erase(slot.trailing_saves.begin());
+            return;
+        }
+        const uint64_t ckpt_hash = bhs[kb];
+        {
+            std::lock_guard<std::mutex> lk(auto_idx.mtx);
+            if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) pos)) {
+                slot.trailing_saves.erase(slot.trailing_saves.begin());
+                return; // dedup: an exact-prefix snapshot already covers this boundary
+            }
+        }
+        SLT_INF(slot, "trailing reconstruction: save msg_count=%u pos=%d\n", point.msg_count, pos);
+        auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/pos,
+                              ckpt_hash, bhs, /*kb=*/kb, cur_fp,
+                              /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,
+                              /*msg_count=*/point.msg_count, /*boundary=*/SLOT_BOUNDARY_PROMPT,
+                              /*why=*/ "trailing-point");
+        slot.trailing_saves.erase(slot.trailing_saves.begin());
+    }
+
     // FIRST-IMAGE-BOUNDARY whole-save (--slot-save-image-boundary): persist the pre-image text prefix
     // [0, media_save_pos) at the instant a cold-prefilling media slot is resident at exactly
     // media_save_pos (clamped there, this batch decoded, strictly before the first media chunk). The
@@ -3935,13 +4088,11 @@ private:
         if (params_base.slot_save_incremental) {
             return; // delta cache is incompatible: a whole prompt root cannot join a delta chain
         }
-        // standalone option (--slot-save-prompt-boundary): disabled when trailing compaction governs
-        // (--slot-save-trailing >= 1). Trailing keeps its own trail and the 1-behind is just another
-        // item in it (present at N >= 2), never a special case - so the two are not compatible and
-        // trailing takes priority regardless of command-line order.
-        if (params_base.slot_save_trailing >= 1) {
-            return;
-        }
+        // Under trailing compaction this save IS the offset-1 (1-behind) trail item - the full prompt
+        // a regenerate of the latest message restores on a whole-prefix-only model - so it must still
+        // fire (the keep rule retains offset 1). Without it the trailing chain has a gap at offset 1:
+        // the release tip is offset 0 and earlier tips sit at offsets >= 2, leaving nothing at the
+        // prompt boundary a regenerate needs.
         if (!params_base.slot_save_prompt_boundary) {
             return; // standalone option disabled
         }
@@ -3950,6 +4101,15 @@ private:
         }
         if (!slot.task || !slot.task->need_sampling()) {
             return; // generative tasks only (COMPLETION/INFILL)
+        }
+        // Under trailing, the behind-1 exact-prompt snapshot is only worth its file for the
+        // trailing-chain reconstruction: a COLD MULTI-MESSAGE prefill (a large continued chat with no
+        // trailing item to restore from). A warm turn restores a trailing item that already covers the
+        // regenerate case, and a single-message (turn-1) prompt's regenerate is a corner case. Gate to
+        // cold multi-message prefills so the turn-by-turn chain is unchanged.
+        if (params_base.slot_save_trailing >= 1 &&
+            (slot.n_past_at_launch > 0 || slot.task->params.msg_count <= 1)) {
+            return; // not the reconstruction: warm turn, or a single-message prompt
         }
         if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
             return; // fp captures the global LoRA set (invariant 3)
@@ -3992,9 +4152,12 @@ private:
         // message count is the rendered input messages (no generated reply yet); text completion leaves
         // it 0 so the byte-frozen v1-v4 layout holds.
         const uint32_t msg_count = (uint32_t) slot.task->params.msg_count;
+        // allow_compact stays off: the trailing compaction must run after the release tip (gb) with
+        // the tip's message count as the offset reference; running it here would take the pb's count
+        // and shift every older snapshot's offset by one, mis-placing the chain.
         auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/n_prompt,
                               full_hash, bhs, /*kb=*/ bhs.size() - 1, cur_fp,
-                              /*media=*/ media, /*parent_id=*/0, /*allow_compact=*/ true,
+                              /*media=*/ media, /*parent_id=*/0, /*allow_compact=*/ false,
                               msg_count, SLOT_BOUNDARY_PROMPT,
                               /*why=*/ "prompt-boundary");
     }
@@ -4046,8 +4209,17 @@ private:
         // Media prompts: get_cell_tokens() — the cell-aligned list (media cells
         // LLAMA_TOKEN_NULL) whose length equals the KV cell count llama_state_seq_save_file
         // persists; `media` tiles its NULL cells exactly.
-        const llama_tokens toks = prompt_has_media ? slot.prompt.tokens.get_cell_tokens()
-                                                   : slot.prompt.tokens.get_text_tokens();
+        llama_tokens toks = prompt_has_media ? slot.prompt.tokens.get_cell_tokens()
+                                             : slot.prompt.tokens.get_text_tokens();
+        // Strip trailing EOG tokens before saving. The model's termination EOG is a stop marker, not
+        // part of the conversation: the next turn's re-rendered request omits it, and the resident KV
+        // does not hold it either, so prompt.tokens runs one cell past the real state. Saving it makes
+        // the snapshot diverge from the request at its last token, so the restore rejects the whole
+        // snapshot and the cache is lost. A whole-state save at the stripped length serialises the
+        // true pre-EOG state.
+        while (!toks.empty() && llama_vocab_is_eog(vocab, toks.back())) {
+            toks.pop_back();
+        }
         if (!media.empty()) {
             // chunk-completeness tripwire: process_mtmd_chunk() only ever appends whole chunks
             // to prompt.tokens (and keep_first() refuses mid-chunk cuts), so a prompt cannot
@@ -6921,6 +7093,11 @@ private:
                 auto_save_media_boundary(slot);
                 slot.media_save_pos = -1; // one-shot: neither re-clamp nor re-save this task
             }
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT &&
+                !slot.trailing_saves.empty() &&
+                slot.prompt.n_tokens() == slot.trailing_saves.front().pos) {
+                auto_save_trailing_point(slot); // pops the fired point; the prefill then continues to the next
+            }
         }
         // ===== end MID-PREFILL BASE =====================================================
     }
@@ -7918,6 +8095,22 @@ private:
                         }
                         // ===== end ARM =============================================================
 
+                        // ===== ARM the trailing-chain reconstruction (multi-message prefill) =========
+                        // A large continued chat submitted in one request never persisted the turn-by-
+                        // turn trailing snapshots; rebuild the chain mid-prefill so the trailing
+                        // compaction keeps offsets as if built turn-by-turn. COLD only (points past
+                        // n_past are skipped inside), text-only, dedup per-point at the save hook.
+                        slot.n_past_at_launch = n_past; // reused prefix length, for the behind-1 cold gate
+                        slot.trailing_saves.clear();
+                        if (auto_cache_enabled() && params_base.slot_save_trailing >= 1) {
+                            slot.trailing_saves = compute_trailing_save_points(slot, n_past);
+                            if (!slot.trailing_saves.empty()) {
+                                SLT_INF(slot, "trailing reconstruction: armed %zu save points (first pos=%d)\n",
+                                        slot.trailing_saves.size(), slot.trailing_saves.front().pos);
+                            }
+                        }
+                        // ===== end ARM =============================================================
+
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
@@ -8057,6 +8250,12 @@ private:
                         // first-image-boundary checkpoint (--slot-save-image-boundary): stop this batch
                         // EXACTLY at the pre-image boundary, the same mechanism as the ctx_save_pos clamp.
                         if (slot.media_save_pos > 0 && slot.prompt.n_tokens() == slot.media_save_pos) {
+                            break;
+                        }
+
+                        // trailing-chain reconstruction: stop this batch EXACTLY at the next armed
+                        // trailing boundary, the same mechanism as the ctx_save_pos clamp.
+                        if (!slot.trailing_saves.empty() && slot.prompt.n_tokens() == slot.trailing_saves.front().pos) {
                             break;
                         }
 
