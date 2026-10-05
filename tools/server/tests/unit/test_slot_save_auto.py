@@ -885,6 +885,39 @@ def test_trailing_compaction_image_boundary():
     assert _grow_trailing_media_conversation(3, 4) == _expected_trailing_media(4, 3)
 
 
+def test_trailing_reconstruction_cold_multimessage():
+    """A large continued chat submitted in ONE cold prompt must rebuild the trailing chain as if
+    built turn-by-turn: mid-prefill whole-saves at the keep-rule offsets (behind 2, 4, ...), the
+    prompt-boundary behind-1 at DONE_PROMPT, and the release tip. Sends 8 canned messages (msg_count
+    8, tip msg_count 9) with trailing=4 and expects the offset-1/2/4 chain on disk. This also
+    exercises the message-delimiter boundary mapping the reconstruction relies on."""
+    s = ServerPreset.tinygemma3()
+    s.n_ctx = 2048
+    s.n_slots = 1
+    s.temperature = 0.0
+    s.slot_save_path = CACHE_DIR
+    s.slot_save_auto = True
+    s.slot_save_trailing = 4
+    s.slot_save_min_tokens = 0
+    s.slot_save_block = 16
+    s.jinja = True  # the reconstruction maps message boundaries via the template's delimiters
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    s.start()
+    history = []
+    for i in range(1, 4):
+        history.append({"role": "user", "content": f"Message number {i}."})
+        history.append({"role": "assistant", "content": f"Reply number {i}."})
+    history.append({"role": "user", "content": "Message number 4."})
+    res = s.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": history,
+    })
+    assert res.status_code == 200
+    s.stop()  # flush the release tip and run the trailing compaction over the reconstructed chain
+    # tip msg=8 (gb); behind-1 msg=7 (pb, the full prompt); behind-2 msg=6 (pb); behind-4 msg=4 (pb).
+    assert _trailing_disk_counts() == [(4, 1), (6, 1), (7, 1), (8, 0)]
+
+
 def test_vision_incremental_writes_v4_delta_node():
     """End-to-end media delta: with --slot-save-incremental, a conversation turn that EXTENDS an
     already-persisted media prefix is restored from disk and re-saved as a v4 media delta node —

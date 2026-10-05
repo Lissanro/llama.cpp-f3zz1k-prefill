@@ -3924,9 +3924,15 @@ private:
         if (num_messages == 0) {
             return out; // no message boundaries -> cannot map msg_counts to positions
         }
-        if (num_messages != slot.task->params.msg_count) {
-            SLT_INF(slot, "trailing reconstruction skipped: msg_count %d != rendered messages %d (prompt_end=%d)\n",
-                    slot.task->params.msg_count, num_messages, slot.task->n_tokens());
+        const int32_t msg_count = slot.task->params.msg_count;
+        // The rendered spans may include the trailing generation prompt as an extra message start
+        // (the template emits the assistant delimiter to prime the reply), so num_messages can be
+        // msg_count or msg_count + 1. Fewer spans than messages means the boundaries cannot be
+        // mapped, so skip. The mapping below indexes the spans by msg_count (the request's message
+        // count), which is correct in both cases.
+        if (num_messages < msg_count) {
+            SLT_INF(slot, "trailing reconstruction skipped: msg_count %d > rendered messages %d (prompt_end=%d)\n",
+                    msg_count, num_messages, slot.task->n_tokens());
             return out;
         }
         const int32_t prompt_end = slot.task->n_tokens();
@@ -3935,9 +3941,11 @@ private:
         const int B = params_base.slot_save_block;
         const int32_t floor_len = std::max(B, params_base.slot_save_min_tokens);
         for (uint32_t k = 2; k <= oldest; k <<= 1) {
-            const int32_t msg_idx = num_messages + 1 - (int32_t) k; // boundary = start of message msg_idx
+            // behind-k state = the prompt of (msg_count + 1 - k) messages; its boundary is the start
+            // of the next message (0-indexed span msg_count - k + 1).
+            const int32_t msg_idx = msg_count - (int32_t) k + 1;
             if (msg_idx < 1 || msg_idx >= num_messages) {
-                continue; // offset reaches past the first message
+                continue; // offset reaches past the first message or past the rendered spans
             }
             int32_t pos = spans[msg_idx].pos;
             pos -= B > 0 ? pos % B : 0; // block-align down
