@@ -150,6 +150,33 @@ On startup you'll see a log line confirming it's on:
 auto disk prompt cache enabled: indexed 3 prefix boundaries from /home/you/kvcache/mymodel/ (block=256)
 ```
 
+### Recommended: trailing cache for a long-running conversation
+
+For a server that carries one long conversation (regenerating replies, editing earlier messages,
+rewriting history), add `--slot-save-trailing`. It keeps the `N` most recent snapshots of the
+conversation chain at the keep-rule offsets (1 message behind, 2 behind, 4, 8 ...) and removes the
+older smaller exact-prefix ones, so a history rewrite or regenerate still finds a usable snapshot
+instead of losing the cache. It is the strongest of the auto-cache modes and is what the fork's
+production servers run:
+
+```bash
+./build/bin/llama-server \
+  -m /path/to/model.gguf \
+  -c 262144 -ngl 999 -fa on \
+  --slot-save-path ~/kvcache/mymodel \
+  --slot-save-auto \
+  --slot-save-trailing 8 \
+  --slot-save-max-mb 262144
+```
+
+Under `--slot-save-trailing` the trailing compaction flushes every turn, so the on-release periodic
+flush is auto-disabled (setting `--slot-save-flush-interval` explicitly alongside it is a startup
+error). Two behaviors are automatic and need no flags: a one-shot prefill of a large continued chat
+rebuilds the trailing chain mid-prefill (the turn-by-turn snapshots were never persisted), and the
+model's termination end-of-generation token is stripped before a snapshot is written so the next
+turn's re-rendered request matches it exactly (saving it made every release-tip snapshot diverge at
+its last token and the whole cache was lost on restart).
+
 ### Multimodal (image-capable) server
 
 Just add the auto-cache flags to your normal `--mmproj` command line — nothing special:
