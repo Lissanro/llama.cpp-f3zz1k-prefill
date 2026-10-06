@@ -3390,6 +3390,22 @@ private:
         const int N = params_base.slot_save_trailing;
         const uint32_t oldest_allowed = N >= 2 ? (uint32_t) (1u << (N - 2)) : 0u;
         std::unordered_set<std::string> to_delete;
+
+        // per-candidate keep/drop decision for the trailing-cache log: the N-behind offset, whether
+        // the snapshot survives, the keep-rule slot it fills (its own offset for {1,2}, the
+        // power-of-two anchor for a representative, 0 otherwise), and a one-line reason. Collected
+        // so the resulting cache state is inspectable at a glance (one candidate per line).
+        struct trail_decision {
+            uint32_t offset = 0;
+            uint32_t msg_count = 0;
+            uint32_t boundary = SLOT_BOUNDARY_GENERATED;
+            std::string path;
+            bool     kept = false;
+            uint32_t slot = 0;
+            const char * reason = "";
+        };
+        std::vector<trail_decision> decisions;
+
         if (new_msg_count > 0) {
             // trailing-offset keep: offsets {1, 2} (capped by the item limit) always survive; for
             // each power-of-two anchor 4..oldest (oldest = 2^(N-2)) the largest offset past the
@@ -3398,6 +3414,10 @@ private:
             // Everything else on the trail is compacted away. CONTEXT and non-placeable old/text
             // units are handled out of band.
             std::vector<std::pair<uint32_t, std::string>> trail; // (offset, path) past the {1,2} cap
+            std::map<std::string, const cand *> by_path;
+            for (const auto & c : candidates) {
+                by_path[c.path] = &c;
+            }
             for (const auto & c : candidates) {
                 if (c.boundary == SLOT_BOUNDARY_CONTEXT) {
                     continue; // system-prompt base: never compacted
@@ -3407,21 +3427,25 @@ private:
                 // as the new tip) is kept with the tip; an older one shares its gb's offset below
                 // and is kept or dropped with it — never removed on its own.
                 if (c.boundary == SLOT_BOUNDARY_IMAGE && c.msg_count == new_msg_count) {
+                    decisions.push_back({0, c.msg_count, c.boundary, c.path, true, 0, "image-boundary of the tip"});
                     continue; // kept with its full cache (the new tip)
                 }
                 const bool placeable = c.msg_count > 0 && c.msg_count < new_msg_count;
                 if (!placeable) {
                     to_delete.insert(c.path); // old/text unit: cannot be placed, pushed away
+                    decisions.push_back({0, c.msg_count, c.boundary, c.path, false, 0, "no message count (old/text unit)"});
                     continue;
                 }
                 const uint32_t offset = new_msg_count - c.msg_count;
                 if (offset <= 2 && offset <= oldest_allowed) {
+                    decisions.push_back({offset, c.msg_count, c.boundary, c.path, true, offset, "keep offset"});
                     continue; // {1, 2} within the item limit always survive
                 }
                 trail.push_back({offset, c.path});
             }
             std::sort(trail.begin(), trail.end()); // offset ascending
             std::unordered_set<uint32_t> keep_offsets;
+            std::map<uint32_t, uint32_t> off_to_anchor; // representative offset -> the anchor slot it fills
             uint32_t prev = 2;
             for (uint32_t anchor = 4; anchor <= oldest_allowed; anchor <<= 1) {
                 uint32_t best = 0;
@@ -3432,12 +3456,17 @@ private:
                 }
                 if (best != 0) {
                     keep_offsets.insert(best);
+                    off_to_anchor[best] = anchor;
                     prev = best;
                 }
             }
             for (const auto & t : trail) {
-                if (keep_offsets.count(t.first) == 0) {
+                const cand & c = *by_path[t.second];
+                if (keep_offsets.count(t.first)) {
+                    decisions.push_back({t.first, c.msg_count, c.boundary, c.path, true, off_to_anchor[t.first], "anchor representative"});
+                } else {
                     to_delete.insert(t.second);
+                    decisions.push_back({t.first, c.msg_count, c.boundary, c.path, false, 0, "not a keep offset"});
                 }
             }
         } else {
@@ -3458,7 +3487,6 @@ private:
         }
 
         for (const auto & path : to_delete) {
-            SRV_INF("auto cache: compacting %s\n", path.c_str());
             std::error_code dec;
             std::filesystem::remove(path, dec);
             std::filesystem::remove(slot_meta_sidecar_path(path), dec);
@@ -3469,23 +3497,44 @@ private:
         if (!to_delete.empty()) {
             auto_index_drop_missing_locked();
         }
-        // Log the resulting trailing chain (INFO, visible without verbose) so the current cache state
-        // is inspectable: the new tip plus every kept older snapshot with its boundary marker (gb =
-        // full cache, pb = prompt-boundary, ib = image-boundary) and message-count offset. CONTEXT
-        // bases are permanent and omitted; compacted files are listed individually above.
+        // Clear trailing-cache state log (INFO, visible without verbose): the N-behind array showing
+        // which keep-rule slots hold a snapshot ([0]=tip, [1]/[2] the {1,2} offsets, [4]/[8]/... the
+        // power-of-two anchors - an anchor filled by a smaller-offset representative shows its real
+        // offset), then each kept/compacted candidate on its own line with its offset and reason.
         if (new_msg_count > 0) {
-            std::string chain;
-            for (const auto & c : candidates) {
-                if (c.boundary == SLOT_BOUNDARY_CONTEXT || to_delete.count(c.path)) {
-                    continue;
-                }
-                const char * b = c.boundary == SLOT_BOUNDARY_IMAGE ? "ib" : c.boundary == SLOT_BOUNDARY_PROMPT ? "pb" : "gb";
-                char tmp[64];
-                snprintf(tmp, sizeof tmp, "%s msg=%u (off %u)", b, c.msg_count, new_msg_count - c.msg_count);
-                chain += chain.empty() ? tmp : std::string(", ") + tmp;
+            std::vector<uint32_t> slots;
+            for (uint32_t s = 1; s <= 2 && s <= oldest_allowed; ++s) { slots.push_back(s); }
+            for (uint32_t a = 4; a <= oldest_allowed; a <<= 1) { slots.push_back(a); }
+            std::string array;
+            {
+                char tmp[40];
+                snprintf(tmp, sizeof tmp, "[0]=msg%u(tip)", new_msg_count);
+                array = tmp;
             }
-            SRV_INF("auto cache: trailing tip gb msg=%u; chain [%s]; compacted %zu file(s)\n",
-                    new_msg_count, chain.c_str(), to_delete.size());
+            for (uint32_t s : slots) {
+                const trail_decision * d = nullptr;
+                for (const auto & dec : decisions) {
+                    if (dec.kept && dec.slot == s) { d = &dec; break; }
+                }
+                char tmp[80];
+                if (d == nullptr) {
+                    snprintf(tmp, sizeof tmp, " [%u]=None", s);
+                } else if (d->offset != s) {
+                    snprintf(tmp, sizeof tmp, " [%u]=msg%u(off%u)", s, d->msg_count, d->offset);
+                } else {
+                    snprintf(tmp, sizeof tmp, " [%u]=msg%u", s, d->msg_count);
+                }
+                array += tmp;
+            }
+            SRV_INF("auto cache: trailing tip msg=%u gb (trailing=%d, oldest=%u); N-behind%s\n",
+                    new_msg_count, N, oldest_allowed, array.c_str());
+            for (const auto & dec : decisions) {
+                const char * b = dec.boundary == SLOT_BOUNDARY_IMAGE ? "ib" : dec.boundary == SLOT_BOUNDARY_PROMPT ? "pb" : "gb";
+                const std::string fname = std::filesystem::path(dec.path).filename().string();
+                SRV_INF("auto cache:   %s [off %3u] msg=%-6u %s %s (%s)\n",
+                        dec.kept ? "keep" : "drop", dec.offset, dec.msg_count, b, fname.c_str(), dec.reason);
+            }
+            SRV_INF("auto cache: compacted %zu file(s)\n", to_delete.size());
         }
     }
 
@@ -7519,7 +7568,18 @@ private:
                                     // auto_index_lookup folds each chunk's identity into the boundary hashes.
                                     const auto cands = auto_index_lookup(input_tokens);
                                     int restored = 0;
-                                    std::string rej_summary;
+                                    // per-candidate result for the restore log (one per line). usable means the
+                                    // candidate is a complete verified prefix (passed the divergence, fingerprint
+                                    // and block-alignment gates) and was skipped only at the margin or restore
+                                    // floor because the in-memory cache is already at least as good - it is a real,
+                                    // restorable cache, just not a better one. The divergence/fingerprint/etc.
+                                    // rejections are unusable (not a valid prefix).
+                                    struct cand_result {
+                                        std::string fname;
+                                        std::string reason;
+                                        bool        usable = false;
+                                    };
+                                    std::vector<cand_result> cand_results;
                                     for (const auto & cand : cands) {
                                         // auto_restore_into_slot may CLEAR the slot
                                         // (KV seq + prompt.tokens) and then have do_slot_restore FAIL
@@ -7538,38 +7598,31 @@ private:
                                         if (restored > 0) {
                                             break; // restored; stop trying shorter candidates
                                         }
-                                        if (!rej_summary.empty()) {
-                                            rej_summary += "; ";
-                                        }
-                                        rej_summary += std::filesystem::path(cand.state_path).filename().string();
-                                        rej_summary += ": ";
-                                        rej_summary += rej_reason.empty() ? "rejected" : rej_reason;
+                                        const bool usable = rej_reason.rfind("in-memory match", 0) == 0 ||
+                                                            rej_reason.rfind("verified match", 0) == 0;
+                                        cand_results.push_back({std::filesystem::path(cand.state_path).filename().string(),
+                                                                rej_reason.empty() ? "rejected" : rej_reason, usable});
                                     }
                                     // Per-request restore stats at INFO level (visible without --verbose):
-                                    // how many candidates were considered and why each was not loaded, so a
-                                    // cache that fails to restore is diagnosable from the normal log.
+                                    // how many candidates were considered, how many are usable (valid prefixes,
+                                    // skipped only for in-memory), and why each was not loaded - one per line.
                                     if (restored == 0) {
-                                        // n_past is the resident in-memory prefix actually reused (recomputed
-                                        // after every candidate attempt). The rejections above concern DISK
-                                        // snapshots only - the in-memory cache is a separate, still-usable
-                                        // source of reuse, so report the real prefill scope instead of an
-                                        // unconditional (misleading) "full prefill".
+                                        const size_t n_usable = (size_t) std::count_if(cand_results.begin(), cand_results.end(),
+                                                                                       [](const cand_result & r) { return r.usable; });
                                         const size_t n_suffix = input_tokens.size() - (size_t) std::max(n_past, 0);
-                                        if (n_past > 0) {
-                                            if (cands.empty()) {
-                                                SLT_INF(slot, "auto-restore: no indexed disk-snapshot candidates for this %zu-token request; reusing the in-memory cache (%d tokens), prefilling the %zu-token suffix\n",
-                                                        input_tokens.size(), n_past, n_suffix);
-                                            } else {
-                                                SLT_INF(slot, "auto-restore: no usable disk snapshot among %zu candidate(s) for this %zu-token request [%s]; reusing the in-memory cache (%d tokens), prefilling the %zu-token suffix\n",
-                                                        cands.size(), input_tokens.size(), rej_summary.c_str(), n_past, n_suffix);
-                                            }
+                                        const bool have_mem = n_past > 0;
+                                        if (cands.empty()) {
+                                            SLT_INF(slot, "auto-restore: no indexed disk-snapshot candidates for this %zu-token request; %s\n",
+                                                    input_tokens.size(),
+                                                    have_mem ? "reusing the in-memory cache" : "full prefill (no in-memory cache either)");
                                         } else {
-                                            if (cands.empty()) {
-                                                SLT_INF(slot, "auto-restore: no indexed disk-snapshot candidates for this %zu-token request; full prefill (no in-memory cache either)\n",
-                                                        input_tokens.size());
-                                            } else {
-                                                SLT_INF(slot, "auto-restore: no usable disk snapshot among %zu candidate(s) for this %zu-token request [%s]; full prefill (no in-memory cache either)\n",
-                                                        cands.size(), input_tokens.size(), rej_summary.c_str());
+                                            SLT_INF(slot, "auto-restore: %zu candidate(s) for this %zu-token request, %zu usable; %s (%d tokens), prefilling the %zu-token suffix\n",
+                                                    cands.size(), input_tokens.size(), n_usable,
+                                                    have_mem ? "reusing the in-memory cache" : "full prefill (no in-memory cache either)",
+                                                    have_mem ? n_past : 0, n_suffix);
+                                            for (const auto & r : cand_results) {
+                                                SLT_INF(slot, "auto-restore:   [%s] %s: %s\n",
+                                                        r.usable ? "usable  " : "unusable", r.fname.c_str(), r.reason.c_str());
                                             }
                                         }
                                     }
