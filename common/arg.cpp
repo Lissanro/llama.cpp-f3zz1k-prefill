@@ -3795,6 +3795,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SLOT_SAVE_IMAGE_BOUNDARY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--slot-rewind-window"}, "N",
+        "general rewind window for the auto disk cache: allow rewinding within the last N tokens of "
+        "a whole-prefix-only snapshot (0 = disabled; whole-prefix-only classes stay exact). The "
+        "model class picks the mechanism: DENSE (partial-restore) already rewinds, so N is a no-op "
+        "for it; SWA spills the last N evicted cells and persists n_swa+N; RS/FULL persist sparse "
+        "rollback checkpoints so a rewind re-runs up to N tokens forward. Requires --slot-save-auto "
+        "(default: 0)",
+        [](common_params & params, int value) {
+            params.slot_rewind_window = value;
+            params.slot_rewind_window_set = true;
+        }
+    ).set_env("LLAMA_ARG_SLOT_REWIND_WINDOW").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-rewind-rs"},
+        {"--no-slot-rewind-rs"},
+        "allow a few-token rollback of a disk-restored RS/recurrent snapshot within the persisted "
+        "rollback tail (fixes the off-by-one regeneration case for RS models). Requires "
+        "--slot-save-auto (default: enabled)",
+        [](common_params & params, bool value) {
+            params.slot_rewind_rs = value;
+            params.slot_rewind_rs_set = true;
+        }
+    ).set_env("LLAMA_ARG_SLOT_REWIND_RS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--slot-restore-min-tokens"}, "N",
         string_format("skip an auto disk cache restore (reprocess the prompt instead) when the verified, "
                       "block-aligned matched prefix is below this many tokens; the reprocess beats a "

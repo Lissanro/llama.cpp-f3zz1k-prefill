@@ -763,6 +763,18 @@ struct common_params {
     // every task completion (no interval gating). Default: 1800 (30 min). Requires --slot-save-auto.
     int32_t slot_save_flush_interval_sec = 1800;
     bool    slot_save_flush_interval_sec_set = false; // true once --slot-save-flush-interval is given
+    // general rewind window for the auto disk cache: allow rewinding within the last N tokens of a
+    // whole-prefix-only snapshot. 0 = disabled (the default; whole-prefix-only classes stay exact).
+    // The model class picks the mechanism: DENSE (PART) already rewinds (no-op); SWA spills the last
+    // N evicted cells and persists n_swa+N; RS/FULL persist sparse rollback checkpoints so a rewind
+    // re-runs up to N tokens forward. Requires --slot-save-auto.
+    int32_t slot_rewind_window = 0;
+    bool    slot_rewind_window_set = false; // true once --slot-rewind-window is given explicitly
+    // allow a few-token rollback of a disk-restored RS/recurrent snapshot within the persisted
+    // rollback tail (fixes the off-by-one regeneration case for RS models). Default ON; disable
+    // only for testing. Requires --slot-save-auto.
+    bool    slot_rewind_rs = true;
+    bool    slot_rewind_rs_set = false; // true once --slot-rewind-rs / --no-slot-rewind-rs is given
     std::string media_path; // path to directory for loading media files
 
     float slot_prompt_similarity = 0.1f;

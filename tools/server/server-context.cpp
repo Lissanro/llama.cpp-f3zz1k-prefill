@@ -5004,6 +5004,26 @@ private:
             SRV_INF("auto disk prompt cache enabled: indexed %zu prefix boundaries from %s (block=%d)\n",
                     auto_idx.by_boundary.size(), params_base.slot_save_path.c_str(), params_base.slot_save_block);
         }
+        // Report the model's rewind class so a whole-prefix-only restore policy is diagnosable from
+        // the normal log. DENSE (PART, no SWA) rewinds per token already; SWA/FULL/RS are
+        // whole-prefix-only today. The --slot-rewind-window / --slot-rewind-rs mechanisms that would
+        // relax this are not yet implemented - this only reports the class and the configured window.
+        {
+            const char * rewind_class = "DENSE";
+            if (n_swa_mem > 0) {
+                rewind_class = "SWA";
+            } else if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+                rewind_class = "FULL";
+            } else if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                rewind_class = "RS";
+            } else if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+                rewind_class = "NO";
+            }
+            SRV_INF("rewind: model class = %s (seq_rm_type=%d, n_swa=%d); rewind window = %d; rs off-by-one = %s (rewind mechanisms not yet implemented)\n",
+                    rewind_class, (int) ctx_tgt_seq_rm_type, n_swa_mem,
+                    params_base.slot_rewind_window,
+                    params_base.slot_rewind_rs ? "on" : "off");
+        }
 
         if (!is_resume) {
             return init();
