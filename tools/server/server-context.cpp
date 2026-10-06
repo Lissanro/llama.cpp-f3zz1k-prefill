@@ -3954,6 +3954,22 @@ private:
     // (spans[num_messages + 1 - k].pos is the prompt-of-(num_messages + 1 - k)-messages boundary); a
     // mismatch skips the reconstruction rather than misplace boundaries. Points are block-aligned down,
     // sorted ascending, and dedup happens per-point at the save hook (exact-prefix check).
+    // The rendered message count (the template's message boundaries) is the authoritative count
+    // for the trailing cache's msg_count offsets. The raw request message count and the span count
+    // can disagree in both directions: the spans may include one priming span (the template's
+    // generation prompt), so spans.size() can be raw + 1; or the raw count can exceed the spans
+    // (the template merges tool-call messages or omits the continuation-target span). The count
+    // that maps cleanly onto the spans is the smaller of the two; use it, falling back to the raw
+    // count when no spans were parsed.
+    static int32_t eff_msg_count(const server_task & task) {
+        const auto & spans = task.params.message_spans.spans;
+        const int32_t raw = task.params.msg_count;
+        if (spans.empty()) {
+            return raw;
+        }
+        return std::min(raw, (int32_t) spans.size());
+    }
+
     std::vector<server_slot::trailing_save_point> compute_trailing_save_points(server_slot & slot, int32_t n_past) {
         std::vector<server_slot::trailing_save_point> out;
         if (!auto_cache_enabled() || params_base.slot_save_trailing < 1 || params_base.slot_save_incremental) {
@@ -3973,17 +3989,11 @@ private:
         if (num_messages == 0) {
             return out; // no message boundaries -> cannot map msg_counts to positions
         }
-        const int32_t msg_count = slot.task->params.msg_count;
-        // The rendered spans may include the trailing generation prompt as an extra message start
-        // (the template emits the assistant delimiter to prime the reply), so num_messages can be
-        // msg_count or msg_count + 1. Fewer spans than messages means the boundaries cannot be
-        // mapped, so skip. The mapping below indexes the spans by msg_count (the request's message
-        // count), which is correct in both cases.
-        if (num_messages < msg_count) {
-            SLT_INF(slot, "trailing reconstruction skipped: msg_count %d > rendered messages %d (prompt_end=%d)\n",
-                    msg_count, num_messages, slot.task->n_tokens());
-            return out;
-        }
+        // Use the rendered count, not the raw request count (see eff_msg_count). This is the count
+        // that maps cleanly onto the spans: it excludes a trailing priming span when one exists and
+        // uses the rendered span count when the raw count over-counts merged messages, so the
+        // boundary mapping below never indexes past the spans and the skip never fires spuriously.
+        const int32_t msg_count = eff_msg_count(*slot.task);
         const int32_t prompt_end = slot.task->n_tokens();
         const int N = params_base.slot_save_trailing;
         const uint32_t oldest = N >= 2 ? (1u << (N - 2)) : 0u;
@@ -4208,7 +4218,7 @@ private:
         // boundary so a byte-identical resend's longest-prefix lookup finds it at the deepest one. The
         // message count is the rendered input messages (no generated reply yet); text completion leaves
         // it 0 so the byte-frozen v1-v4 layout holds.
-        const uint32_t msg_count = (uint32_t) slot.task->params.msg_count;
+        const uint32_t msg_count = (uint32_t) eff_msg_count(*slot.task);
         // allow_compact stays off: the trailing compaction must run after the release tip (gb) with
         // the tip's message count as the offset reference; running it here would take the pb's count
         // and shift every older snapshot's offset by one, mis-placing the chain.
@@ -4469,7 +4479,7 @@ private:
         // Message count for the msg-meta tail: chat completions carry message spans (one per
         // rendered message); text completion leaves it 0 so the byte-frozen v1-v4 layout holds.
         // +1 accounts for the newly generated reply (this is the 0-behind full cache).
-        const uint32_t base_msgs = (uint32_t) wtask->params.msg_count;
+        const uint32_t base_msgs = (uint32_t) eff_msg_count(*wtask);
         const uint32_t msg_count = base_msgs == 0 ? 0 : base_msgs + 1;
         auto_publish_snapshot(slot, ctx_tgt, toks,
                               /*lo=*/ have_parent ? (int32_t) parent_hi : 0,
@@ -6753,7 +6763,7 @@ private:
                         // byte-frozen v1-v2). +1 accounts for the generated reply (a manual save is a
                         // 0-behind full cache), so trailing compaction can place it in the chain.
                         const auto & mtask = slot->task ? slot->task : slot->task_prev;
-                        const uint32_t base_msgs = mtask ? (uint32_t) mtask->params.msg_count : 0;
+                        const uint32_t base_msgs = mtask ? (uint32_t) eff_msg_count(*mtask) : 0;
                         const uint32_t msg_count = base_msgs == 0 ? 0 : base_msgs + 1;
                         if (!slot_meta_write(filepath, cur_fp, tokens, 0, media,
                                              /*is_node=*/false, /*parent_id=*/0, /*range_lo=*/0, /*range_hi=*/0,
