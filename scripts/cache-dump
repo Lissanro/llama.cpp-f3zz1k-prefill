@@ -26,6 +26,7 @@ companion file (strip or add the extension).
 """
 
 import argparse
+import json
 import os
 import signal
 import struct
@@ -68,6 +69,8 @@ def main():
     )
     parser.add_argument('path', help='Path to a .bin or .meta cache file')
     parser.add_argument('-o', '--output', help='Output file (default: stdout)')
+    parser.add_argument('-t', '--tokens', action='store_true',
+                        help='Dump raw token array as JSON instead of one-per-line')
     args = parser.parse_args()
 
     # Resolve the companion file
@@ -92,13 +95,21 @@ def main():
 
     # Output
     out = args.output if args.output else None
-    if out:
-        with open(out, 'w') as f:
-            for t in toks:
-                f.write('%d\n' % t)
+    if args.tokens:
+        data = json.dumps(list(toks))
+        if out:
+            with open(out, 'w') as f:
+                f.write(data)
+        else:
+            print(data)
     else:
-        for t in toks:
-            print(t)
+        if out:
+            with open(out, 'w') as f:
+                for t in toks:
+                    f.write('%d\n' % t)
+        else:
+            for t in toks:
+                print(t)
 
 
 if __name__ == '__main__':
