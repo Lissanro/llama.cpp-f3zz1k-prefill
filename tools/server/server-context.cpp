@@ -3049,6 +3049,14 @@ private:
                 break;
             }
         }
+        {
+            const size_t dn = disk_toks.size(), rn = req_cells.size();
+            SLT_INF(slot, "auto-restore: cand %s: disk %zu tokens (last2=%d,%d), req %zu tokens (last2=%d,%d), common prefix v=%zu\n",
+                    std::filesystem::path(cand.state_path).filename().string().c_str(),
+                    dn, dn >= 2 ? (int) disk_toks[dn-2] : -1, dn >= 1 ? (int) disk_toks[dn-1] : -1,
+                    rn, rn >= 2 ? (int) req_cells[rn-2] : -1, rn >= 1 ? (int) req_cells[rn-1] : -1,
+                    v);
+        }
         // Only WHOLE-block prefixes are valid reuse lengths (hash boundaries).
         const int B = params_base.slot_save_block;
         int n_keep_disk;
@@ -3063,14 +3071,20 @@ private:
             // No block-boundary clamp here: the whole snapshot is the only legal restore length.
             // Refuse BEFORE the multi-GB read so the candidate loop falls through to a SHORTER snapshot
             // that IS a whole prefix of this request (e.g. the mid-prefill context base).
-            if (v != disk_toks.size()) {
+            // Allow a snapshot that diverges ONLY at its last token (v == size-1): the extra
+            // trailing token is the stale sampled-but-undelivered one that the in-memory cache
+            // discards via the common-prefix match on every turn. keep_first(n_past) after the
+            // restore rewinds it the same way. Reject only a divergence deeper than the last token.
+            if (v != disk_toks.size() && v + 1 != disk_toks.size()) {
                 SLT_DBG(slot, "auto-restore: snapshot is not a whole prefix of the request "
                               "(verified %zu of %zu snapshot tokens; request %zu, seq_rm_type = %d, n_swa = %d) - skipping %s\n",
                         v, disk_toks.size(), req.size(), (int) ctx_tgt_seq_rm_type, n_swa_mem, cand.state_path.c_str());
                 if (rej_reason) { *rej_reason = string_format("snapshot diverges from request at token %zu of %zu", v, disk_toks.size()); }
                 return 0;
             }
-            n_keep_disk = (int) disk_toks.size();
+            // n_keep_disk is the verified common prefix length (v) for the MARGIN/floor gates below;
+            // the restore itself loads the full snapshot and keep_first(n_past) rewinds the tail.
+            n_keep_disk = (int) v;
         } else {
             // Reached for the ONE class restore_is_whole_prefix_only() rejects: PART with
             // n_swa_mem == 0 (plain attention), which supports per-token partial seq_rm. NO used to
@@ -3536,6 +3550,61 @@ private:
             }
             SRV_INF("auto cache: compacted %zu file(s)\n", to_delete.size());
         }
+    }
+
+    // INFO log of the current trailing-cache state on EVERY request (not just saves): the tip's
+    // message count and the N-behind keep-rule slots (which offsets hold a snapshot). Computed
+    // from the index without running compaction, so a request that restores nothing still shows
+    // the cache state it will be matched against.
+    void auto_log_trailing_state(server_slot & slot, const char * why) {
+        if (!auto_cache_enabled() || params_base.slot_save_trailing < 1) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(auto_idx.mtx);
+        // Collect unique snapshots (deduplicated by path; a snapshot reaches several boundaries).
+        std::map<std::string, const auto_cache_entry *> uniq;
+        for (const auto & kv : auto_idx.by_boundary) {
+            for (const auto & e : kv.second) {
+                if (e.msg_count > 0 && e.boundary != SLOT_BOUNDARY_CONTEXT) {
+                    uniq.emplace(e.state_path, &e);
+                }
+            }
+        }
+        if (uniq.empty()) {
+            return;
+        }
+        // Tip = highest msg_count among indexed snapshots.
+        uint32_t tip = 0;
+        for (const auto & kv : uniq) {
+            tip = std::max(tip, kv.second->msg_count);
+        }
+        const int N = params_base.slot_save_trailing;
+        const uint32_t oldest_allowed = N >= 2 ? (uint32_t) (1u << (N - 2)) : 0u;
+        std::vector<uint32_t> slots_list;
+        for (uint32_t s = 1; s <= 2 && s <= oldest_allowed; ++s) { slots_list.push_back(s); }
+        for (uint32_t a = 4; a <= oldest_allowed; a <<= 1) { slots_list.push_back(a); }
+        std::string array;
+        {
+            char tmp[48];
+            snprintf(tmp, sizeof tmp, "[0]=msg%u(tip)", tip);
+            array = tmp;
+        }
+        for (uint32_t s : slots_list) {
+            // Find a snapshot at offset == s (tip_msg - snap_msg == s).
+            const auto_cache_entry * found = nullptr;
+            for (const auto & kv : uniq) {
+                if (tip - kv.second->msg_count == s) { found = kv.second; break; }
+            }
+            char tmp[64];
+            if (found == nullptr) {
+                snprintf(tmp, sizeof tmp, " [%u]=None", s);
+            } else {
+                snprintf(tmp, sizeof tmp, " [%u]=msg%u", s, found->msg_count);
+            }
+            array += tmp;
+        }
+        SLT_INF(slot, "auto cache: trailing state [%s]: tip msg=%u (trailing=%d, oldest=%u); N-behind%s; %zu indexed msg-snapshots\n",
+                why, tip, N, oldest_allowed, array.c_str(), uniq.size());
     }
 
     // AUTO-SAVE: persist a slot's KV before it is discarded, keyed by its token-prefix block hash.
@@ -7576,8 +7645,19 @@ private:
                                     // FULL model, which needs a whole-prefix match) from shadowing a shorter
                                     // usable one at the same boundary. Media requests look up first-class:
                                     // auto_index_lookup folds each chunk's identity into the boundary hashes.
+                                    auto_log_trailing_state(slot, "pre-restore");
                                     const auto cands = auto_index_lookup(input_tokens);
                                     int restored = 0;
+                                    // INFO log: the in-memory cache the candidates are compared against, and
+                                    // each candidate's tail, so the extra-token divergence is directly visible.
+                                    {
+                                        const auto mem_cells = slot.prompt.tokens.get_cell_tokens();
+                                        const size_t mem_n = mem_cells.size();
+                                        const llama_token mem_t1 = mem_n >= 2 ? mem_cells[mem_n - 2] : -1;
+                                        const llama_token mem_t0 = mem_n >= 1 ? mem_cells[mem_n - 1] : -1;
+                                        SLT_INF(slot, "auto-restore: in-memory cache %zu tokens (last2=%d,%d), request %zu tokens; %zu candidate(s)\n",
+                                                mem_n, (int) mem_t1, (int) mem_t0, input_tokens.size(), cands.size());
+                                    }
                                     // per-candidate result for the restore log (one per line). usable means the
                                     // candidate is a complete verified prefix (passed the divergence, fingerprint
                                     // and block-alignment gates) and was skipped only at the margin or restore
