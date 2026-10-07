@@ -1071,6 +1071,160 @@ def test_vision_full_reuse():
     assert content_warm == content_cold
 
 
+def test_restore_continuation_reuses_cache_no_crash():
+    """Restart-restore with a continuation request: original prompt + the generated reply + a new
+    message. The disk snapshot must restore (cache_n > 0) and the request must complete without a
+    crash. In practice this scenario can produce a 1-token divergence (the stale sampled-but-
+    undelivered token), which the last-token-divergence restore path now tolerates; the assertion
+    is cache reuse + a successful completion, not a specific divergence count."""
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    # session 1: save a whole-prompt snapshot at shutdown
+    s1 = make_vision_server(auto=True)
+    s1.start()
+    r1 = s1.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 8,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": VISION_TEXT_PRE},
+            {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
+        ]}],
+    })
+    assert r1.status_code == 200
+    reply = r1.body["choices"][0]["message"]["content"]
+    s1.stop()  # shutdown flush publishes the snapshot
+    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 1
+
+    # session 2 (fresh process): continuation = original + generated reply + a new message. Must
+    # restore the snapshot (cache_n > 0) and complete without crashing.
+    s2 = make_vision_server(auto=True)
+    s2.start()
+    r2 = s2.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 8,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": VISION_TEXT_PRE},
+                {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
+            ]},
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": VISION_TEXT_STORY},
+        ],
+    })
+    assert r2.status_code == 200, f"continuation request must complete without crashing: {r2.body}"
+    cache_n = r2.body["timings"]["cache_n"]
+    assert cache_n > 0, f"continuation must reuse the disk cache; cache_n={cache_n}"
+    assert len(r2.body["choices"][0]["message"]["content"]) > 0
+    s2.stop()
+
+
+def test_restore_mismatch_no_crash():
+    """Restart-restore with a MISMATCHED continuation: original prompt + a DIFFERENT generated
+    reply (multi-token divergence, not just the last token). The snapshot is not a usable prefix,
+    so it may or may not be reused - but the request MUST complete without a crash, exactly as a
+    normal in-memory cache does regardless of the divergence length."""
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    # session 1: save a whole-prompt snapshot at shutdown
+    s1 = make_vision_server(auto=True)
+    s1.start()
+    r1 = s1.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 8,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": VISION_TEXT_PRE},
+            {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
+        ]}],
+    })
+    assert r1.status_code == 200
+    s1.stop()
+    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 1
+
+    # session 2: continuation with a completely different generated reply (many-token mismatch).
+    # The restore must NOT crash; it either restores a prefix or falls back to a full prefill.
+    s2 = make_vision_server(auto=True)
+    s2.start()
+    r2 = s2.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 8,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": VISION_TEXT_PRE},
+                {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
+            ]},
+            {"role": "assistant", "content": "This is a completely different response that does not match what was generated before."},
+            {"role": "user", "content": VISION_TEXT_STORY},
+        ],
+    })
+    assert r2.status_code == 200, f"mismatched continuation must complete without crashing: {r2.body}"
+    assert len(r2.body["choices"][0]["message"]["content"]) > 0
+    s2.stop()
+
+
+# Text-only prompt used for the no-image restore tests (same tinygemma3 model, no media chunk).
+TEXT_RESTORE_PROMPT = "Tell me a very long story about a dog named Spot. " * 8
+
+
+def test_restore_continuation_text_no_crash():
+    """Text-only counterpart of the continuation restore test (same tinygemma3 model, no image):
+    original prompt + generated reply + a new message. The disk snapshot must restore
+    (cache_n > 0) and the request must complete without a crash."""
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    s1 = make_vision_server(auto=True)
+    s1.start()
+    r1 = s1.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 8,
+        "messages": [{"role": "user", "content": TEXT_RESTORE_PROMPT}],
+    })
+    assert r1.status_code == 200
+    reply = r1.body["choices"][0]["message"]["content"]
+    s1.stop()
+    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 1
+
+    s2 = make_vision_server(auto=True)
+    s2.start()
+    r2 = s2.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 8,
+        "messages": [
+            {"role": "user", "content": TEXT_RESTORE_PROMPT},
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": "Now continue the story."},
+        ],
+    })
+    assert r2.status_code == 200, f"text continuation must complete without crashing: {r2.body}"
+    cache_n = r2.body["timings"]["cache_n"]
+    assert cache_n > 0, f"text continuation must reuse the disk cache; cache_n={cache_n}"
+    assert len(r2.body["choices"][0]["message"]["content"]) > 0
+    s2.stop()
+
+
+def test_restore_mismatch_text_no_crash():
+    """Text-only counterpart of the mismatch restore test: original prompt + a DIFFERENT reply
+    (multi-token divergence). The request MUST complete without a crash; reuse is optional."""
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    s1 = make_vision_server(auto=True)
+    s1.start()
+    r1 = s1.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 8,
+        "messages": [{"role": "user", "content": TEXT_RESTORE_PROMPT}],
+    })
+    assert r1.status_code == 200
+    s1.stop()
+    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 1
+
+    s2 = make_vision_server(auto=True)
+    s2.start()
+    r2 = s2.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 8,
+        "messages": [
+            {"role": "user", "content": TEXT_RESTORE_PROMPT},
+            {"role": "assistant", "content": "This is a completely different response that does not match what was generated before."},
+            {"role": "user", "content": "Now continue the story."},
+        ],
+    })
+    assert r2.status_code == 200, f"text mismatched continuation must complete without crashing: {r2.body}"
+    assert len(r2.body["choices"][0]["message"]["content"]) > 0
+    s2.stop()
+
+
 def test_vision_zero_reprefill_faithfulness():
     """Byte-identical resend of a WHOLE media snapshot, verifying the zero-re-prefill
     contract is FAITHFULNESS, not bit-identity.
