@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """Dump raw token content from a llama.cpp state cache (.bin / .meta) file.
 
+By default detokenizes via the llama.cpp server and prints readable text.
+Use -t / --tokens for raw token IDs (one per line), -j / --json for JSON
+array output.
+
 Usage:
-    cache-dump <path>
-    cache-dump <path> -o <file>
-    cache-dump <path> --output <file>
+    cache-dump <path>                          # detokenize (default)
+    cache-dump <path> -t                       # raw tokens one per line
+    cache-dump <path> -j                       # raw tokens as JSON array
+    cache-dump <path> -o <file>                # write output to file
+    cache-dump <path> -s http://host:port      # specify server URL
 
 Options:
-    -o, --output <file>   Write token IDs to FILE instead of stdout
+    -o, --output <file>   Write output to FILE instead of stdout
+    -t, --tokens          Dump raw token IDs (one per line)
+    -j, --json            Dump raw tokens as a JSON array
+    -s, --server <url>    Server URL for detokenization (default: localhost:5000)
     -h, --help            Show this help message
 
 The script accepts both .bin and .meta files and automatically resolves the
@@ -33,6 +42,9 @@ import struct
 import sys
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+# Defaults
+DEFAULT_SERVER = 'http://localhost:5000'
 
 
 def resolve_path(path):
@@ -61,6 +73,27 @@ def read_meta(path):
         return struct.unpack('<%di' % n, f.read(4 * n))
 
 
+def detokenize(server_url, toks, batch_size=5000):
+    """Detokenize tokens via the llama.cpp server /detokenize endpoint."""
+    parts = []
+    for i in range(0, len(toks), batch_size):
+        chunk = toks[i:i + batch_size]
+        req = urllib.request.Request(
+            server_url + '/detokenize',
+            data=json.dumps({'tokens': chunk}).encode(),
+            headers={'Content-Type': 'application/json'},
+        )
+        resp = urllib.request.urlopen(req, timeout=120).read()
+        parts.append(json.loads(resp)['content'])
+    return ''.join(parts)
+
+
+try:
+    import urllib.request
+except ImportError:
+    urllib = None
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Dump raw token content from a llama.cpp state cache file.',
@@ -70,7 +103,11 @@ def main():
     parser.add_argument('path', help='Path to a .bin or .meta cache file')
     parser.add_argument('-o', '--output', help='Output file (default: stdout)')
     parser.add_argument('-t', '--tokens', action='store_true',
-                        help='Dump raw token array as JSON instead of one-per-line')
+                        help='Dump raw token IDs (one per line)')
+    parser.add_argument('-j', '--json', action='store_true',
+                        help='Dump raw tokens as a JSON array')
+    parser.add_argument('-s', '--server', default=DEFAULT_SERVER,
+                        help='Server URL for detokenization (default: %(default)s)')
     args = parser.parse_args()
 
     # Resolve the companion file
@@ -95,14 +132,15 @@ def main():
 
     # Output
     out = args.output if args.output else None
-    if args.tokens:
+
+    if args.json:
         data = json.dumps(list(toks))
         if out:
             with open(out, 'w') as f:
                 f.write(data)
         else:
             print(data)
-    else:
+    elif args.tokens:
         if out:
             with open(out, 'w') as f:
                 for t in toks:
@@ -110,6 +148,17 @@ def main():
         else:
             for t in toks:
                 print(t)
+    else:
+        # Default: detokenize via server
+        if urllib is None:
+            print('error: urllib module not available', file=sys.stderr)
+            sys.exit(1)
+        text = detokenize(args.server, toks)
+        if out:
+            with open(out, 'w') as f:
+                f.write(text)
+        else:
+            print(text)
 
 
 if __name__ == '__main__':
