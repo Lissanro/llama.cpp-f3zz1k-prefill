@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Dump raw token content from a llama.cpp state cache (.bin / .meta) file.
+
+Usage:
+    cache-dump <path>
+    cache-dump <path> -o <file>
+    cache-dump <path> --output <file>
+
+Options:
+    -o, --output <file>   Write token IDs to FILE instead of stdout
+    -h, --help            Show this help message
+
+The script accepts both .bin and .meta files and automatically resolves the
+companion file (strip or add the extension).
+
+.bin format (llama state seq file):
+    u32 magic   (0x67677371)
+    u32 version (3)
+    u32 n_token_count
+    n_token_count x int32 LE token IDs
+
+.meta format (auto-cache index sidecar):
+    u32 n_token_count at offset 104
+    u64 chain_hash    at offset 108
+    int32 LE token IDs starting at offset 116
+"""
+
+import argparse
+import os
+import signal
+import struct
+import sys
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+
+def resolve_path(path):
+    """Return the .bin file path, resolving .meta -> .bin automatically."""
+    if path.endswith('.meta'):
+        return path[:-5] + '.bin'
+    return path
+
+
+def read_bin(path):
+    """Read token IDs from a llama state seq .bin file."""
+    with open(path, 'rb') as f:
+        magic, ver, n = struct.unpack('<III', f.read(12))
+        if magic != 0x67677371:
+            print(f'warning: magic = {magic:#010x} (expected 0x67677371)', file=sys.stderr)
+        if ver != 3:
+            print(f'warning: version = {ver} (expected 3)', file=sys.stderr)
+        return struct.unpack('<%di' % n, f.read(4 * n))
+
+
+def read_meta(path):
+    """Read token IDs from a .meta sidecar file."""
+    with open(path, 'rb') as f:
+        f.seek(104)
+        n = struct.unpack('<I', f.read(4))[0]
+        return struct.unpack('<%di' % n, f.read(4 * n))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Dump raw token content from a llama.cpp state cache file.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument('path', help='Path to a .bin or .meta cache file')
+    parser.add_argument('-o', '--output', help='Output file (default: stdout)')
+    args = parser.parse_args()
+
+    # Resolve the companion file
+    base = args.path
+    resolved = resolve_path(base)
+    if not os.path.exists(resolved):
+        alt = base if base.endswith('.meta') else base + '.meta'
+        if os.path.exists(alt):
+            resolved = alt
+        else:
+            print(f'error: {resolved} not found (tried {alt})', file=sys.stderr)
+            sys.exit(1)
+
+    # Read tokens
+    if resolved.endswith('.bin'):
+        toks = read_bin(resolved)
+    elif resolved.endswith('.meta'):
+        toks = read_meta(resolved)
+    else:
+        print(f'error: unrecognized extension for {resolved}', file=sys.stderr)
+        sys.exit(1)
+
+    # Output
+    out = args.output if args.output else None
+    if out:
+        with open(out, 'w') as f:
+            for t in toks:
+                f.write('%d\n' % t)
+    else:
+        for t in toks:
+            print(t)
+
+
+if __name__ == '__main__':
+    main()
