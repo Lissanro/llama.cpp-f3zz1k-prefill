@@ -4360,6 +4360,7 @@ private:
         if (kv_len > 0 && toks.size() > kv_len) {
             toks.resize(kv_len);
         }
+        SRV_INF("auto-save [%s]: kv_pos_max=%d kv_len=%zu toks.size()=%zu (truncated=%s)\n", why, (int) kv_pos_max, kv_len, toks.size(), toks.size() == kv_len ? "yes" : "no");
         if (!media.empty()) {
             // chunk-completeness tripwire: process_mtmd_chunk() only ever appends whole chunks
             // to prompt.tokens (and keep_first() refuses mid-chunk cuts), so a prompt cannot
