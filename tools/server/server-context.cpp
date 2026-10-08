@@ -7647,8 +7647,12 @@ private:
                                     // usable one at the same boundary. Media requests look up first-class:
                                     // auto_index_lookup folds each chunk's identity into the boundary hashes.
                                     auto_log_trailing_state(slot, "pre-restore");
-                                    const auto cands = auto_index_lookup(input_tokens);
+                                    // Fetch ALL indexed prefix candidates for the log (SIZE_MAX), so every
+                                    // usable cache is visible, not just the 4 the restore is capped at. The
+                                    // restore loop below is still limited to AUTO_MAX_RESTORE_ATTEMPTS.
+                                    const auto cands = auto_index_lookup(input_tokens, /*max_attempts=*/SIZE_MAX);
                                     int restored = 0;
+                                    int n_restore_attempts = 0;
                                     // INFO log: the in-memory cache the candidates are compared against, and
                                     // each candidate's tail, so the extra-token divergence is directly visible.
                                     {
@@ -7672,6 +7676,13 @@ private:
                                     };
                                     std::vector<cand_result> cand_results;
                                     for (const auto & cand : cands) {
+                                        const std::string fname = std::filesystem::path(cand.state_path).filename().string();
+                                        if (restored > 0 || n_restore_attempts >= AUTO_MAX_RESTORE_ATTEMPTS) {
+                                            // beyond the restore cap or an earlier success: still listed, not attempted
+                                            cand_results.push_back({fname, "not attempted (restore cap or earlier success)", false});
+                                            continue;
+                                        }
+                                        ++n_restore_attempts;
                                         // auto_restore_into_slot may CLEAR the slot
                                         // (KV seq + prompt.tokens) and then have do_slot_restore FAIL
                                         // (corrupt/short .bin, KV-capacity exceeded, racing LRU eviction
@@ -7687,34 +7698,38 @@ private:
                                         restored = auto_restore_into_slot(slot, cand, input_tokens, (int) n_past, &rej_reason);
                                         n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
                                         if (restored > 0) {
-                                            break; // restored; stop trying shorter candidates
+                                            cand_results.push_back({fname, "restored", true});
+                                            continue; // mark the remaining candidates as not attempted
                                         }
                                         const bool usable = rej_reason.rfind("in-memory match", 0) == 0 ||
                                                             rej_reason.rfind("verified match", 0) == 0;
-                                        cand_results.push_back({std::filesystem::path(cand.state_path).filename().string(),
-                                                                rej_reason.empty() ? "rejected" : rej_reason, usable});
+                                        cand_results.push_back({fname, rej_reason.empty() ? "rejected" : rej_reason, usable});
                                     }
                                     // Per-request restore stats at INFO level (visible without --verbose):
-                                    // how many candidates were considered, how many are usable (valid prefixes,
-                                    // skipped only for in-memory), and why each was not loaded - one per line.
-                                    if (restored == 0) {
-                                        const size_t n_usable = (size_t) std::count_if(cand_results.begin(), cand_results.end(),
-                                                                                       [](const cand_result & r) { return r.usable; });
-                                        const size_t n_suffix = input_tokens.size() - (size_t) std::max(n_past, 0);
-                                        const bool have_mem = n_past > 0;
-                                        if (cands.empty()) {
-                                            SLT_INF(slot, "auto-restore: no indexed disk-snapshot candidates for this %zu-token request; %s\n",
-                                                    input_tokens.size(),
-                                                    have_mem ? "reusing the in-memory cache" : "full prefill (no in-memory cache either)");
-                                        } else {
+                                    // EVERY indexed prefix candidate is listed (one per line) with its outcome -
+                                    // restored / usable-but-skipped / rejected / not-attempted - so the full set
+                                    // of usable caches is visible, not just the ones the capped restore tried.
+                                    const size_t n_usable = (size_t) std::count_if(cand_results.begin(), cand_results.end(),
+                                                                                   [](const cand_result & r) { return r.usable; });
+                                    const size_t n_suffix = input_tokens.size() - (size_t) std::max(n_past, 0);
+                                    const bool have_mem = n_past > 0;
+                                    if (cands.empty()) {
+                                        SLT_INF(slot, "auto-restore: no indexed disk-snapshot candidates for this %zu-token request; %s\n",
+                                                input_tokens.size(),
+                                                have_mem ? "reusing the in-memory cache" : "full prefill (no in-memory cache either)");
+                                    } else {
+                                        if (restored == 0) {
                                             SLT_INF(slot, "auto-restore: %zu candidate(s) for this %zu-token request, %zu usable; %s (%d tokens), prefilling the %zu-token suffix\n",
                                                     cands.size(), input_tokens.size(), n_usable,
                                                     have_mem ? "reusing the in-memory cache" : "full prefill (no in-memory cache either)",
                                                     have_mem ? n_past : 0, n_suffix);
-                                            for (const auto & r : cand_results) {
-                                                SLT_INF(slot, "auto-restore:   [%s] %s: %s\n",
-                                                        r.usable ? "usable  " : "unusable", r.fname.c_str(), r.reason.c_str());
-                                            }
+                                        } else {
+                                            SLT_INF(slot, "auto-restore: %zu candidate(s) for this %zu-token request; restored %d tokens from disk\n",
+                                                    cands.size(), input_tokens.size(), restored);
+                                        }
+                                        for (const auto & r : cand_results) {
+                                            SLT_INF(slot, "auto-restore:   [%s] %s: %s\n",
+                                                    r.usable ? "usable  " : "unusable", r.fname.c_str(), r.reason.c_str());
                                         }
                                     }
                                 }
