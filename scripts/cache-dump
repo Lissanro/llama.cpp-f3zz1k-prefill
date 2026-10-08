@@ -73,19 +73,45 @@ def read_meta(path):
         return struct.unpack('<%di' % n, f.read(4 * n))
 
 
+LLAMA_TOKEN_NULL = -1  # media (image/audio) cell placeholder; the detokenize endpoint rejects it
+
+
 def detokenize(server_url, toks, batch_size=5000):
-    """Detokenize tokens via the llama.cpp server /detokenize endpoint."""
-    parts = []
-    for i in range(0, len(toks), batch_size):
-        chunk = toks[i:i + batch_size]
-        req = urllib.request.Request(
-            server_url + '/detokenize',
-            data=json.dumps({'tokens': chunk}).encode(),
-            headers={'Content-Type': 'application/json'},
-        )
-        resp = urllib.request.urlopen(req, timeout=120).read()
-        parts.append(json.loads(resp)['content'])
-    return ''.join(parts)
+    """Detokenize tokens via the llama.cpp server /detokenize endpoint.
+
+    Media cells (LLAMA_TOKEN_NULL = -1) cannot be detokenized (the endpoint 500s on them),
+    so the token stream is split at each -1 into text segments that are detokenized
+    separately and re-joined with an [image N] placeholder where the media chunk was.
+    """
+    # Split into (is_media, segment) runs: text segments are detokenized, media runs become
+    # a single placeholder each (counting the cells so multi-cell chunks show their size).
+    out = []
+    i = 0
+    img_n = 0
+    while i < len(toks):
+        if toks[i] == LLAMA_TOKEN_NULL:
+            j = i
+            while j < len(toks) and toks[j] == LLAMA_TOKEN_NULL:
+                j += 1
+            img_n += 1
+            out.append(f'[image {img_n}: {j - i} cells]')
+            i = j
+        else:
+            j = i
+            while j < len(toks) and toks[j] != LLAMA_TOKEN_NULL:
+                j += 1
+            seg = toks[i:j]
+            for k in range(0, len(seg), batch_size):
+                chunk = seg[k:k + batch_size]
+                req = urllib.request.Request(
+                    server_url + '/detokenize',
+                    data=json.dumps({'tokens': chunk}).encode(),
+                    headers={'Content-Type': 'application/json'},
+                )
+                resp = urllib.request.urlopen(req, timeout=120).read()
+                out.append(json.loads(resp)['content'])
+            i = j
+    return ''.join(out)
 
 
 try:
