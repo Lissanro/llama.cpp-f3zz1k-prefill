@@ -2965,16 +2965,15 @@ private:
         return true;
     }
 
-    // AUTO-RESTORE wrapper: byte-verify the candidate's persisted cells against the request prefix
+    // AUTO-RESTORE VERIFY: byte-verify a candidate's persisted cells against the request prefix
     // and its media records against the request's live chunks (invariant 2), confirm the
-    // fingerprint (invariant 3), then restore. Returns the verified prefix length actually
-    // restored, or 0 if nothing was restored (caller keeps the in-memory prefill path).
-    // `req` is the full request; `n_keep_mem` is the in-memory match to beat.
-    // On a 0 return `rej_reason` (when non-null) holds a short human-readable cause, so the
-    // caller can log a per-request restore summary without --verbose.
-    int auto_restore_into_slot(server_slot & slot, const auto_cache_entry & cand,
-                               const server_tokens & req, int n_keep_mem,
-                               std::string * rej_reason = nullptr) {
+    // fingerprint (invariant 3), then compute the block-aligned verified prefix length. This is the
+    // CHEAP part of a restore (a .meta read + byte-compare only; the multi-GB state file is never
+    // opened). Returns the verified prefix length (>0) or 0 with a short reason in `rej_reason`.
+    // Split out of auto_restore_into_slot so the candidate loop can stat EVERY indexed candidate
+    // with a real verified-prefix value before paying for a single multi-GB load.
+    int auto_verify_candidate(const auto_cache_entry & cand, const server_tokens & req,
+                              int n_keep_mem, std::string * rej_reason = nullptr) {
         if (rej_reason) {
             rej_reason->clear();
         }
@@ -3010,7 +3009,6 @@ private:
         try {
             req_media = req.extract_media_records();
         } catch (const std::exception & e) {
-            SLT_WRN(slot, "auto-restore: refused, %s\n", e.what());
             if (rej_reason) { *rej_reason = string_format("media identity: %s", e.what()); }
             return 0;
         }
@@ -3049,14 +3047,6 @@ private:
                 break;
             }
         }
-        {
-            const size_t dn = disk_toks.size(), rn = req_cells.size();
-            SLT_INF(slot, "auto-restore: cand %s: disk %zu tokens (last2=%d,%d), req %zu tokens (last2=%d,%d), common prefix v=%zu\n",
-                    std::filesystem::path(cand.state_path).filename().string().c_str(),
-                    dn, dn >= 2 ? (int) disk_toks[dn-2] : -1, dn >= 1 ? (int) disk_toks[dn-1] : -1,
-                    rn, rn >= 2 ? (int) req_cells[rn-2] : -1, rn >= 1 ? (int) req_cells[rn-1] : -1,
-                    v);
-        }
         // Only WHOLE-block prefixes are valid reuse lengths (hash boundaries).
         const int B = params_base.slot_save_block;
         int n_keep_disk;
@@ -3076,9 +3066,6 @@ private:
             // discards via the common-prefix match on every turn. keep_first(n_past) after the
             // restore rewinds it the same way. Reject only a divergence deeper than the last token.
             if (v != disk_toks.size() && v + 1 != disk_toks.size()) {
-                SLT_DBG(slot, "auto-restore: snapshot is not a whole prefix of the request "
-                              "(verified %zu of %zu snapshot tokens; request %zu, seq_rm_type = %d, n_swa = %d) - skipping %s\n",
-                        v, disk_toks.size(), req.size(), (int) ctx_tgt_seq_rm_type, n_swa_mem, cand.state_path.c_str());
                 if (rej_reason) { *rej_reason = string_format("snapshot diverges from request at token %zu of %zu", v, disk_toks.size()); }
                 return 0;
             }
@@ -3113,9 +3100,11 @@ private:
         }
         // MARGIN gate (invariant 5): only pay a multi-GB load if disk strictly beats the
         // in-memory match by at least one block — never thrash a reload to save a few tokens.
+        // Reported via `rej_reason` but NOT a validity failure: the candidate IS a verified prefix
+        // of the request, it is just not a BETTER one than what is already resident, so the caller
+        // still gets the real verified-prefix value for the stats (it is a restorable cache).
         if (n_keep_disk < n_keep_mem + B) {
             if (rej_reason) { *rej_reason = string_format("in-memory match %d is already within one block of disk match %d", n_keep_mem, n_keep_disk); }
-            return 0;
         }
         // ABSOLUTE restore floor (--slot-restore-min-tokens, default 0 = off): skip the multi-GB
         // disk load and reprocess instead when the byte-verified, block-aligned matched prefix is
@@ -3124,9 +3113,64 @@ private:
         // snapshot length, which can far exceed the match). Placed after the relative MARGIN gate
         // (which handles "is disk worth more than the resident match") and before the only multi-GB
         // read: return 0 falls through to the caller recomputing n_past + a cold prefill (invariant 4).
+        // Also a reason, not a validity failure: the candidate is verified but below the floor.
         if (n_keep_disk < params_base.slot_restore_min_tokens) {
             if (rej_reason) { *rej_reason = string_format("verified match %d below --slot-restore-min-tokens", n_keep_disk); }
+        }
+        // The verified prefix is real regardless of the margin/floor reason; the CALLER decides
+        // whether to pay the load based on that reason.
+        return n_keep_disk;
+    }
+
+    // AUTO-RESTORE wrapper: verify a candidate, then restore it into the slot. Returns the verified
+    // prefix length actually restored, or 0 if nothing was restored (caller keeps the in-memory
+    // prefill path). `req` is the full request; `n_keep_mem` is the in-memory match to beat.
+    // On a 0 return `rej_reason` (when non-null) holds a short human-readable cause, so the
+    // caller can log a per-request restore summary without --verbose.
+    int auto_restore_into_slot(server_slot & slot, const auto_cache_entry & cand,
+                               const server_tokens & req, int n_keep_mem,
+                               std::string * rej_reason = nullptr) {
+        if (rej_reason) {
+            rej_reason->clear();
+        }
+        // cheap verification gate: read the .meta, byte-compare, confirm fingerprint, and compute
+        // the block-aligned verified prefix. Nothing here opens the multi-GB state file. A non-empty
+        // `rej_reason` here means the margin or floor gate tripped: the candidate is a verified
+        // prefix but NOT one worth paying a multi-GB load for (in-memory already as good, or below
+        // the absolute floor) - so refuse the load here, keeping the in-memory prefill path.
+        const int n_keep_disk = auto_verify_candidate(cand, req, n_keep_mem, rej_reason);
+        if (n_keep_disk <= 0 || (rej_reason && !rej_reason->empty())) {
             return 0;
+        }
+        // Re-read the .meta for the chain build and media rebuild below (the helper already validated
+        // it; this second read is cheap and keeps the disk-side identity records in scope). Log the
+        // per-candidate verification detail here too (the shared helper cannot, it has no slot handle
+        // and must stay side-effect-free for the stats pass).
+        model_fp disk_fp;
+        llama_tokens disk_toks;
+        std::vector<server_media_record> disk_media;
+        uint64_t disk_parent_id = 0;
+        uint32_t disk_range_lo  = 0;
+        uint32_t disk_range_hi  = 0;
+        size_t v = 0;
+        if (!slot_meta_read(cand.state_path, cur_fp.fp_mmproj, disk_fp, disk_toks, disk_media,
+                            &disk_parent_id, &disk_range_lo, &disk_range_hi)) {
+            if (rej_reason) { *rej_reason = "unreadable .meta sidecar"; }
+            return 0;
+        }
+        {
+            const size_t dn = disk_toks.size();
+            const llama_tokens & req_cells = req.get_cell_tokens();
+            const size_t lim = std::min(dn, req_cells.size());
+            while (v < lim && disk_toks[v] == req_cells[v]) {
+                ++v;
+            }
+            SLT_INF(slot, "auto-restore: cand %s: disk %zu tokens (last2=%d,%d), req %zu tokens (last2=%d,%d), common prefix v=%zu\n",
+                    std::filesystem::path(cand.state_path).filename().string().c_str(),
+                    dn, dn >= 2 ? (int) disk_toks[dn-2] : -1, dn >= 1 ? (int) disk_toks[dn-1] : -1,
+                    req_cells.size(), req_cells.size() >= 2 ? (int) req_cells[req_cells.size()-2] : -1,
+                    req_cells.size() >= 1 ? (int) req_cells[req_cells.size()-1] : -1,
+                    v);
         }
         // Build the root->tip chain of node .bin paths via the shared walker. Done BEFORE touching
         // the slot so any inconsistency (missing/corrupt/non-contiguous node) simply returns 0 for a
@@ -7652,7 +7696,6 @@ private:
                                     // restore loop below is still limited to AUTO_MAX_RESTORE_ATTEMPTS.
                                     const auto cands = auto_index_lookup(input_tokens, /*max_attempts=*/SIZE_MAX);
                                     int restored = 0;
-                                    int n_restore_attempts = 0;
                                     // INFO log: the in-memory cache the candidates are compared against, and
                                     // each candidate's tail, so the extra-token divergence is directly visible.
                                     {
@@ -7668,47 +7711,72 @@ private:
                                     // and block-alignment gates) and was skipped only at the margin or restore
                                     // floor because the in-memory cache is already at least as good - it is a real,
                                     // restorable cache, just not a better one. The divergence/fingerprint/etc.
-                                    // rejections are unusable (not a valid prefix).
+                                    // rejections are unusable (not a valid prefix). Every indexed candidate is
+                                    // VERIFIED (cheap .meta read + byte-compare only) so the reported prefix is
+                                    // real - there is no "not attempted" placeholder that never actually checked
+                                    // the candidate.
                                     struct cand_result {
                                         std::string fname;
                                         std::string reason;
+                                        int         n_keep = 0;   // verified prefix length (0 = not a valid prefix)
                                         bool        usable = false;
                                     };
                                     std::vector<cand_result> cand_results;
+                                    // Phase 1: verify every candidate cheaply. No state file is opened, no slot
+                                    // is touched, so this pass is side-effect free and every candidate gets a
+                                    // real verified-prefix stat. The candidate list is already best-first
+                                    // (longest verified boundary first), so the first candidate that verifies
+                                    // to a strictly longer prefix than the in-memory match is the one to load.
                                     for (const auto & cand : cands) {
                                         const std::string fname = std::filesystem::path(cand.state_path).filename().string();
-                                        if (restored > 0 || n_restore_attempts >= AUTO_MAX_RESTORE_ATTEMPTS) {
-                                            // beyond the restore cap or an earlier success: still listed, not attempted
-                                            cand_results.push_back({fname, "not attempted (restore cap or earlier success)", false});
+                                        std::string rej_reason;
+                                        const int n_keep_disk = auto_verify_candidate(cand, input_tokens, (int) n_past, &rej_reason);
+                                        const bool usable = n_keep_disk > 0 &&
+                                                            (rej_reason.rfind("in-memory match", 0) == 0 ||
+                                                             rej_reason.rfind("verified match", 0) == 0 ||
+                                                             rej_reason.empty());
+                                        // usable: it IS a valid prefix of the request (it verified to >0), even if
+                                        // the margin/floor skipped it because in-memory was already as good.
+                                        cand_results.push_back({fname, rej_reason.empty() ? "verified prefix" : rej_reason,
+                                                                n_keep_disk, usable});
+                                    }
+                                    // Phase 2: restore the best verified candidate. The list is best-first, so
+                                    // the first candidate that verified to a strictly longer prefix than the
+                                    // in-memory match is the one that beats the resident cache. Restoring it is
+                                    // the only place a multi-GB state file is opened. auto_restore_into_slot may
+                                    // CLEAR the slot and then fail (corrupt/short .bin, KV-capacity exceeded,
+                                    // racing eviction); after any attempt n_past is recomputed unconditionally
+                                    // so a cleared-but-failed restore falls back to a clean cold prefill.
+                                    for (const auto & cand : cands) {
+                                        const std::string fname = std::filesystem::path(cand.state_path).filename().string();
+                                        std::string rej_reason;
+                                        const int n_keep_disk = auto_verify_candidate(cand, input_tokens, (int) n_past, &rej_reason);
+                                        // only a candidate that is a verified prefix AND beats the in-memory
+                                        // match (reason empty) is worth paying a multi-GB load for. A
+                                        // margin/floor-gated one would be refused inside auto_restore_into_slot
+                                        // anyway, and a later, shorter candidate cannot beat it.
+                                        if (n_keep_disk <= 0 || !rej_reason.empty()) {
                                             continue;
                                         }
-                                        ++n_restore_attempts;
-                                        // auto_restore_into_slot may CLEAR the slot
-                                        // (KV seq + prompt.tokens) and then have do_slot_restore FAIL
-                                        // (corrupt/short .bin, KV-capacity exceeded, racing LRU eviction
-                                        // deleting the file mid-read). In that case the slot tokens are now
-                                        // empty. We therefore RECOMPUTE n_past UNCONDITIONALLY after any
-                                        // attempt — not only on success — so a cleared-but-failed restore
-                                        // falls back to n_past=0 (clean cold prefill) instead of carrying a
-                                        // stale n_keep_mem>0 into keep_first() on an empty token vector
-                                        // (which would GGML_ASSERT/abort). The recompute is harmless on the
-                                        // early-return-before-clear paths (margin/fp/verify rejects): those
-                                        // leave prompt.tokens untouched, so the LCP is identical to before.
-                                        std::string rej_reason;
                                         restored = auto_restore_into_slot(slot, cand, input_tokens, (int) n_past, &rej_reason);
                                         n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
                                         if (restored > 0) {
-                                            cand_results.push_back({fname, "restored", true});
-                                            continue; // mark the remaining candidates as not attempted
+                                            // mark this candidate as the restored one in the stats
+                                            for (auto & r : cand_results) {
+                                                if (r.fname == fname) {
+                                                    r.reason = "restored";
+                                                    r.usable = true;
+                                                    r.n_keep = n_keep_disk;
+                                                }
+                                            }
+                                            break;
                                         }
-                                        const bool usable = rej_reason.rfind("in-memory match", 0) == 0 ||
-                                                            rej_reason.rfind("verified match", 0) == 0;
-                                        cand_results.push_back({fname, rej_reason.empty() ? "rejected" : rej_reason, usable});
                                     }
                                     // Per-request restore stats at INFO level (visible without --verbose):
-                                    // EVERY indexed prefix candidate is listed (one per line) with its outcome -
-                                    // restored / usable-but-skipped / rejected / not-attempted - so the full set
-                                    // of usable caches is visible, not just the ones the capped restore tried.
+                                    // EVERY indexed prefix candidate is listed (one per line) with its REAL
+                                    // verified-prefix value and outcome - restored / verified prefix (usable but
+                                    // not loaded) / rejected - so the full set of usable caches is visible, not
+                                    // just the ones the capped restore tried.
                                     const size_t n_usable = (size_t) std::count_if(cand_results.begin(), cand_results.end(),
                                                                                    [](const cand_result & r) { return r.usable; });
                                     const size_t n_suffix = input_tokens.size() - (size_t) std::max(n_past, 0);
@@ -7728,8 +7796,8 @@ private:
                                                     cands.size(), input_tokens.size(), restored);
                                         }
                                         for (const auto & r : cand_results) {
-                                            SLT_INF(slot, "auto-restore:   [%s] %s: %s\n",
-                                                    r.usable ? "usable  " : "unusable", r.fname.c_str(), r.reason.c_str());
+                                            SLT_INF(slot, "auto-restore:   [%s] %s (verified prefix %d): %s\n",
+                                                    r.usable ? "usable  " : "unusable", r.fname.c_str(), r.n_keep, r.reason.c_str());
                                         }
                                     }
                                 }
