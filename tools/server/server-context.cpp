@@ -3061,16 +3061,19 @@ private:
             // No block-boundary clamp here: the whole snapshot is the only legal restore length.
             // Refuse BEFORE the multi-GB read so the candidate loop falls through to a SHORTER snapshot
             // that IS a whole prefix of this request (e.g. the mid-prefill context base).
-            // Allow a snapshot that diverges ONLY at its last token (v == size-1): the extra
-            // trailing token is the stale sampled-but-undelivered one that the in-memory cache
-            // discards via the common-prefix match on every turn. keep_first(n_past) after the
-            // restore rewinds it the same way. Reject only a divergence deeper than the last token.
-            if (v != disk_toks.size() && v + 1 != disk_toks.size()) {
+            // A snapshot that diverges ONLY at its last token (v == size-1) is NOT accepted here: the
+            // extra trailing token is the stale sampled-but-undelivered one that the in-memory cache
+            // discards via the common-prefix match on every turn, but a snapshot persisted WITH that
+            // token restores it as a real KV cell, and a whole-prefix-only class cannot remove it
+            // (the seq_rm after keep_first would abort on FULL/RS and the restored state is unusable).
+            // Such a snapshot is rejected so the loop falls through to a snapshot that restores cleanly
+            // (or cold-prefills) instead of losing every candidate to a single stale tip cell.
+            if (v != disk_toks.size()) {
                 if (rej_reason) { *rej_reason = string_format("snapshot diverges from request at token %zu of %zu", v, disk_toks.size()); }
                 return 0;
             }
             // n_keep_disk is the verified common prefix length (v) for the MARGIN/floor gates below;
-            // the restore itself loads the full snapshot and keep_first(n_past) rewinds the tail.
+            // the restore loads the full snapshot, and v == size here so nothing needs rewinding.
             n_keep_disk = (int) v;
         } else {
             // Reached for the ONE class restore_is_whole_prefix_only() rejects: PART with
