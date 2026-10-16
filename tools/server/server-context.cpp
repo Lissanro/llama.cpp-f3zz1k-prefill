@@ -2522,12 +2522,12 @@ private:
                     continue;
                 }
                 for (const auto_cache_entry & c : it->second) { // longest first within the boundary
-                    // A snapshot from a different context rung is not a substitute for THIS peer's
-                    // own unit: a separate peer must cold-prefill once and publish its own, so the
-                    // exact-config restore below picks ITS unit. Cross-rung reuse would let peer B
-                    // silently reuse peer A's unit and never publish its own, which is what the
-                    // disjoint-filename fix exists to prevent.
-                    if (!c.fp.restore_compatible(cur_fp, /*allow_smaller_ctx=*/false)) {
+                    // Cross-rung reuse is allowed as a bootstrap: a peer growing its own context
+                    // rung restores its smaller-ctx snapshots instead of cold-prefilling. The save
+                    // dedup is rung-aware, so this peer still publishes its OWN rung's unit after
+                    // the restore - every context rung ends up with its own snapshot either way, and
+                    // no peer is left depending on another rung's unit.
+                    if (!c.fp.restore_compatible(cur_fp, auto_allow_smaller_ctx())) {
                         continue; // invariant 3
                     }
                     if (restore_is_whole_prefix_only() && c.n_tokens > req.size()) {
