@@ -3743,6 +3743,9 @@ struct clip_model_loader {
         ggml_tensor * fattn_op = nullptr; // for debugging
 
         std::vector<support_info_op> ops;
+
+        // whether the compute buffer reservation succeeded
+        bool reserve_ok = true;
     };
 
     static clip_image_f32_batch get_dummy_batch(clip_ctx & ctx_clip) {
@@ -3812,13 +3815,19 @@ struct clip_model_loader {
                 LOG_WRN("%s: please report this on github as an issue\n", __func__);
                 LOG_WRN("%s: *****************************************************************\n", __func__);
                 ctx_clip.flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
-                reserve_compute_meta(ctx_clip, batch);
+                info = reserve_compute_meta(ctx_clip, batch);
             }
         } else {
             info = reserve_compute_meta(ctx_clip, batch);
             if (!info.fattn && ctx_clip.flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
                 LOG_WRN("%s: flash attention is not supported by the current backend; falling back to CPU (performance will be degraded)\n", __func__);
             }
+        }
+
+        if (!info.reserve_ok) {
+            // continuing with broken reservations crashes the encoder on first use,
+            // which can be far away from this allocation error and hard to trace back
+            GGML_ABORT("%s: failed to reserve compute buffers for the multimodal encoder; refusing to continue - free device memory (e.g. adjust --tensor-split) or reduce the encoder warmup size", __func__);
         }
 
         ctx_clip.is_allocated = true; // mark buffers as allocated
@@ -3857,7 +3866,7 @@ struct clip_model_loader {
     // only initialize backend buffers, but do not allocate them yet
     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
         ggml_cgraph * gf = clip_get_graph_builder(&ctx_clip, batch)->build();
-        ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        bool reserve_ok = ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
 
         ctx_clip.mem_compute.clear();
         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {
@@ -3878,9 +3887,10 @@ struct clip_model_loader {
         LOG_INF("%s: graph splits = %d, nodes = %d\n", __func__,  n_splits, n_nodes);
 
         support_info_graph res {
-            /*.fattn    = */ true,
-            /*.fattn_op = */ nullptr,
-            /*.ops      = */ {},
+            /*.fattn      = */ true,
+            /*.fattn_op   = */ nullptr,
+            /*.ops        = */ {},
+            /*.reserve_ok = */ reserve_ok,
         };
 
         // check op support
