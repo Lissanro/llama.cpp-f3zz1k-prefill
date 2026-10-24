@@ -24,7 +24,9 @@ public:
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+        // devices to place the cache on when offload is set; empty follows the layer distribution
+        const std::vector<ggml_backend_dev_t> & kv_devices = {});
 
     ~llama_memory_recurrent() = default;
 
@@ -117,6 +119,8 @@ public:
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
+
+    std::vector<ggml_backend_dev_t> kv_devices; // empty = follow the layer distribution
 
     const uint32_t n_seq_max = 1;
 

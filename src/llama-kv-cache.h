@@ -114,7 +114,9 @@ public:
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
-                 const char *   name_tag = "");
+                 const char *   name_tag = "",
+        // devices to place the KV cache on when offload is set; empty follows the layer distribution
+        const std::vector<ggml_backend_dev_t> & kv_devices = {});
 
     ~llama_kv_cache() = default;
 
@@ -255,6 +257,7 @@ public:
 private:
     const llama_model & model;
     const llama_hparams & hparams;
+    std::vector<ggml_backend_dev_t> kv_devices; // empty = follow the layer distribution
 
     struct kv_layer {
         // layer index in the model

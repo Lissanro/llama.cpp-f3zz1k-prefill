@@ -37,6 +37,8 @@ struct common_arg {
     void (*handler_int)    (common_params & params, int) = nullptr;
     void (*handler_bool)   (common_params & params, bool) = nullptr;
 
+    bool value_optional = false; // for a string arg: consume the next token only when it is not another option
+
     common_arg() = default;
 
     common_arg(
@@ -66,6 +68,8 @@ struct common_arg {
         void (*handler)(common_params & params, bool)
     ) : args(args), args_neg(args_neg), help(help), handler_bool(handler) {}
 
+
+
     // support 2 values for arg
     common_arg(
         const std::initializer_list<const char *> & args,
@@ -78,6 +82,7 @@ struct common_arg {
     common_arg & set_examples(std::initializer_list<enum llama_example> examples);
     common_arg & set_excludes(std::initializer_list<enum llama_example> excludes);
     common_arg & set_env(const char * env);
+    common_arg & set_value_optional();
     common_arg & set_sampling();
     common_arg & set_spec();
     common_arg & set_preset_only();

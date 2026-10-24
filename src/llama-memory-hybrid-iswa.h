@@ -39,7 +39,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+    // devices to place the caches on when offload is set; empty follows the layer distribution
+    const std::vector<ggml_backend_dev_t> & kv_devices = {});
 
     ~llama_memory_hybrid_iswa() = default;
 

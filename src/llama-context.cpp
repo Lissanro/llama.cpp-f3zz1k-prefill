@@ -119,6 +119,7 @@ llama_context::llama_context(
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
+    cparams.kv_offload_devices.assign(params.kv_offload_devices, params.kv_offload_devices + params.n_kv_offload_devices);
     cparams.no_perf                 = params.no_perf;
     cparams.warmup                  = false;
 
@@ -3757,6 +3758,8 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.kv_offload_devices          =*/ nullptr,
+        /*.n_kv_offload_devices        =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

@@ -24,7 +24,8 @@ public:
             uint32_t        n_embd_state,
             uint32_t        n_rs_seq,
             const char    * name,
-        const llama_memory_i::layer_filter_cb & filter);
+        const llama_memory_i::layer_filter_cb & filter,
+        const std::vector<ggml_backend_dev_t> & kv_devices = {});
 
     void clear(llama_seq_id seq_id, bool data);
     void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
@@ -101,7 +102,8 @@ public:
                      uint32_t   n_pad,
                      uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+        const std::vector<ggml_backend_dev_t> & kv_devices = {});
 
     ~llama_kv_cache_dsv4() = default;
 

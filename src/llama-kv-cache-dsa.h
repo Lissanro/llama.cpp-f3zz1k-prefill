@@ -28,7 +28,8 @@ public:
                llama_swa_type   swa_type,
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+        const std::vector<ggml_backend_dev_t> & kv_devices = {});
 
     ~llama_kv_cache_dsa() = default;
 

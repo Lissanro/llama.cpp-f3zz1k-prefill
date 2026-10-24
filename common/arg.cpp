@@ -99,6 +99,11 @@ common_arg & common_arg::set_env(const char * env) {
     return *this;
 }
 
+common_arg & common_arg::set_value_optional() {
+    value_optional = true;
+    return *this;
+}
+
 common_arg & common_arg::set_sampling() {
     is_sampling = true;
     return *this;
@@ -843,6 +848,16 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 }
                 if (opt.handler_bool) {
                     opt.handler_bool(params, is_positive);
+                    continue;
+                }
+
+                if (opt.value_optional) {
+                    // optional value: consume the next arg only when it is not another option
+                    std::string val;
+                    if (i+1 < argc && argv[i+1][0] != '-') {
+                        val = argv[++i];
+                    }
+                    opt.handler_string(params, val);
                     continue;
                 }
 
@@ -2452,13 +2467,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_GRP_ATTN_W").set_examples({LLAMA_EXAMPLE_COMPLETION}));
     add_opt(common_arg(
-        {"-kvo", "--kv-offload"},
-        {"-nkvo", "--no-kv-offload"},
-        string_format("whether to enable KV cache offloading (default: %s)", params.no_kv_offload ? "disabled" : "enabled"),
-        [](common_params & params, bool value) {
-            params.no_kv_offload = !value;
+        {"-kvo", "--kv-offload"}, "[GPU,GPU,...]",
+        string_format("whether to enable KV cache offloading (default: %s); an optional comma-separated list of GPU indices restricts the KV cache to those devices", params.no_kv_offload ? "disabled" : "enabled"),
+        [](common_params & params, const std::string & value) {
+            params.no_kv_offload = false;
+            params.kv_offload_devices.clear();
+            if (value.empty() || value == "true") {
+                return; // enable with the default layer-based distribution
+            }
+            if (value == "false") {
+                params.no_kv_offload = true;
+                return;
+            }
+            // otherwise a comma-separated list of physical GPU indices
+            for (const auto & token : string_split<std::string>(value, ',')) {
+                params.kv_offload_devices.push_back(std::stoi(token));
+            }
         }
-    ).set_env("LLAMA_ARG_KV_OFFLOAD"));
+    ).set_env("LLAMA_ARG_KV_OFFLOAD").set_value_optional());
+    add_opt(common_arg(
+        {"-nkvo", "--no-kv-offload"},
+        "disable KV cache offloading",
+        [](common_params & params) {
+            params.no_kv_offload = true;
+        }
+    ).set_env("LLAMA_ARG_NO_KV_OFFLOAD"));
     add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},

@@ -413,6 +413,11 @@ extern "C" {
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
 
+        // device indices (into the model's device list) to place the KV cache on, when offload_kqv is set.
+        // NULL/0 means follow the layer distribution; a non-empty list restricts the cache to those devices.
+        const int32_t * kv_offload_devices;
+        size_t          n_kv_offload_devices;
+
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
         // note: the samplers must be sampler chains (i.e. use llama_sampler_chain_init)

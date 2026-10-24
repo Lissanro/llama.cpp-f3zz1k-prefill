@@ -54,6 +54,9 @@ struct llama_cparams {
     bool kv_unified;
     bool pipeline_parallel;
 
+    // device indices (into the model's device list) to place the KV cache on, when offload_kqv is set
+    std::vector<int32_t> kv_offload_devices;
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 
     enum llama_context_type ctx_type;
