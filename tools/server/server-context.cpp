@@ -1308,6 +1308,9 @@ struct server_slot {
         n_draft_verif_steps = 0;
         n_accepted_per_pos.clear();
 
+        // fresh upstream-style stats for the next task
+        stats = {};
+
         // Reset prefill state
         has_prefill = false;
         prefill_case = 0;
@@ -7553,6 +7556,7 @@ private:
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.t_start_process_prompt = ggml_time_us();
                         slot.t_start_generation = 0;
+                        slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -7930,6 +7934,12 @@ private:
 
                                 if (!slot.restored_logits.empty()) {
                                     // --- fast path: emit first token from saved logits, no decode ---
+                                    // the stats clock must be running before the accounting below;
+                                    // it normally starts at the STARTED transition, but start it here
+                                    // if this pass reached the fast path without it
+                                    if (!slot.stats.is_set()) {
+                                        slot.stats.update_prompt_start();
+                                    }
                                     slot.stats.n_prompt_cached    = n_past; // entire prompt "reused"
                                     slot.stats.n_prompt_processed = 0;      // prompt_n = 0 => observable reuse signal
 
