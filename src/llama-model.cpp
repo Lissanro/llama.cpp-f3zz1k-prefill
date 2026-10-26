@@ -2284,28 +2284,9 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
-    // resolve the requested KV offload device indices to physical GPU devices (CPU skipped)
-    // an empty list keeps the default behaviour (the cache follows the layer distribution)
-    std::vector<ggml_backend_dev_t> kv_devices;
-    for (int32_t idx : cparams.kv_offload_devices) {
-        ggml_backend_dev_t dev = nullptr;
-        int32_t gpu_idx = 0;
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            ggml_backend_dev_t d = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                continue;
-            }
-            if (gpu_idx == idx) {
-                dev = d;
-                break;
-            }
-            gpu_idx++;
-        }
-        if (dev == nullptr) {
-            throw std::runtime_error(format("invalid KV offload device index %d (no such GPU device)", idx));
-        }
-        kv_devices.push_back(dev);
-    }
+    // the requested KV offload device indices were already resolved to physical GPU devices
+    // (CPU skipped) by the context; an empty list keeps the default behaviour
+    const auto & kv_devices = cparams.kv_devices;
 
     switch (arch) {
         // Models that need specific instantiation should be handled in the

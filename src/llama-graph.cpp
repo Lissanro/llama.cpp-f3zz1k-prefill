@@ -2605,6 +2605,21 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+ggml_backend_t llm_graph_context::backend_kv(int il) const {
+    if (cparams.kv_devices.empty()) {
+        return nullptr;
+    }
+    auto * dev = cparams.kv_devices[il % cparams.kv_devices.size()];
+    const int n = ggml_backend_sched_get_n_backends(sched);
+    for (int i = 0; i < n; i++) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) == dev) {
+            return backend;
+        }
+    }
+    return nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -2654,6 +2669,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+        // pin the attention compute to the backend holding this layer's KV cache
+        if (ggml_backend_t kv_backend = backend_kv(il)) {
+            ggml_backend_sched_set_tensor_backend(sched, cur, kv_backend);
+        }
 
         if (v_mla) {
 #if 0
@@ -2735,6 +2755,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (!cparams.offload_kqv) {
             // all nodes between the KV store and the attention output are run on the CPU
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        } else if (ggml_backend_t kv_backend = backend_kv(il)) {
+            // all nodes between the KV store and the attention output are run on the KV backend
+            ggml_backend_sched_set_tensor_backend(sched, cur, kv_backend);
         }
     }
 

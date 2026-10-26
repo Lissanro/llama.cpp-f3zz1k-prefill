@@ -120,6 +120,28 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.kv_offload_devices.assign(params.kv_offload_devices, params.kv_offload_devices + params.n_kv_offload_devices);
+
+    // resolve the requested KV offload device indices to physical GPU devices (CPU skipped)
+    // an empty list keeps the default behaviour (the cache follows the layer distribution)
+    for (int32_t idx : cparams.kv_offload_devices) {
+        ggml_backend_dev_t dev = nullptr;
+        int32_t gpu_idx = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            if (gpu_idx == idx) {
+                dev = d;
+                break;
+            }
+            gpu_idx++;
+        }
+        if (dev == nullptr) {
+            throw std::runtime_error(format("invalid KV offload device index %d (no such GPU device)", idx));
+        }
+        cparams.kv_devices.push_back(dev);
+    }
     cparams.no_perf                 = params.no_perf;
     cparams.warmup                  = false;
 

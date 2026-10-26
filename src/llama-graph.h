@@ -1190,6 +1190,10 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
+    // the backend holding the KV cache for the given layer when a KV offload device list is
+    // set, nullptr otherwise (the attention compute then follows the layer distribution)
+    ggml_backend_t backend_kv(int il) const;
+
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
     ggml_tensor * build_attn(

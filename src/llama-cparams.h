@@ -57,6 +57,9 @@ struct llama_cparams {
     // device indices (into the model's device list) to place the KV cache on, when offload_kqv is set
     std::vector<int32_t> kv_offload_devices;
 
+    // kv_offload_devices resolved to physical GPU devices (CPU skipped); empty = follow the layer distribution
+    std::vector<ggml_backend_dev_t> kv_devices;
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 
     enum llama_context_type ctx_type;
