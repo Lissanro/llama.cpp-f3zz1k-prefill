@@ -7,7 +7,9 @@
 #include "ggml-opt.h"
 #include "ggml.h"
 #include "llama.h"
+#include "common-disk-cache.h" // fork
 
+#include <array>
 #include <list>
 #include <set>
 #include <sstream>
@@ -16,7 +18,9 @@
 #include <vector>
 #include <map>
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
+#include <cstdio>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -331,6 +335,8 @@ struct common_params_speculative_draft {
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
+    bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -445,7 +451,7 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
-struct common_params {
+struct common_params : common_params_disk_cache { // fork: disk-cache fields live in common-disk-cache.h
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
@@ -582,11 +588,14 @@ struct common_params {
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+    bool load_mtp          = false; // load MTP/NextN layers
 
     bool single_turn       = false; // single turn chat conversation
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+
+    size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -618,7 +627,7 @@ struct common_params {
     std::string cls_sep    = "\t";  // separator of classification sequences
 
     // server params
-    int32_t port                = 8080;          // server listens on this network port
+    int32_t port                = 9931;          // server listens on this network port
     bool    reuse_port          = false;         // allow multiple sockets to bind to the same port
     int32_t timeout_read        = 3600;          // http read timeout in seconds
     int32_t timeout_write       = timeout_read;  // http write timeout in seconds
@@ -650,7 +659,6 @@ struct common_params {
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
-    bool return_prefill = false;   // return complete assistant messages including prefilled content
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
     std::vector<std::string> api_keys;
@@ -692,90 +700,6 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
-    // bounded slot-save store (LRU eviction by mtime; a state file + its .logits sidecar are
-    // evicted together as one unit). Default 0 = unlimited: plain --slot-save-path never deletes
-    // anything (upstream behaviour). Eviction is opt-in and only runs when --slot-save-auto is set,
-    // i.e. when --slot-save-path is a server-owned auto-cache directory (see auto_cache_enabled()).
-    int32_t slot_save_max_count = 0;  // max snapshots in slot_save_path (0 = unlimited)
-    int64_t slot_save_max_bytes = 0;  // total byte cap of the store (0 = unlimited)
-    // --- auto disk prompt/KV cache (opt-in, default OFF; see tools/server "auto disk cache") ---
-    // master switch for the transparent cross-process prompt/KV cache. Requires slot_save_path.
-    // When false the whole feature is inert: no startup dir scan, no index, no per-request hashing.
-    bool    slot_save_auto  = false;  // master switch; requires slot_save_path to be set
-    bool    slot_save_incremental = false; // save only the KV delta since the last checkpoint instead
-                                           // of a complete snapshot each time; requires slot_save_auto
-    bool    slot_save_compact = true; // DEPRECATED alias for --slot-save-trailing 1 (compacting
-                                      // smaller exact-prefix snapshots). The old default ON silently
-                                      // deleted useful snapshots; superseded by --slot-save-trailing
-                                      // (default 0 = no compaction). Kept for backward compat only.
-    // trailing compaction: keep the N most recent trailing snapshots of a conversation chain
-    // (0 = disabled, no compaction). N >= 1 removes smaller exact-prefix whole-root snapshots for
-    // ALL model types, keeping the N most recent trailing items (the new tip plus the next N-1
-    // longest). N = 1 keeps only the tip (= the old compaction); N >= 2 also keeps the 1-message-
-    // behind prompt-boundary snapshot. Image-boundary checkpoints are removed only with their main
-    // counterpart, never on their own. NOT compatible with --slot-save-incremental (it would remove
-    // delta items and break the chain): explicitly enabling both is a startup error.
-    int32_t slot_save_trailing = 0;
-    bool    slot_save_trailing_set = false; // true once --slot-save-trailing is given explicitly
-    // persist a whole snapshot of exactly the prompt at prefill completion ("1 message behind"), so
-    // a byte-identical resend on a whole-prefix-only model (SWA/FULL/RS/recurrent) restores it whole
-    // instead of cold-prefilling (the release tip can never be rewound to it). On by default.
-    // Governed by --slot-save-trailing: at trailing >= 1 this standalone option is disabled (trailing
-    // keeps its own trail and the 1-behind is just another item in it at N >= 2, never a special
-    // case). NOT compatible with --slot-save-incremental: silently disabled at its default when
-    // incremental is on; explicitly enabling both is a startup error.
-    bool    slot_save_prompt_boundary = true;
-    bool    slot_save_prompt_boundary_set = false; // true once --slot-save-prompt-boundary is given
-    bool    slot_save_auto_clean = true; // on low disk space, evict oldest auto-cache snapshots
-                                         // (LRU, tree-aware, pinned excluded) to make room for a new
-                                         // save; disabled => halt and retry until space is freed
-    int32_t slot_save_block = 256;    // token-ID hash block size (vLLM-APC / SGLang-radix style)
-    // minimum snapshot size (in cells/tokens) worth persisting: a trivially small prefix saves
-    // little prefill against the state-file write + later restore, so it is skipped. The effective
-    // floor is max(slot_save_block, slot_save_min_tokens) — a snapshot must always cover >= 1 block.
-    int32_t slot_save_min_tokens = 1024;
-    // save-side floor for the [0,B) shared-context base checkpoint only (the sub-range save of the
-    // leading context shared by N chats). Effective floor is max(slot_save_block, this); a base
-    // below a few k tokens is not worth a distinct file. Larger than slot_save_min_tokens on purpose.
-    int32_t slot_save_context_min_tokens = 4096;
-    // optional first-image-boundary checkpoint: persist an additional whole snapshot of the prefix
-    // up to the first media chunk in a media prompt (the pre-image text), so a resend carrying a
-    // DIFFERENT image can still restore the shared pre-image prefix on a whole-prefix-only model
-    // (which forbids rewinding a longer tip). At most one extra snapshot per prompt (only the first
-    // image boundary, even with multiple media chunks). Off by default. NOT compatible with
-    // --slot-save-incremental: explicitly enabling both is a startup error.
-    bool    slot_save_image_boundary = false;
-    bool    slot_save_image_boundary_set = false; // true once --slot-save-image-boundary is given
-    // restore-side absolute floor: skip the disk load (reprocess instead) when the verified,
-    // block-aligned matched prefix (n_keep_disk) is below this. Default 0 = opt-in / no behaviour
-    // change; a nonzero value silently suppresses short-match restores that ship today. Must be
-    // <= slot_save_min_tokens and <= slot_save_context_min_tokens (else a snapshot could be written
-    // and then always skipped on restore).
-    int32_t slot_restore_min_tokens = 0;
-    // idle-delay flush: persist a slot's warm KV after this many seconds of idleness, so a lone
-    // request's state survives a crash and becomes visible to peer instances without waiting for
-    // the next task to arrive. -1 disables it (legacy write-on-reuse/shutdown only).
-    int32_t slot_save_idle_seconds = 60;
-    bool    slot_save_idle_seconds_set = false; // true once --slot-save-idle-seconds is given explicitly
-    // minimum seconds between automatic disk flushes of a slot's KV on task completion. At the end
-    // of each generated response, if this many seconds have elapsed since the slot's KV was last
-    // persisted to disk, auto_save_slot_if_useful is called. This bounds data loss on a crash to at
-    // most one interval of work without forcing a multi-GB write on every response. 0 = flush on
-    // every task completion (no interval gating). Default: 1800 (30 min). Requires --slot-save-auto.
-    int32_t slot_save_flush_interval_sec = 1800;
-    bool    slot_save_flush_interval_sec_set = false; // true once --slot-save-flush-interval is given
-    // general rewind window for the auto disk cache: allow rewinding within the last N tokens of a
-    // whole-prefix-only snapshot. 0 = disabled (the default; whole-prefix-only classes stay exact).
-    // The model class picks the mechanism: DENSE (PART) already rewinds (no-op); SWA spills the last
-    // N evicted cells and persists n_swa+N; RS/FULL persist sparse rollback checkpoints so a rewind
-    // re-runs up to N tokens forward. Requires --slot-save-auto.
-    int32_t slot_rewind_window = 0;
-    bool    slot_rewind_window_set = false; // true once --slot-rewind-window is given explicitly
-    // allow a few-token rollback of a disk-restored RS/recurrent snapshot within the persisted
-    // rollback tail (fixes the off-by-one regeneration case for RS models). Default ON; disable
-    // only for testing. Requires --slot-save-auto.
-    bool    slot_rewind_rs = true;
-    bool    slot_rewind_rs_set = false; // true once --slot-rewind-rs / --no-slot-rewind-rs is given
     std::string media_path; // path to directory for loading media files
 
     float slot_prompt_similarity = 0.1f;
@@ -805,10 +729,11 @@ struct common_params {
     int32_t i_chunk     =  0; // start processing from this chunk
     int8_t  imat_dat    =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
 
-    bool process_output  = false; // collect data for the output tensor
-    bool compute_ppl     = true;  // whether to compute perplexity
-    bool show_statistics = false; // show imatrix statistics per tensor
-    bool parse_special   = false; // whether to parse special tokens during imatrix tokenization
+    bool process_output         = false; // collect data for the output tensor
+    bool compute_ppl            = true;  // whether to compute perplexity
+    bool show_statistics        = false; // show imatrix statistics per tensor
+    bool activation_statistics  = false; // generate data to calculate activation based statistics
+    bool parse_special          = false; // whether to parse special tokens during imatrix tokenization
 
     // cvector-generator params
     int n_pca_batch = 100;
@@ -894,7 +819,9 @@ static std::vector<T> string_split(const std::string & str, char delim) {
     while (std::getline(str_stream, token, delim)) {
         T value;
         std::istringstream token_stream(token);
-        token_stream >> value;
+        if (!(token_stream >> value)) {
+            throw std::invalid_argument("invalid value: \"" + token + "\"");
+        }
         values.push_back(value);
     }
     return values;
@@ -962,9 +889,20 @@ void string_process_escapes(std::string & input);
 std::string string_from(bool value);
 std::string string_from(const std::vector<int> & values);
 std::string string_from(const struct llama_context * ctx, const std::vector<llama_token> & tokens);
-std::string string_from(const struct llama_context * ctx, const struct llama_batch & batch);
 
 bool glob_match(const std::string & pattern, const std::string & str);
+
+//
+// Unicode utils
+//
+
+#ifdef _WIN32
+std::wstring utf8_to_wstring(const std::string & str);
+std::string  wstring_to_utf8(const std::wstring & str);
+#endif
+
+// returns the path as a UTF-8 string, preserving its separators
+std::string fs_path_to_utf8(const std::filesystem::path & path);
 
 //
 // Environment utils
@@ -975,28 +913,30 @@ bool glob_match(const std::string & pattern, const std::string & str);
 std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
 
+// reads a path from the environment, an unset variable gives an empty path
+std::filesystem::path common_get_path_from_env(const std::string & name);
+
 //
 // Filesystem utils
 //
 
 bool fs_validate_filename(const std::string & filename, bool allow_subdirs = false);
-bool fs_create_directory_with_parents(const std::string & path);
 bool fs_is_directory(const std::string & path);
 
-std::string fs_get_cache_directory();
-std::string fs_get_cache_file(const std::string & filename);
-std::string fs_get_config_directory();
+// some old libstdc++ versions don't follow symlinks here, so adding a trailing "/" fixes it: https://gcc.gnu.org/bugzilla/show_bug.cgi?id=101510
+inline bool common_create_directories(const std::filesystem::path & path, std::error_code & ec) {
+#if defined(__linux__)
+    return std::filesystem::create_directories(path / "", ec);
+#else
+    return std::filesystem::create_directories(path, ec);
+#endif
+}
 
-struct common_file_info {
-    std::string path;
-    std::string name;
-    size_t      size = 0; // in bytes
-    bool        is_dir = false;
-};
-std::vector<common_file_info> fs_list(const std::string & path, bool include_directories);
+std::filesystem::path fs_get_cache_directory();
+std::filesystem::path fs_get_cache_file(const std::string & filename);
+std::filesystem::path fs_get_config_directory();
 
-// fs open, also handle UTF8 on Windows
-std::ifstream fs_open_ifstream(const std::string & fname, std::ios_base::openmode mode);
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
 
 //
 // TTY utils
@@ -1004,12 +944,43 @@ std::ifstream fs_open_ifstream(const std::string & fname, std::ios_base::openmod
 
 // Auto-detect if colors can be enabled based on terminal and environment
 bool tty_can_use_colors();
+bool tty_enable_ansi(); // false when stdout or stderr is a console that cannot render ANSI sequences
+
+// Check if the given file is attached to a terminal
+bool common_is_tty(FILE * file);
 
 //
 // Model utils
 //
 
 struct common_sampler;
+
+// typed decision models, see "<arch>.decision.type" in the model metadata
+enum common_decision_type {
+    COMMON_DECISION_TYPE_NONE,    // not a decision model
+    COMMON_DECISION_TYPE_OPENJEV, // logits of one label token per option, read at the last prompt token
+    COMMON_DECISION_TYPE_LEV,     // same as openjev, noul is read from a rating scale
+    COMMON_DECISION_TYPE_KEV,     // dot product of the hidden states of the last token and of one end token per option
+    COMMON_DECISION_TYPE_NIMBLE,  // same as openjev, the prompt lists all the questions of the request
+    COMMON_DECISION_TYPE_LAYA,    // score of one marker token per option, read from the embeddings output
+    COMMON_DECISION_TYPE_CLEF,    // all questions in one prompt, score of option i read from the embeddings output at row i
+    COMMON_DECISION_TYPE_PPLX_DECIDER, // same as openjev, label codes of 1 or 2 letters
+    COMMON_DECISION_TYPE_VLLM_DECISION2, // score of each option read from the embeddings output, the options of a question are marked in the batch
+    COMMON_DECISION_TYPE_VLLM_D3, // same as pplx-decider, non-causal attention
+    COMMON_DECISION_TYPE_LFM2_D1, // same as openjev, the labels depend on the question type
+    COMMON_DECISION_TYPE_LFM2_D1_OMNI, // same as laya, other prompt layout
+    COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
+};
+
+common_decision_type common_get_decision_type(const struct llama_model * model);
+
+// metadata of a GGUF file, read without loading the model
+struct common_gguf_info {
+    common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
+    uint32_t             n_ctx_train   = 0;                            // 0 if unknown
+};
+
+common_gguf_info common_get_gguf_info(const std::string & fname);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
@@ -1098,18 +1069,67 @@ struct common_memory {
 // Batch utils
 //
 
-void common_batch_clear(struct llama_batch & batch);
+// wrapper around llama_batch_ext that provide getter functions for downstream code
+// entries can exceed n_batch, use get_sub_batch() to decode them in chunks
+struct common_batch {
+    struct token {
+        llama_token  id;
+        std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
+        llama_seq_id seq_id; // the first sequence id, see add_seq()
+        bool         output;
+        llama_embd   embd; // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
+        llama_embd   state; // non-owning view of the data passed to set_embd_state(), data == NULL if none
+        std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
+        int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
+    };
 
-void common_batch_add(
-                 struct llama_batch & batch,
-                        llama_token   id,
-                          llama_pos   pos,
-    const std::vector<llama_seq_id> & seq_ids,
-                               bool   logits);
+    std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
+    llama_batch_ext_ptr batch;
+
+    int32_t n_pos = 1; // positions per embedding entry, GGML_MROPE_SECTIONS for MROPE/IMROPE
+
+    common_batch() = default;
+    common_batch(struct llama_context * ctx);
+
+    llama_batch_ext * get() { return get_sub_batch(0, size()); }
+
+    // render entries [off, off + n) into batch, the result is overwritten by the next call
+    llama_batch_ext * get_sub_batch(int32_t off, int32_t n);
+
+    // content type of the batch, all entries carry the same combination
+    bool has_token() const { return !tokens.empty() && tokens[0].id != LLAMA_TOKEN_NULL; }
+    bool has_embd () const { return !tokens.empty() && tokens[0].embd.data != nullptr; }
+
+    void clear();
+
+    // returns the batch index
+    int32_t add(llama_token id, llama_pos pos, llama_seq_id seq_id, bool output);
+
+    // same, with the entry shared by all seq_ids (must not be empty)
+    int32_t add(llama_token id, llama_pos pos, const std::vector<llama_seq_id> & seq_ids, bool output);
+
+    // add the entry at idx to another sequence, tokens[idx].seq_id keeps the first one
+    bool add_seq(int32_t idx, llama_seq_id seq_id);
+
+    bool set_output(int32_t idx, bool value);
+
+    // attach a token embedding to the entry at idx, can only be set once per entry
+    bool set_embd(int32_t idx, llama_embd embd);
+
+    // attach a state embedding (e.g. the target hidden state for MTP) to the entry at idx, can only be set once per entry
+    bool set_embd_state(int32_t idx, llama_embd state);
+
+    // add an embedding-only entry (no token id)
+    // pos points to n_pos positions
+    int32_t add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output);
+
+    int32_t size() const { return (int32_t) tokens.size(); }
+};
 
 // create a single-sequence batch from a list of tokens
-// last token always have output_logits set to true
-llama_batch_ext_ptr common_batch_ext_get_one(struct llama_context * ctx, const llama_tokens & tokens);
+// positions continue from the memory, last token always have output_logits set to true
+common_batch common_batch_get_one(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
+common_batch common_batch_get_one(struct llama_context * ctx, const llama_tokens & tokens);
 
 // decodes a single batch of tokens for a prompt and manages session tokens
 //
@@ -1288,12 +1308,13 @@ struct common_prompt_checkpoint {
             llama_seq_id seq_id,
             llama_state_seq_flags flags);
 
-    void load_tgt(
+    // return false if the state could not be restored
+    bool load_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,
             llama_state_seq_flags flags) const;
 
-    void load_dft(
+    bool load_dft(
             llama_context * ctx,
             llama_seq_id seq_id,
             llama_state_seq_flags flags) const;

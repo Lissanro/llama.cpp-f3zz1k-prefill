@@ -1,6 +1,8 @@
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-disk-cache.h" // fork: auto disk cache
+#include "server-decision.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -10,7 +12,6 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
-#include "gguf.h"
 #include "llama.h"
 #include "log.h"
 #include "sampling.h"
@@ -19,34 +20,14 @@
 #include "mtmd-helper.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
 #include <cinttypes>
 #include <exception>
-#include <fstream>
-#include <filesystem>
-#include <map>
 #include <memory>
-#include <mutex>
-#include <optional>
+#include <filesystem>
 #include <random>
-#include <set>
-#include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <fstream>
-
-#ifndef _WIN32
-#include <unistd.h> // getpid() for per-writer-unique temp filenames (cross-process atomicity)
-#else
-#include <process.h> // _getpid()
-#define getpid _getpid
-#endif
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -59,19 +40,43 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
-static uint32_t server_n_outputs_max(const common_params & params) {
-    const uint32_t n_batch  = params.n_batch;
-
+static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (params.embedding ||
             (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
-        return n_batch;
+        return { params.n_batch, 1 };
     }
 
-    const uint32_t n_outputs_per_seq = 1 + common_speculative_n_max(&params.speculative);
+    auto result = common_speculative_get_output_limits(
+            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
-    const uint64_t n_outputs = (uint64_t) params.n_parallel * n_outputs_per_seq;
+    result.total   = std::max<int32_t>(1, result.total);
+    result.per_seq = std::max<int32_t>(1, result.per_seq);
+    return result;
+}
 
-    return std::max<uint32_t>(1, std::min<uint64_t>(n_batch, n_outputs));
+// a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
+static std::vector<llama_token> server_accept_replay(
+        common_sampler * smpl,
+        llama_context * ctx,
+        const std::vector<int32_t> & idxs,
+        const llama_tokens & draft) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+
+    std::vector<llama_token> result;
+    result.reserve(idxs.size());
+
+    for (size_t i = 0; i < draft.size(); ++i) {
+        // the token is discarded - the call is what advances the sampler over this position
+        common_sampler_sample(smpl, ctx, idxs[i]);
+        common_sampler_accept(smpl, draft[i], true);
+        result.push_back(draft[i]);
+    }
+
+    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    common_sampler_accept(smpl, id, true);
+    result.push_back(id);
+
+    return result;
 }
 
 // synthetic draft verification for benchmarking - accept draft tokens at random instead of by match with the target
@@ -131,15 +136,16 @@ enum slot_state {
 struct server_slot; // forward declaration
 
 struct server_batch {
-    llama_batch batch;
-    bool batch_rendered = false;
+    common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
 
     struct token {
         int32_t id_slot;
         llama_token token;
-        llama_pos pos;
+        std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
         bool output;
-        bool is_prompt;
+        bool is_prompt; // for stats tracking
+        int32_t decision_order = 0;
+        int32_t i_embd = -1; // row in embd, -1 if this is a token
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -148,71 +154,65 @@ struct server_batch {
     // track if given slot can be batched with slots already in the batch
     server_slot * slot_batched = nullptr;
 
-    // in embd mode, we temporarily swap out the tokens arr and restore it on clear()
-    bool has_embd = false;
-    llama_token * tokens_ptr = nullptr;
-    std::vector<float> embd;
+    // embedding entries, they can be mixed with tokens if the context supports it
+    std::vector<float> embd; // n_embd per row
 
     float  alora_scale       = -1.0f;
     size_t alora_disabled_id = 0;
 
-    server_batch() {
-        batch.pos = nullptr; // sentinel: uninitialized batch
-    }
-
-    ~server_batch() {
-        if (batch.pos != nullptr) {
-            clear();
-            llama_batch_free(batch);
-        }
-    }
-
-    void init(int32_t n_tokens_alloc, int32_t n_embd) {
+    void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
         this->n_embd = n_embd;
-        batch = llama_batch_init(n_tokens_alloc, 0, 1);
-        tokens_ptr = batch.token;
+        view = common_batch(ctx);
         tokens.reserve(n_tokens_alloc);
     }
 
     bool add(int32_t id_slot, llama_token token, llama_pos pos, bool output, bool is_prompt) {
-        GGML_ASSERT(!has_embd); // cannot mix tokens + embd in same batch
-        GGML_ASSERT(batch.pos != nullptr);
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, token, pos, output, is_prompt });
+        tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt });
         return true;
     }
 
-    bool add(int32_t id_slot, const std::vector<float> & embd_in, llama_pos pos, bool output, bool is_prompt) {
-        GGML_ASSERT(batch.pos != nullptr);
+    // embd_in has n_embd values, pos has GGML_MROPE_SECTIONS values
+    bool add_embd(int32_t id_slot, const float * embd_in, const llama_pos * pos, bool output, bool is_prompt) {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, pos, output, is_prompt });
-        has_embd = true;
-        embd.insert(embd.end(), embd_in.begin(), embd_in.end());
+        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt });
+        tokens.back().i_embd = (int32_t) (embd.size() / n_embd);
+        embd.insert(embd.end(), embd_in, embd_in + n_embd);
         return true;
+    }
+
+    bool has_embd() const {
+        return !embd.empty();
     }
 
     void clear() {
         tokens.clear();
         embd.clear();
-        common_batch_clear(batch);
+        view.clear();
         slot_batched      = nullptr;
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
-        batch_rendered    = false;
-        has_embd          = false;
-        if (batch.token == nullptr) {
-            batch.token = tokens_ptr;
-            batch.embd  = nullptr;
-        }
     }
 
     int32_t size() const {
         return (int32_t)tokens.size();
+    }
+
+    // remove the entries after the first n
+    void truncate(int32_t n) {
+        GGML_ASSERT(n >= 0 && n <= size());
+        for (int32_t i = n; i < size(); i++) {
+            if (tokens[i].i_embd >= 0) {
+                embd.resize((size_t) tokens[i].i_embd * n_embd);
+                break;
+            }
+        }
+        tokens.resize(n);
     }
 
     void set_output(int32_t idx, bool output) {
@@ -220,835 +220,30 @@ struct server_batch {
         tokens[idx].output = output;
     }
 
-    void render() {
-        GGML_ASSERT(!batch_rendered);
-        GGML_ASSERT(batch.pos != nullptr);
-        common_batch_clear(batch);
-        for (int32_t i = 0; i < size(); i++) {
-            const auto & t = tokens[i];
-            common_batch_add(batch, t.token, t.pos, { t.id_slot }, t.output);
-        }
-        if (has_embd) {
-            batch.token = nullptr; // will be restored on clear()
-            batch.embd  = embd.data();
-        }
-        batch_rendered = true;
+    void set_decision_order(int32_t idx, int32_t order) {
+        GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
+        tokens[idx].decision_order = order;
     }
 
-    llama_batch get_view(int32_t off, int32_t n_tokens) const {
-        GGML_ASSERT(batch.pos != nullptr);
-        GGML_ASSERT(batch_rendered);
+    // render the sub-batch [off, off + n_tokens) into view, index i in view is index off + i here
+    void render(int32_t off, int32_t n_tokens) {
         GGML_ASSERT(off >= 0 && off < size());
         GGML_ASSERT(n_tokens > 0 && off + n_tokens <= size());
 
-        auto * token = batch.token ? batch.token + off          : nullptr;
-        auto * embd  = batch.embd  ? batch.embd  + off * n_embd : nullptr;
-
-        llama_batch view = {
-            n_tokens,
-            token,
-            embd,
-            batch.pos      + off,
-            batch.n_seq_id + off,
-            batch.seq_id   + off,
-            batch.logits   + off,
-        };
-
-        return view;
+        view.clear();
+        for (int32_t i = off; i < off + n_tokens; i++) {
+            const auto & t = tokens[i];
+            if (t.i_embd >= 0) {
+                view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
+            } else {
+                view.add(t.token, t.pos[0], t.id_slot, t.output);
+            }
+            view.tokens.back().decision_order = t.decision_order;
+        }
     }
 };
 
-// --- KV restore-reuse: logits sidecar -------------------------------------------
-// When a slot's full state is saved to disk (SLOT_SAVE) for a recurrent/hybrid (FULL) model,
-// we additionally persist the last decoded token's full-vocab logits in a small sidecar file
-// (<state>.logits). On SLOT_RESTORE of an exact-prompt "regenerate" request, those logits let
-// the server emit the first token WITHOUT re-decoding into the (un-rewindable) restored
-// recurrent state — which would otherwise crash. The sidecar is independent of libllama's
-// state-file format (so that format is left untouched) and is purely best-effort: any
-// missing/corrupt/vocab-mismatched sidecar degrades gracefully to the existing behavior.
-static constexpr uint32_t SLOT_LOGITS_MAGIC   = 0x474C4B4Cu; // "LKLG" (llama kv logits), LE
-static constexpr uint32_t SLOT_LOGITS_VERSION = 1u;
-
-static std::string slot_logits_sidecar_path(const std::string & state_filepath) {
-    return state_filepath + ".logits";
-}
-
-// Best-effort "touch": bump the mtime of an auto-cache snapshot's 3-file unit (state + .logits +
-// .meta) to now, so a snapshot that is REUSED (read/restored) but never rewritten is treated as
-// recently-used by the mtime LRU. Without this, the LRU is least-recently-WRITTEN, which would
-// evict a hot base snapshot that N forked requests keep restoring from (it never gets rewritten).
-// Never throws and never errors out the caller: every failure is swallowed via error_code (the
-// file may have been concurrently evicted by another process; that is harmless here). This only
-// runs on a successful restore, off the generation hot path.
-static void auto_touch_unit(const std::string & state_filepath) {
-    const auto now = std::filesystem::file_time_type::clock::now();
-    std::error_code ec;
-    std::filesystem::last_write_time(state_filepath, now, ec);
-    std::filesystem::last_write_time(slot_logits_sidecar_path(state_filepath), now, ec);
-    std::filesystem::last_write_time(state_filepath + ".meta", now, ec);
-}
-
-// Best-effort write of the logits sidecar. Returns the number of bytes written (0 on failure or
-// when there is nothing valid to write). Never throws. The file is written to a temp path and
-// atomically renamed so a partial/interrupted write can never leave a corrupt sidecar in place.
-// Fields are serialized byte-by-byte little-endian (not a raw struct fwrite) for portability;
-// the float payload is documented LE-only, matching llama.cpp's native-LE state-file contract.
-static size_t slot_logits_write(const std::string & state_filepath,
-                                const std::vector<float> & logits,
-                                int32_t n_vocab,
-                                uint32_t n_tokens) {
-    if (logits.empty() || (int32_t) logits.size() != n_vocab || n_vocab <= 0) {
-        return 0;
-    }
-    const std::string sidecar = slot_logits_sidecar_path(state_filepath);
-    const std::string tmp     = sidecar + ".tmp";
-
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    if (!f) {
-        return 0;
-    }
-    auto put_u32 = [&](uint32_t v) {
-        const unsigned char b[4] = {
-            (unsigned char)( v        & 0xFF),
-            (unsigned char)((v >> 8)  & 0xFF),
-            (unsigned char)((v >> 16) & 0xFF),
-            (unsigned char)((v >> 24) & 0xFF),
-        };
-        f.write((const char *) b, 4);
-    };
-    put_u32(SLOT_LOGITS_MAGIC);
-    put_u32(SLOT_LOGITS_VERSION);
-    put_u32((uint32_t) n_vocab);
-    put_u32(n_tokens);
-    f.write((const char *) logits.data(), (std::streamsize) logits.size() * sizeof(float));
-    f.flush();
-    if (!f.good()) {
-        f.close();
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
-        return 0;
-    }
-    f.close();
-    std::error_code ec;
-    std::filesystem::rename(tmp, sidecar, ec); // atomic replace
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return 0;
-    }
-    return 16 + logits.size() * sizeof(float);
-}
-
-// Read a logits sidecar. Returns true and fills `out` (size n_vocab) iff a valid sidecar exists
-// whose vocab matches `expect_n_vocab` AND whose recorded token count matches `expect_n_tokens`
-// (the count of the state just restored). The token-count check is AUTHORITATIVE: it binds the
-// sidecar to the exact state it was saved against, so a sidecar that was somehow written for a
-// different state length can never be reused. Any mismatch / short read / missing file => false
-// with `out` cleared, so the caller falls back to existing behavior. Never throws.
-static bool slot_logits_read(const std::string & state_filepath,
-                             int32_t expect_n_vocab,
-                             uint32_t expect_n_tokens,
-                             std::vector<float> & out) {
-    out.clear();
-    if (expect_n_vocab <= 0) {
-        return false;
-    }
-    const std::string sidecar = slot_logits_sidecar_path(state_filepath);
-    std::ifstream f(sidecar, std::ios::binary);
-    if (!f) {
-        return false;
-    }
-    auto get_u32 = [&](uint32_t & v) -> bool {
-        unsigned char b[4];
-        f.read((char *) b, 4);
-        if (f.gcount() != 4) {
-            return false;
-        }
-        v = (uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) | ((uint32_t) b[3] << 24);
-        return true;
-    };
-    uint32_t magic = 0, version = 0, n_vocab = 0, n_tokens = 0;
-    if (!get_u32(magic) || !get_u32(version) || !get_u32(n_vocab) || !get_u32(n_tokens)) {
-        return false;
-    }
-    if (magic != SLOT_LOGITS_MAGIC || version != SLOT_LOGITS_VERSION ||
-        (int32_t) n_vocab != expect_n_vocab || n_tokens != expect_n_tokens) {
-        return false;
-    }
-    out.resize(n_vocab);
-    const std::streamsize want = (std::streamsize) n_vocab * (std::streamsize) sizeof(float);
-    f.read((char *) out.data(), want);
-    if (f.gcount() != want) {
-        out.clear();
-        return false;
-    }
-    return true;
-}
-
-// --- KV restore-reuse: bounded slot-save store ----------------------------------
-// One slot-save snapshot = a state file plus its optional <name>.logits sidecar and (for auto-cache
-// snapshots) its <name>.meta sidecar; all are always evicted together as a single unit, keyed by
-// the state file's mtime (LRU).
-struct slot_save_unit {
-    std::string state_path;
-    std::string sidecar_path; // "<state>.logits", "" if none
-    std::string meta_path;    // "<state>.meta",   "" if none (auto disk cache)
-    uintmax_t   bytes = 0;
-    std::filesystem::file_time_type mtime;
-    // Tree-aware eviction (U5): a checkpoint node's identity, derived entirely from disk. A node is
-    // identified by the PAIR (`node_id`, `n_tokens`) — both parsed from the auto filename
-    // "auto-<fp>-<chain_hash>-<n_tokens>.bin": `node_id` is the middle-hex chain-hash and `n_tokens` is
-    // the trailing token count. This pair is what a child delta's parent link (`parent_id`, `range_lo`)
-    // resolves to — exactly the pair U4 restore feeds to auto_state_filename(parent_id, range_lo). Keying
-    // on the pair (not chain_hash alone) is essential: a continuation that does NOT cross a whole-block
-    // boundary shares its parent's chain-hash, so node_id ALONE would make the child collide with — and
-    // even self-reference — its parent. `node_id`/`n_tokens` are 0 for any file that is not an auto-*
-    // snapshot. `parent_id`/`range_lo`/`range_hi` come from the .meta (a v3 delta has parent_id != 0; a v1
-    // whole snapshot or a foreign/manual file is a parentless root). When every file is a v1 root the tree
-    // logic collapses to flat mtime LRU.
-    uint64_t    node_id   = 0;
-    uint32_t    n_tokens  = 0;
-    uint64_t    parent_id = 0;
-    uint32_t    range_lo  = 0;
-    uint32_t    range_hi  = 0;
-    bool        is_node   = false; // true => v3 delta node (parent_id != 0)
-    // PINNED (a sibling "<state>.pin" marker): never evicted and excluded from the count/byte caps,
-    // BUT still carried in the unit set so it counts as a live child of its parent — a pinned delta
-    // node's whole ancestor chain (each of which then has a live child) is protected from eviction,
-    // and its own .pin is never deleted. A pinned v1 root has no parent/children, so it behaves
-    // exactly as before: reserved, uncounted, unevictable.
-    bool        pinned    = false;
-};
-
-// Read only the delta-node section of a state file's .meta (parent_id + [range_lo, range_hi)). Thin
-// wrapper over slot_meta_read (defined further down, after model_fp) so slot_save_enforce_limits — which
-// lives above the fingerprint/meta machinery — can resolve the checkpoint tree without pulling model_fp
-// into scope. Returns false (and leaves the outputs as a parentless root) for a v1/foreign/absent meta.
-static bool slot_node_meta_probe(const std::string & state_filepath,
-                                 uint64_t & parent_id, uint32_t & range_lo, uint32_t & range_hi);
-
-// Parse a node's identity PAIR (chain_hash, n_tokens) from an auto-cache state filename
-// ("auto-<fp_model>-<chain_hash>-<n_tokens>.bin"): the middle 16-hex group is the chain-hash a child
-// delta stores as its parent_id, and the trailing decimal group is the token count a child delta stores
-// as its parent link's range_lo. The pair is the node's unique key on disk. Returns false (and leaves
-// both outputs 0) for any name that is not an auto snapshot — a foreign/manual file is then treated as
-// its own parentless root and always ages by plain mtime. n_tokens is clamped to uint32_t; the save side
-// bounds token counts far below 2^32 (slot_meta_read rejects tok_count > 2^28).
-static bool slot_save_parse_node_id(const std::string & state_path, uint64_t & node_id, uint32_t & n_tokens) {
-    node_id  = 0;
-    n_tokens = 0;
-    const size_t slash = state_path.find_last_of("/\\");
-    const std::string name = (slash == std::string::npos) ? state_path : state_path.substr(slash + 1);
-    // layout: "auto-" (5) + 16 hex fp + "-" + 16 hex chain_hash + "-" + digits + ".bin"
-    static const char pfx[] = "auto-";
-    const size_t pfx_len = 5, hex_len = 16;
-    if (name.size() < pfx_len + hex_len + 1 + hex_len + 1 ||
-        name.compare(0, pfx_len, pfx) != 0 ||
-        name[pfx_len + hex_len] != '-' ||
-        name[pfx_len + hex_len + 1 + hex_len] != '-') {
-        return false;
-    }
-    uint64_t id = 0;
-    for (size_t k = pfx_len + hex_len + 1; k < pfx_len + hex_len + 1 + hex_len; ++k) {
-        const char c = name[k];
-        uint64_t d;
-        if      (c >= '0' && c <= '9') { d = (uint64_t) (c - '0'); }
-        else if (c >= 'a' && c <= 'f') { d = (uint64_t) (c - 'a' + 10); }
-        else if (c >= 'A' && c <= 'F') { d = (uint64_t) (c - 'A' + 10); }
-        else { return false; }
-        id = (id << 4) | d;
-    }
-    // trailing decimal token count, terminated by '.' (the ".bin" extension). At least one digit.
-    size_t k = pfx_len + hex_len + 1 + hex_len + 1;
-    if (k >= name.size() || name[k] < '0' || name[k] > '9') {
-        return false;
-    }
-    uint64_t nt = 0;
-    for (; k < name.size() && name[k] >= '0' && name[k] <= '9'; ++k) {
-        nt = nt * 10 + (uint64_t) (name[k] - '0');
-        if (nt > 0xffffffffull) {
-            return false; // token count out of range for a real snapshot
-        }
-    }
-    node_id  = id;
-    n_tokens = (uint32_t) nt;
-    return true;
-}
-
-// A node's on-disk identity is the PAIR (chain_hash, n_tokens): a continuation that does not
-// cross a whole-block boundary shares its parent's chain_hash, so chain_hash ALONE would make
-// the child collide with - indeed parent_id == node_id, self-reference - its parent. The parent
-// link is the pair (parent_id, range_lo) - exactly the pair restore feeds to auto_state_filename.
-using slot_save_node_key = std::pair<uint64_t, uint32_t>;
-
-// On-disk view of the auto-cache store: unit enumeration, orphan-delta reaping and tree-aware
-// LRU-leaf eviction, recomputed from the directory on every scan (cross-process correct).
-// Shared by slot_save_enforce_limits (cap-driven eviction) and slot_save_evict_oldest
-// (disk-pressure eviction before a save). `protected_path` (the just-written unit, "" when
-// none) is never evicted.
-//
-// IMPORTANT: eviction runs ONLY for the opt-in --slot-save-auto cache (callers gate on
-// auto_cache_enabled()); a plain manual --slot-save-path save never reaches it and never deletes
-// anything. Under --slot-save-auto the save directory is treated as a server-owned store: any
-// regular file in it (other than recognized "<X>.logits"/"<X>.meta"/"<X>.pin" sidecars and
-// "*.tmp" temporaries) is an eviction candidate. Point the auto cache at a DEDICATED directory;
-// do not mix unrelated files into it. Manual saves (non-"auto-" filenames) are user-owned
-// persistent snapshots: never counted and never evicted.
-//
-// Tree-aware eviction (U5): the auto cache is a FOREST of checkpoint trees, reconstructed purely
-// from what is on disk (no in-RAM tree map). A v1 whole snapshot - or any foreign/manual file -
-// is a parentless root; a v3 delta node points at the parent whose KV prefix it extends. Two
-// rules make eviction tree-correct:
-//   (a) NEVER evict a node that still has a child on disk - its delta .bin is meaningless
-//       without its base - so only LEAVES are evicted, oldest leaf first, peeling a lineage
-//       tip-to-root.
-//   (b) Age every candidate by its OWN mtime. A restore touches EVERY node on the chain it used
-//       (see auto_touch_unit at the restore site), so a live lineage's shared base already has a
-//       fresh mtime of its own and is additionally un-evictable by (a) while any child survives.
-//       An untouched sibling therefore ages out on its own, which is the whole point. (Aging
-//       whole trees by their most-recent node made wide fan-outs immortal: one active fork
-//       refreshed N-1 dead siblings, pushing eviction onto OTHER trees.)
-struct slot_save_store {
-    std::string protected_path;
-    std::vector<slot_save_unit> units;
-    std::vector<char> alive;
-    std::map<slot_save_node_key, size_t> node_by_key;
-    std::map<slot_save_node_key, size_t> child_count;
-    size_t    live_count      = 0; // alive and not pinned
-    uintmax_t live_bytes      = 0; // alive and not pinned
-    uintmax_t this_unit_bytes = 0; // bytes of the protected unit (0 if not on disk)
-    uintmax_t freed_bytes     = 0; // bytes removed during this scan (orphan reaps + evictions)
-
-    static slot_save_node_key self_key(const slot_save_unit & u)   { return { u.node_id,   u.n_tokens }; }
-    static slot_save_node_key parent_key(const slot_save_unit & u) { return { u.parent_id, u.range_lo  }; }
-
-    void remove_unit_files(const slot_save_unit & u) {
-        std::error_code ec;
-        std::filesystem::remove(u.state_path, ec);
-        if (!u.sidecar_path.empty()) {
-            std::filesystem::remove(u.sidecar_path, ec);
-        }
-        if (!u.meta_path.empty()) {
-            std::filesystem::remove(u.meta_path, ec);
-        }
-    }
-
-    // Enumerate `dir` into units (skipping temps, real sidecars and manual saves), reaping
-    // orphaned sidecars and orphan delta nodes (both are dead weight that frees space too),
-    // then build the tree refs and the live count/byte totals. Never throws across the server
-    // loop: only the error_code std::filesystem overloads are used.
-    void scan(const std::string & dir, const std::string & protected_path_in) {
-        protected_path = protected_path_in;
-        std::error_code ec;
-
-        // First pass: enumerate every regular file once and record the full set of paths so we can
-        // tell a real sidecar (sibling of a state file we wrote) from a state file a client happened
-        // to name "foo.logits". We must NOT blindly skip every "*.logits" - fs_validate_filename
-        // allows that suffix, so a state file literally named "foo.logits" would otherwise escape both
-        // caps entirely. Only "<X>.logits" where "<X>" also exists is treated as a sidecar.
-        std::vector<std::string> all_files;
-        {
-            std::set<std::string> present;
-            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-                std::error_code fec;
-                if (!it->is_regular_file(fec) || fec) {
-                    continue;
-                }
-                all_files.push_back(it->path().string());
-                present.insert(all_files.back());
-            }
-
-            for (const std::string & p : all_files) {
-                std::error_code fec;
-                // in-flight temp files are never counted or evicted (a concurrent save owns them). A
-                // save streams its state to "<fname>.<pid>.<nonce>.tmp", then renames the ".logits"/
-                // ".meta" sidecar temps to their final names AFTER renaming that state temp to <fname>;
-                // in that publish window the sidecar temps ("...tmp.logits"/"...tmp.meta") have no base
-                // file, so they must be matched here rather than reaped as orphaned sidecars below.
-                if ((p.size() >= 4  && p.compare(p.size() - 4,  4,  ".tmp")        == 0) ||
-                    (p.size() >= 11 && p.compare(p.size() - 11, 11, ".tmp.logits") == 0) ||
-                    (p.size() >= 9  && p.compare(p.size() - 9,  9,  ".tmp.meta")   == 0)) {
-                    continue;
-                }
-                // a "<X>.logits" file is a sidecar ONLY when its state file "<X>" is also present;
-                // accounted together with that state file below, so skip it here.
-                if (p.size() >= 7 && p.compare(p.size() - 7, 7, ".logits") == 0 &&
-                    present.count(p.substr(0, p.size() - 7))) {
-                    continue;
-                }
-                // a "<X>.meta" file is the auto disk cache's tokens+fingerprint sidecar; treat it
-                // exactly like ".logits" - accounted with its state file below, reaped if orphaned.
-                if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".meta") == 0 &&
-                    present.count(p.substr(0, p.size() - 5))) {
-                    continue;
-                }
-                // a "<X>.pin" file marks "<X>" as PINNED (never evicted, excluded from caps). Like the
-                // other sidecars: skip it here when its state file is present; reaped below if orphaned.
-                if (p.size() >= 4 && p.compare(p.size() - 4, 4, ".pin") == 0 &&
-                    present.count(p.substr(0, p.size() - 4))) {
-                    continue;
-                }
-                // reap an ORPHANED sidecar (its state file was evicted/lost): otherwise these silently
-                // accumulate (we never count them) and eat real on-disk space forever.
-                if (p.size() >= 7 && p.compare(p.size() - 7, 7, ".logits") == 0 &&
-                    !present.count(p.substr(0, p.size() - 7))) {
-                    freed_bytes += std::filesystem::file_size(p, fec);
-                    fec.clear();
-                    std::filesystem::remove(p, fec);
-                    continue;
-                }
-                if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".meta") == 0 &&
-                    !present.count(p.substr(0, p.size() - 5))) {
-                    freed_bytes += std::filesystem::file_size(p, fec);
-                    fec.clear();
-                    std::filesystem::remove(p, fec);
-                    continue;
-                }
-                if (p.size() >= 4 && p.compare(p.size() - 4, 4, ".pin") == 0 &&
-                    !present.count(p.substr(0, p.size() - 4))) {
-                    std::filesystem::remove(p, fec);
-                    continue;
-                }
-
-                // manual /slots saves (non-"auto-" filenames) are user-owned persistent snapshots,
-                // not part of the auto cache's LRU pool: never counted toward the caps and never evicted.
-                // Their orphaned sidecars (.logits/.meta/.pin) are reaped above; the .bin itself is left
-                // alone so a manually saved cache is never wiped by the auto cache's cleanup.
-                if (p.size() >= 4 && p.compare(p.size() - 4, 4, ".bin") == 0) {
-                    const std::string fname = std::filesystem::path(p).filename().string();
-                    if (fname.rfind("auto-", 0) != 0) {
-                        continue;
-                    }
-                }
-
-                slot_save_unit u;
-                u.state_path = p;
-                // PINNED snapshots (a sibling "<state>.pin" marker) are never evicted and are excluded
-                // from the count/byte caps entirely - a reserved, persistent entry (e.g. a permanent
-                // doc / system-prompt prefix) that coexists with the normal LRU pool. Pin with
-                // `touch <snapshot>.pin`; unpin by removing it. The index/restore path is unchanged:
-                // a pinned snapshot is a normal auto-*.bin, still discovered and restored like any other.
-                // We DON'T skip it here (as the flat-LRU version did): it is carried into the unit set so
-                // the tree refcount below counts it as a live child of its parent, which protects a pinned
-                // v3 delta node's whole ancestor chain from eviction (a base whose only child is pinned
-                // must not be reaped). It is then excluded from the caps and never picked for eviction.
-                u.pinned = (present.count(p + ".pin") > 0);
-                u.bytes = std::filesystem::file_size(p, fec);
-                if (fec) {
-                    continue;
-                }
-                const std::string side = p + ".logits";
-                if (present.count(side)) {
-                    const auto sb = std::filesystem::file_size(side, fec);
-                    if (!fec) {
-                        u.sidecar_path = side;
-                        u.bytes += sb;
-                    }
-                }
-                const std::string meta = p + ".meta";
-                if (present.count(meta)) {
-                    const auto mb = std::filesystem::file_size(meta, fec);
-                    if (!fec) {
-                        u.meta_path = meta;
-                        u.bytes += mb;
-                    }
-                }
-                u.mtime = std::filesystem::last_write_time(p, fec);
-                if (fec) {
-                    continue;
-                }
-
-                // Tree identity for U5 eviction: the node's own key (chain_hash, n_tokens) from the filename,
-                // its parent link + range from the .meta. A file with no delta meta (v1 whole snapshot or a
-                // foreign file) stays a parentless root (parent_id 0), so the eviction below reduces to today's
-                // flat mtime LRU for it.
-                slot_save_parse_node_id(p, u.node_id, u.n_tokens);
-                slot_node_meta_probe(p, u.parent_id, u.range_lo, u.range_hi);
-                u.is_node = (u.parent_id != 0);
-
-                if (p == protected_path) {
-                    this_unit_bytes = u.bytes;
-                }
-                units.push_back(std::move(u));
-            }
-        }
-
-        for (size_t i = 0; i < units.size(); ++i) {
-            if (units[i].node_id != 0) {
-                node_by_key[self_key(units[i])] = i;
-            }
-        }
-
-        alive.assign(units.size(), 1);
-
-        // Reap orphan deltas up front: a delta node whose base file is gone can never be restored (a
-        // base-less delta .bin would corrupt a compose-load), so it is dead weight - delete it regardless
-        // of the caps. Evicting one orphan can orphan its own children, so iterate to a fixed point.
-        // protected_path is never touched (a freshly saved node had its parent verified present at save
-        // time).
-        for (bool changed = true; changed; ) {
-            changed = false;
-            for (size_t i = 0; i < units.size(); ++i) {
-                // never reap a pinned node's files (its .pin is authoritative "keep"); it stays alive so
-                // its own children are not treated as orphaned either.
-                if (!alive[i] || units[i].parent_id == 0 || units[i].pinned ||
-                    units[i].state_path == protected_path) {
-                    continue;
-                }
-                const auto it = node_by_key.find(parent_key(units[i]));
-                if (it == node_by_key.end() || !alive[it->second]) {
-                    SRV_INF("auto-save: reaping orphan delta %s (its base snapshot is missing)\n",
-                            units[i].state_path.c_str());
-                    freed_bytes += units[i].bytes;
-                    remove_unit_files(units[i]);
-                    alive[i] = 0;
-                    if (units[i].node_id != 0) {
-                        const auto self = node_by_key.find(self_key(units[i]));
-                        if (self != node_by_key.end() && self->second == i) {
-                            node_by_key.erase(self);
-                        }
-                    }
-                    changed = true;
-                }
-            }
-        }
-
-        // child_count[(chain_hash, n_tokens)] = live children of that node (a node is a LEAF iff
-        // child_count[self_key] == 0).
-        for (size_t i = 0; i < units.size(); ++i) {
-            if (alive[i] && units[i].parent_id != 0) {
-                child_count[parent_key(units[i])]++;
-            }
-        }
-
-        // Pinned units are excluded from the caps entirely - they occupy the tree only so their ancestors
-        // stay refcount-protected - matching the flat-LRU pin semantics (a pinned unit was uncounted there).
-        for (size_t i = 0; i < units.size(); ++i) {
-            if (alive[i] && !units[i].pinned) {
-                live_count++;
-                live_bytes += units[i].bytes;
-            }
-        }
-    }
-
-    // Pick the least-recently-used evictable leaf, by its OWN mtime (rule (b) above). Returns
-    // units.size() when nothing is evictable (every remaining node has a live child, is pinned,
-    // or is protected_path).
-    size_t pick_leaf() const {
-        size_t best = units.size();
-        for (size_t i = 0; i < units.size(); ++i) {
-            if (!alive[i] || units[i].pinned || units[i].state_path == protected_path) {
-                continue; // pinned units are never evicted
-            }
-            if (units[i].node_id != 0) {
-                const auto cc = child_count.find(self_key(units[i]));
-                if (cc != child_count.end() && cc->second > 0) {
-                    continue; // not a leaf: a delta still depends on it (rule (a))
-                }
-            }
-            if (best == units.size() || units[i].mtime < units[best].mtime) {
-                best = i;
-            }
-        }
-        return best;
-    }
-
-    // Evict the picked leaf (delete its files, update the tree refs). False when nothing is
-    // evictable.
-    bool evict_leaf() {
-        const size_t i = pick_leaf();
-        if (i == units.size()) {
-            return false;
-        }
-        SRV_INF("auto-save: evicted oldest snapshot %s (%llu bytes)\n",
-                units[i].state_path.c_str(), (unsigned long long) units[i].bytes);
-        freed_bytes += units[i].bytes;
-        remove_unit_files(units[i]);
-        alive[i] = 0;
-        live_bytes -= std::min(live_bytes, (uintmax_t) units[i].bytes);
-        live_count  = (live_count > 0) ? live_count - 1 : 0;
-        if (units[i].parent_id != 0) { // evicting a leaf may expose its parent as a new leaf
-            const auto it = child_count.find(parent_key(units[i]));
-            if (it != child_count.end() && it->second > 0) {
-                it->second--;
-            }
-        }
-        return true;
-    }
-};
-
-// Enforce --slot-save-max-count / --slot-save-max-bytes over `dir` using LRU-by-mtime eviction.
-// `just_written` is the state path that was just saved: it is never evicted, but if it ALONE
-// exceeds the byte cap it is deleted (with its sidecar) and `oversized` is set so the caller can
-// reject the save rather than evict everything else. (With no caps set - the default - nothing
-// is ever deleted by this path; the disk-pressure eviction before a save is separate, see
-// slot_save_evict_oldest.)
-static void slot_save_enforce_limits(const std::string & dir,
-                                     int32_t max_count, int64_t max_bytes,
-                                     const std::string & just_written,
-                                     bool & oversized) {
-    oversized = false;
-    if (max_count <= 0 && max_bytes <= 0) {
-        return; // both unlimited
-    }
-
-    slot_save_store store;
-    store.scan(dir, just_written);
-
-    // a single snapshot larger than the byte cap is rejected: delete only the just-written unit,
-    // do NOT cascade-evict every other (valid) snapshot to make room for something that can't fit.
-    // NOTE: intentionally a no-op when max_bytes == 0 (byte cap disabled); in count-only mode an
-    // individual snapshot's size is never bounded - only --slot-save-max-mb bounds per-snapshot size.
-    if (max_bytes > 0 && store.this_unit_bytes > (uintmax_t) max_bytes) {
-        for (const auto & u : store.units) {
-            if (u.state_path == just_written) {
-                store.remove_unit_files(u);
-                break;
-            }
-        }
-        oversized = true;
-        return;
-    }
-
-    if (max_count > 0) {
-        while (store.live_count > (size_t) max_count) {
-            if (!store.evict_leaf()) {
-                SRV_WRN("%s", "slot-save cache is over --slot-save-max-count but every remaining snapshot "
-                              "has a live child delta; leaving it above the limit\n");
-                break;
-            }
-        }
-    }
-    if (max_bytes > 0) {
-        while (store.live_bytes > (uintmax_t) max_bytes) {
-            if (!store.evict_leaf()) {
-                SRV_WRN("%s", "slot-save cache is over --slot-save-max-bytes but every remaining snapshot "
-                              "has a live child delta; leaving it above the limit\n");
-                break;
-            }
-        }
-    }
-}
-
-// Evict the single least-recently-used auto-cache unit in `dir` to make room for a new save
-// (orphan deltas and orphaned sidecars are reaped by the scan as well and also free space).
-// Returns the total bytes freed by this call; 0 means nothing is evictable (all remaining units
-// are pinned or parents of live deltas) - the caller then halts and retries until the operator
-// frees disk space.
-static uintmax_t slot_save_evict_oldest(const std::string & dir, const std::string & protected_path) {
-    slot_save_store store;
-    store.scan(dir, protected_path);
-    store.evict_leaf();
-    return store.freed_bytes;
-}
-
-// ---------------------------------------------------------------------------
-// --- Auto disk prompt/KV cache (opt-in: --slot-save-auto) ---
-//
-// Persists per-slot KV snapshots to disk (state file + '.meta' [tokens + fingerprint]
-// + '.logits' sidecar) and indexes them by a chained hash over token IDs, so a cold
-// process can reuse a warm process's KV with no client/router involvement.
-//
-// Design invariants (all must hold; comments below reference them by number):
-//   1. Off by default: every hook's FIRST statement is auto_cache_enabled(); when
-//      false there is no scan, index, hashing, or allocation — behavior is unchanged.
-//   2. Never restore on hash alone: the snapshot's token-ID array must byte-compare
-//      equal to the request prefix before any restore (collision-safe).
-//   3. Model identity: each snapshot carries a fingerprint (model/vocab/ctx/rope/
-//      KV-type/FULL-vs-attention/LoRA); a mismatch refuses the restore.
-//   4. Fallback totality: any failure (corrupt file, fp/vocab mismatch, IO error,
-//      no match) falls back to a normal prefill — never crash, never wrong output.
-//   5. Hot-path purity: the multi-GB save runs only on slot release/reassign, never
-//      during generation; restore happens once before prefill.
-//
-// Concurrency: all slot work runs on the single server-loop thread, so the index is
-// single-threaded and the mutex below is uncontended today; it becomes load-bearing
-// only if the save I/O is later moved to a worker thread (do not make save async
-// without keeping the mutex honest). Independent of legacy --prompt-cache and the
-// in-memory prefix-reuse path; auto-restore fires only when in-memory reuse is poor.
-// ---------------------------------------------------------------------------
-
-// The .meta sidecar format layer (model_fp, SLOT_META_* constants incl. the v3 delta-node
-// version, slot_meta_write/slot_meta_read) and the block chain hashing layer (auto_hash_mix/
-// auto_block_hashes — index keys and filenames, media-aware) live in server-common.{h,cpp} so the
-// parser of untrusted on-disk bytes and the hash algorithm link into standalone
-// unit tests (tests/test-slot-meta.cpp, tests/test-auto-hash.cpp). Everything
-// below is the cache logic proper and stays private to this translation unit.
-// Block boundaries are the only resumable prefix lengths (vLLM-APC / SGLang-radix
-// granularity); we NEVER trust a hash alone (invariant 2) — the caller byte-verifies
-// tokens before any restore.
-
-// Identity hash of an mmproj GGUF file from its header only (no tensor data read,
-// ~ms even for a multi-GB file): FNV-1a/splitmix chain over every KV pair (key +
-// typed value bytes), every tensor's name/shape/type, plus the file size. Computed
-// once whenever an mmproj is loaded — it feeds model_fp.fp_mmproj and is exposed in
-// /props for operators. Fills `out` and returns true; returns false if the header
-// cannot be parsed (the caller treats that as a load failure — mtmd just loaded the
-// same file, so a parse failure here means it changed under us).
-static bool mmproj_header_fingerprint(const std::string & path, uint64_t & out) {
-    out = 0;
-    gguf_init_params iparams = {
-        /*.no_alloc =*/ true,
-        /*.ctx      =*/ nullptr,
-    };
-    gguf_context * gctx = gguf_init_from_file(path.c_str(), iparams);
-    if (gctx == nullptr) {
-        return false;
-    }
-    uint64_t h = 0xcbf29ce484222325ULL;
-    auto mix_bytes = [&h](const void * p, size_t n) {
-        const unsigned char * b = (const unsigned char *) p;
-        for (size_t i = 0; i < n; ++i) {
-            h ^= (uint64_t) b[i]; h *= 0x100000001b3ULL;
-        }
-    };
-    // every variable-length field folds its length in first so adjacent fields can
-    // never alias ("ab"+"c" vs "a"+"bc"); counts/types fold in via auto_hash_mix.
-    auto mix_str = [&](const char * s) {
-        const size_t n = strlen(s);
-        h = auto_hash_mix(h, (int32_t) n);
-        mix_bytes(s, n);
-    };
-    auto mix_u64 = [&](uint64_t v) {
-        h = auto_hash_mix(h, (int32_t) (v & 0xFFFFFFFFu));
-        h = auto_hash_mix(h, (int32_t) (v >> 32));
-    };
-    // element size of a scalar gguf type; 0 for string/array (handled separately;
-    // bool arrays are stored as int8, matching gguf_get_arr_data's contract).
-    auto scalar_size = [](gguf_type t) -> size_t {
-        switch (t) {
-            case GGUF_TYPE_UINT8:  case GGUF_TYPE_INT8:  case GGUF_TYPE_BOOL:    return 1;
-            case GGUF_TYPE_UINT16: case GGUF_TYPE_INT16:                         return 2;
-            case GGUF_TYPE_UINT32: case GGUF_TYPE_INT32: case GGUF_TYPE_FLOAT32: return 4;
-            case GGUF_TYPE_UINT64: case GGUF_TYPE_INT64: case GGUF_TYPE_FLOAT64: return 8;
-            default:                                                             return 0;
-        }
-    };
-    const int64_t n_kv = gguf_get_n_kv(gctx);
-    h = auto_hash_mix(h, (int32_t) n_kv);
-    for (int64_t i = 0; i < n_kv; ++i) {
-        mix_str(gguf_get_key(gctx, i));
-        const gguf_type t = gguf_get_kv_type(gctx, i);
-        h = auto_hash_mix(h, (int32_t) t);
-        if (t == GGUF_TYPE_STRING) {
-            mix_str(gguf_get_val_str(gctx, i));
-        } else if (t == GGUF_TYPE_ARRAY) {
-            const gguf_type at = gguf_get_arr_type(gctx, i);
-            const size_t    an = gguf_get_arr_n(gctx, i);
-            h = auto_hash_mix(h, (int32_t) at);
-            mix_u64((uint64_t) an);
-            if (at == GGUF_TYPE_STRING) {
-                for (size_t j = 0; j < an; ++j) {
-                    mix_str(gguf_get_arr_str(gctx, i, j));
-                }
-            } else if (an > 0 && scalar_size(at) > 0) {
-                mix_bytes(gguf_get_arr_data(gctx, i), an * scalar_size(at));
-            }
-        } else if (scalar_size(t) > 0) {
-            mix_bytes(gguf_get_val_data(gctx, i), scalar_size(t));
-        }
-    }
-    const int64_t n_tensors = gguf_get_n_tensors(gctx);
-    h = auto_hash_mix(h, (int32_t) n_tensors);
-    for (int64_t i = 0; i < n_tensors; ++i) {
-        mix_str(gguf_get_tensor_name(gctx, i));
-        h = auto_hash_mix(h, (int32_t) gguf_get_tensor_type(gctx, i));
-        const int64_t * ne = gguf_get_tensor_ne(gctx, i);
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            mix_u64((uint64_t) ne[d]);
-        }
-    }
-    gguf_free(gctx);
-    std::error_code ec;
-    const uintmax_t fsize = std::filesystem::file_size(path, ec);
-    if (ec) {
-        return false;
-    }
-    mix_u64((uint64_t) fsize);
-    out = h;
-    return true;
-}
-
-// One in-memory index entry: the longest snapshot that reaches a given block
-// boundary. Mirrors slot_save_unit's mtime LRU semantics for reconciliation.
-struct auto_cache_entry {
-    std::string state_path; // full state file path (sidecars derived via *_path helpers)
-    uint32_t    n_tokens = 0;
-    model_fp    fp;         // snapshot's fingerprint (must equal the live one to be used)
-    // PINNED: a sibling "<state_path>.pin" marker exists. A pinned entry is NEVER dropped from its
-    // by_boundary bucket when the per-boundary cap (AUTO_MAX_CANDIDATES_PER_BOUNDARY) is exceeded, so a
-    // pinned base — the SHORTEST entry in a bucket shared with many longer divergent siblings, yet the
-    // only real strict-prefix parent the incremental save parent-find can use — stays findable past 32
-    // warm siblings. Set from disk during the scan; re-stat'd authoritatively when a drop is forced (a
-    // .pin touched AFTER the entry was first indexed — the normal deploy order — is still honoured).
-    bool        pinned = false;
-    // message count + boundary type from the msg-meta tail (GENERATED / unknown count for a
-    // pre-msg-meta file). The trailing compaction computes "how many messages behind" from these.
-    uint32_t    msg_count = 0;
-    uint32_t    boundary  = SLOT_BOUNDARY_GENERATED;
-};
-
-// boundary-hash -> best (longest) entry covering that prefix length. Touched only
-// from the single server-loop thread in v1 (mtx documented above). `scanned`
-// guards the one-time startup scan; `dir_mtime`/`last_refresh` drive the cheap
-// cross-process refresh (see auto_index_refresh): a peer process that writes a new
-// snapshot bumps the slot-save directory's mtime, which the next lookup notices and
-// re-scans — so a freshly-created cache becomes visible to OTHER processes without a
-// restart (no inotify/no background thread; one stat per gated check).
-struct auto_cache_index {
-    std::mutex mtx;
-    // boundary-hash -> snapshots reaching that prefix length, longest first. Kept multi-valued so a
-    // longer (superset) snapshot never shadows a shorter exact-length one: a FULL/recurrent/hybrid/SWA
-    // model can only restore a snapshot that is a WHOLE prefix of the request, so when the request ends
-    // before the longer snapshot the shorter one is the ONLY usable candidate (auto_index_lookup picks
-    // model-appropriately). Incremental saving makes overlapping supersets the common case.
-    std::unordered_map<uint64_t, std::vector<auto_cache_entry>> by_boundary;
-    std::unordered_set<std::string> indexed_files;    // state paths already scanned (incremental refresh)
-    // state paths whose .meta failed to parse (corrupt, torn, or a version this binary does not
-    // know). Units are immutable once atomically renamed, so a rejected file can never become
-    // parseable — remembering it means a rescan never re-opens it, and a FUTURE meta version
-    // bump costs each old reader one read total instead of one per scan. Reconciled together
-    // with indexed_files when files disappear (auto_index_drop_missing_locked), so a peer
-    // evicting a rejected unit lets a later same-name re-create be examined afresh.
-    std::unordered_set<std::string> rejected_files;
-    bool scanned = false;
-    std::filesystem::file_time_type dir_mtime{};      // dir mtime as of the last scan
-    std::chrono::steady_clock::time_point last_refresh{}; // throttle: skip stat storms in a burst
-};
-
-// Cross-process refresh throttle: at most one dir-mtime stat per this interval on the hot lookup
-// path (a forced refresh on a lookup miss bypasses it). Sub-second so a peer's new snapshot is
-// visible within ~1 prefill of being written — effectively immediate from the user's view.
-static constexpr int AUTO_REFRESH_MIN_MS = 1000;
-
-// Multi-candidate index bounds. A boundary may be reached by several snapshots of different lengths
-// (incremental saving makes every save a superset of the previous). They are kept longest-first so a
-// longer snapshot never shadows a shorter exact-length one that a FULL model needs; the per-boundary
-// list is capped (dropping the shortest UNPINNED entry — a pinned base is never dropped). A RESTORE
-// lookup returns at most AUTO_MAX_RESTORE_ATTEMPTS candidates for the caller to try in order (each
-// attempt is an expensive .meta read + byte-compare); the incremental SAVE parent-find instead passes
-// SIZE_MAX so the deepest strict-prefix parent (the SHORTEST entry, e.g. a pinned base) is never hidden
-// by the cap behind longer divergent siblings sharing the same boundary bucket.
-static constexpr size_t AUTO_MAX_CANDIDATES_PER_BOUNDARY = 32;
-static constexpr size_t AUTO_MAX_RESTORE_ATTEMPTS        = 4;
-
-// Forward-declared above slot_save_enforce_limits: expose only the delta-node fields so eviction can
-// resolve the tree without model_fp in scope. Leaves the outputs as a parentless root ([0,0) with no
-// parent) for a v1/v2 whole snapshot, a foreign file, or any read failure (invariant 4 — never crash).
-// cur_fp_mmproj is irrelevant to the node fields (it only backfills a text-only fp_mmproj), so 0 is
-// passed; a throwaway media_out absorbs any v2 records.
-static bool slot_node_meta_probe(const std::string & state_filepath,
-                                 uint64_t & parent_id, uint32_t & range_lo, uint32_t & range_hi) {
-    parent_id = 0;
-    range_lo  = 0;
-    range_hi  = 0;
-    model_fp     fp;
-    llama_tokens toks;
-    std::vector<server_media_record> media;
-    return slot_meta_read(state_filepath, /*cur_fp_mmproj=*/0, fp, toks, media,
-                          &parent_id, &range_lo, &range_hi);
-}
-
-struct server_slot {
+struct server_slot : server_slot_disk_cache { // fork: auto disk cache state
     int id;
 
     llama_context * ctx_tgt = nullptr;
@@ -1064,13 +259,16 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+
+    // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
+    std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
-    // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
+    // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
     std::unique_ptr<const server_task> task_prev; // used for debugging
@@ -1078,118 +276,26 @@ struct server_slot {
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
 
-    // idle-delay flush: cleared each time the slot is released (a fresh idle period begins), set
-    // once its warm KV has been flushed to the auto disk cache, so the timed idle wake attempts the
-    // flush at most once per idle period (auto_save_slot_if_useful's dedup covers any re-attempt).
-    bool auto_idle_flushed = false;
-
     // generation props
-    int32_t n_ctx       = 0;  // context size per slot
-    int32_t n_keep      = 0;
-    int32_t n_decoded   = 0;
-    int32_t n_remaining = -1;
-    int32_t i_batch     = -1;
+    int32_t n_ctx   = 0;  // context size per slot
+    int32_t n_keep  = 0;
+    int32_t i_batch = -1;
 
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
 
-    int32_t n_prompt_tokens_cache     = 0;
-    int32_t n_prompt_tokens_processed = 0;
-
-    // upstream-style metrics (used by the restore-continue fast path and slot stats)
-    server_slot_stats stats;
-
     size_t last_nl_pos = 0;
 
-    std::string  generated_text;
+    common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
-
-    // Prefill state
-    bool has_prefill = false;
-    bool return_prefill = false;
-    int32_t prefill_case = 0;  // 0 = no prefill, 1-4 = prefill cases
-    std::string prefill_reasoning_content;
-    std::string prefill_content;
-    bool prefill_has_tool_calls = false;
-    bool prefill_tool_calls_partial = false;
-    std::string prefill_tool_calls_raw;
-    std::string prefill_assistant_prefix;
-    std::vector<common_chat_tool_call> prefill_tool_calls_structured;
-    llama_tokens prefill_tokens;
-    size_t prefill_idx = 0;
+    size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
 
     bool has_next_token = true;
     bool has_new_line   = false;
     bool truncated      = false;
-    bool just_restored  = false; // set on disk slot-restore; one-shot, gates restored-slot KV reuse
-
-    // ggml_time_us() of the last time this slot's KV was persisted to disk by the auto disk cache
-    // (auto_save_slot_if_useful). -1 = never. Used by the periodic on-release flush
-    // (--slot-save-flush-interval) to avoid re-writing unchanged content more often than the
-    // configured interval. Stamped on every successful save and on the "already exists" index
-    // hit (so unchanged content does not re-trigger a write). NOT reset in reset() — it tracks
-    // physical disk state, which persists across task boundaries on the same slot.
-    int64_t last_disk_save_time = -1;
-
-    // --- mid-prefill shared-context base save (Option A) ---
-    // When > 0, this cold-prefilling slot is ARMED to whole-save the leading shared preamble
-    // [0, ctx_save_pos) as a deduplicated base: ctx_save_pos is the block-aligned first-user
-    // boundary B_ctx. The prefill loop CLAMPS the batch exactly there (never crossing it), and the
-    // post-decode hook in update_slots() whole-saves [0, B_ctx) at the instant the slot is resident
-    // at exactly B_ctx — the true whole state there, so the save is recurrent-/SWA-/dense-correct.
-    // One-shot: armed once per task at prompt start, cleared (-> -1) after the save so the slot then
-    // prefills [B_ctx, N) normally. -1 = not armed (no boundary / warm restore / small preamble).
-    int32_t ctx_save_pos = -1;
-
-    // --- first-image-boundary checkpoint (--slot-save-image-boundary) ---
-    // When > 0, this cold-prefilling MEDIA slot is ARMED to whole-save the pre-image text prefix
-    // [0, media_save_pos) (block-aligned, strictly before the first media chunk). Same mechanism as
-    // ctx_save_pos: the prefill loop clamps the batch there and the post-decode hook whole-saves the
-    // prefix the instant the slot is resident at exactly media_save_pos (sound for SWA/FULL/RS/dense).
-    // At most one per prompt (only the FIRST image boundary, even with multiple media chunks). One-shot:
-    // armed once per task, cleared (-> -1) after the save. -1 = not armed (option off / no media).
-    int32_t media_save_pos = -1;
-
-    // --- trailing-cache chain reconstruction (--slot-save-trailing) ---
-    // On a MULTI-MESSAGE prefill (continuing a large chat in one prompt, returning to a fork,
-    // adding a scripted batch), the trailing chain must be rebuilt as if the chat had been built
-    // turn-by-turn: a checkpoint at each trailing offset (behind 1,2,4,8...) whose message
-    // boundary lies inside the prefill range. Armed once at task launch (sorted ascending by
-    // pos). The prefill loop clamps the batch at the NEXT boundary (front), and the post-decode
-    // hook whole-saves [0, front.pos) with front.msg_count the instant the slot is resident
-    // there (sound for dense/SWA/RS/FULL, same argument as ctx_save_pos), then pops the front.
-    // behind-1 (msg M, the full prompt) is saved separately at DONE_PROMPT, not in this list.
-    struct trailing_save_point {
-        int32_t  pos;        // block-aligned, chunk-safe token boundary (the prompt-of-msg_count state)
-        uint32_t msg_count;  // the trailing offset's message count (tip M+1 minus behind-k)
-    };
-    std::vector<trailing_save_point> trailing_saves;
-
-    // The reused prefix length (n_past) captured at task launch, before this task's prefill ran.
-    // 0 means a fully cold prefill (nothing reused/restored); > 0 means the prompt prefix came
-    // from a restore or in-memory reuse. Used to gate the trailing prompt-boundary (behind-1)
-    // save to cold prefills: on a warm turn the restored trailing item already covers the
-    // regenerate case, so the exact-prompt snapshot would only add a redundant transient file.
-    int32_t n_past_at_launch = -1;
-
-    // --- KV restore-reuse (logits sidecar) ---
-    // Full-vocab logits of this slot's most recently sampled token, captured at sample time
-    // (only populated for FULL models when --slot-save-path is set; RS/recurrent contexts are
-    // excluded by that predicate, see the F4 note at the ARM fallback). Serialized to the
-    // <state>.logits sidecar on SLOT_SAVE so a later exact-prompt "regenerate" can emit the first
-    // token WITHOUT re-decoding into the (un-rewindable) restored recurrent state.
-    std::vector<float> logits_last;     // size n_vocab when valid, else empty
-    // Token count of the prompt-state that `logits_last` corresponds to (i.e. the slot's KV/token
-    // length at the moment of capture). Used to BIND the captured distribution to a specific state:
-    // a sidecar is only written when this equals the saved snapshot's token_count, so a stale
-    // distribution (e.g. left over from a prior task, or skipped on a spec-decode step) can never
-    // be serialized against a mismatched state. -1 = no valid capture.
-    int32_t logits_last_n_tokens = -1;
-    // Logits loaded from a sidecar at SLOT_RESTORE, consumed once by the restore-continue path.
-    std::vector<float> restored_logits; // size n_vocab when a valid sidecar was loaded, else empty
 
     stop_type stop;
 
@@ -1257,36 +363,28 @@ struct server_slot {
     // corresponding to one token position (size = n_embd)
     std::vector<float> inp_embd;
 
-    // stats
-    size_t n_sent_text = 0; // number of sent text character
+    server_slot_stats stats;
 
-    // TODO @ngxson : move all metrics to a sub-struct for clarity
-    int64_t t_start_process_prompt;
-    int64_t t_start_generation;
+    // accepted tokens per draft position
+    // not in server_slot_stats to avoid copying to every task result
+    std::vector<uint64_t> n_accepted_per_pos;
+
+    std::function<void(int /* id_slot */)>   callback_on_release;
+    std::function<void(const server_slot &)> callback_on_reset; // called before reset()
+
+    // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
-    int32_t n_decoded_last = 0;
     int32_t n_gen_last = 0;
 
-    double t_prompt_processing = 0.0; // ms
-    double t_token_generation = 0.0;  // ms
-
-    std::function<void(int /* id_slot */)> callback_on_release;
-
-    // Speculative decoding stats
-    int32_t n_draft_total = 0;      // Total draft tokens generated
-    int32_t n_draft_accepted = 0;   // Draft tokens actually accepted
-    int32_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
-    std::vector<int32_t> n_accepted_per_pos; // Accepted tokens per draft position
-
     void reset() {
+        reset_disk_cache(); // fork: auto disk cache
+
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
 
-        n_prompt_tokens_cache = 0;
-
         last_nl_pos    = 0;
-        generated_text = "";
+        generated      = {};
         has_new_line   = false;
         truncated      = false;
         stop           = STOP_TYPE_NONE;
@@ -1302,29 +400,14 @@ struct server_slot {
         generated_token_probs.clear();
         json_schema = json();
 
-        // clear speculative decoding stats
-        n_draft_total = 0;
-        n_draft_accepted = 0;
-        n_draft_verif_steps = 0;
-        n_accepted_per_pos.clear();
-
-        // fresh upstream-style stats for the next task
-        stats = {};
-
-        // Reset prefill state
-        has_prefill = false;
-        prefill_case = 0;
-        prefill_reasoning_content.clear();
-        prefill_content.clear();
-        prefill_has_tool_calls = false;
-        prefill_tool_calls_partial = false;
-        prefill_tool_calls_raw.clear();
-        prefill_assistant_prefix.clear();
-        prefill_tokens.clear();
-        prefill_idx = 0;
-
         task_prev = std::move(task);
         task.reset();
+
+        // note: callback_on_reset() must have run before this, see release()
+        stats = {};
+        n_accepted_per_pos.clear();
+
+        n_predict_max = -1;
 
         llama_set_sampler(ctx_tgt, id, nullptr);
 
@@ -1333,20 +416,6 @@ struct server_slot {
 
         // clear multimodal state
         mbatch.reset();
-
-        // one-shot; never carry restored sidecar logits into a non-restore request.
-        // NOTE: logits_last is deliberately NOT cleared here — it is the slot's running
-        // "last sampled distribution" and must survive into the idle state so a subsequent
-        // SLOT_SAVE can serialize it.
-        restored_logits.clear();
-
-        // Same one-shot rule for the restore flag, so it can outlive at most ONE task. Its consumers
-        // sit behind guards a task can miss entirely (cache_prompt == false forces n_past = 0, which
-        // skips the consume), and reset() runs from release(), i.e. AFTER the consumers of the task
-        // that owns the restore. A manual /slots restore is not a processing task and never reaches
-        // release(), so the flag still survives from that endpoint into the next request, which is
-        // what the regenerate fast-path relies on.
-        just_restored = false;
     }
 
     void init_sampler() const {
@@ -1375,49 +444,59 @@ struct server_slot {
 
     bool need_embd() const {
         GGML_ASSERT(task);
-        return task->need_embd() || (spec && common_speculative_need_embd(spec));
+        return task->need_embd();
     }
 
-    bool need_embd_nextn() const {
-        GGML_ASSERT(task);
-        return spec && common_speculative_need_embd_nextn(spec);
-    }
-
-    // if the context does not have a memory module then all embeddings have to be computed within a single ubatch
-    // also we cannot split if the pooling would require any past tokens
-    // (MTP supports splitting — uses task->need_embd() not need_embd())
     bool can_split() const {
         GGML_ASSERT(task);
-
-        return
-            !task->need_embd() ||
-            (llama_get_memory(ctx_tgt) && llama_pooling_type(ctx_tgt) == LLAMA_POOLING_TYPE_LAST);
+        // a decision over a non-causal context reads the whole prompt in one batch
+        if (task->type == SERVER_TASK_TYPE_DECISION && !llama_get_causal_attn(ctx_tgt)) {
+            return false;
+        }
+        // MTP supports splitting - uses task->need_embd() not need_embd()
+        if (!task->need_embd()) {
+            return true;
+        }
+        // if the context does not have a memory module then all embeddings have to be computed within a single ubatch
+        if (!llama_get_memory(ctx_tgt)) {
+            return false;
+        }
+        // context can be chunked/split if the pooling type is LAST
+        const auto pooling = llama_pooling_type(ctx_tgt);
+        if (pooling == LLAMA_POOLING_TYPE_LAST) {
+            return true;
+        }
+        // causal rerankers read the last token and have a KV cache, so they can also be chunked/split.
+        if (pooling == LLAMA_POOLING_TYPE_RANK && llama_get_causal_attn(ctx_tgt)) {
+            return true;
+        }
+        // a decision task reads its outputs from the last batch
+        if (task->type == SERVER_TASK_TYPE_DECISION) {
+            return true;
+        }
+        return false;
     }
 
     bool can_batch_with(server_slot & other_slot) const {
         GGML_ASSERT(task);
+
+        // a joint decision head reads the whole batch
+        if (!task->decision.order.empty() || !other_slot.task->decision.order.empty()) {
+            return false;
+        }
 
         return task->type == other_slot.task->type
             && inp_embd.size() == other_slot.inp_embd.size()
             && are_lora_equal(lora, other_slot.lora);
     }
 
-    bool has_budget(const common_params & global_params) {
-        GGML_ASSERT(task);
+    // returns -1 if the generation is limitless
+    int32_t n_remaining() const {
+        return n_predict_max == -1 ? -1 : n_predict_max - (int32_t) stats.n_gen;
+    }
 
-        if (task->params.n_predict == -1 && global_params.n_predict == -1) {
-            return true; // limitless
-        }
-
-        n_remaining = -1;
-
-        if (task->params.n_predict != -1) {
-            n_remaining = task->params.n_predict - n_decoded;
-        } else if (global_params.n_predict != -1) {
-            n_remaining = global_params.n_predict - n_decoded;
-        }
-
-        return n_remaining > 0; // no budget
+    bool has_budget() const {
+        return n_predict_max == -1 || n_remaining() > 0;
     }
 
     bool is_processing() const {
@@ -1426,6 +505,11 @@ struct server_slot {
 
     bool can_speculate() const {
         return !!spec;
+    }
+
+    // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+    bool use_spec_rejection() const {
+        return task && task->params.sampling.temp > 0.0f;
     }
 
     void add_token(const completion_token_output & token) {
@@ -1449,8 +533,8 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        if (n_remaining > 0) {
-            n_draft_max = std::min(n_draft_max, n_remaining - 1);
+        if (n_remaining() > 0) {
+            n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
@@ -1466,7 +550,11 @@ struct server_slot {
             i_batch = batch.size();
 
             if (!inp_embd.empty()) {
-                add_ok &= batch.add(id, inp_embd, prompt.tokens.pos_next(), true, false);
+                // text embeddings broadcast the same position across the M-RoPE sections
+                const llama_pos p = prompt.tokens.pos_next();
+                const llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, 0 };
+                GGML_ASSERT((int32_t) inp_embd.size() == batch.n_embd);
+                add_ok &= batch.add_embd(id, inp_embd.data(), pos, true, false);
             } else {
                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
             }
@@ -1504,52 +592,22 @@ struct server_slot {
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
-            t_last_used        =  ggml_time_us();
-            t_token_generation = (ggml_time_us() - t_start_generation) / 1e3;
+            t_last_used = ggml_time_us();
 
-            state             = SLOT_STATE_IDLE;
-            auto_idle_flushed = false; // fresh idle period: eligible for a timed idle flush again
+            state = SLOT_STATE_IDLE;
+            release_disk_cache(); // fork: auto disk cache
 
-            // do not keep context of the child slots - the parent's context is enough. But flush
-            // first: the clear must run AFTER callback_on_release (which carries the periodic flush)
-            // so the child's cache is persisted to disk before it is dropped, never purged unsaved.
-            const bool was_child = task->is_child();
+            // do not keep context of the child slots - the parent's context is enough
+            if (task->is_child()) {
+                prompt_clear();
+            }
+
+            callback_on_reset(*this);
 
             reset();
 
             callback_on_release(id);
-
-            if (was_child) {
-                prompt_clear();
-            }
         }
-    }
-
-    result_timings get_timings() const {
-        result_timings timings;
-        timings.cache_n = n_prompt_tokens_cache;
-
-        timings.prompt_n            = n_prompt_tokens_processed;
-        timings.prompt_ms           = t_prompt_processing;
-        // Guard against n_prompt_tokens_processed == 0 (e.g. the restore-continue regenerate
-        // fast-path, where the entire prompt is reused and zero tokens are re-processed). Without
-        // this, the divisions emit inf/NaN which then serialize as invalid JSON in the response's
-        // "timings" object.
-        timings.prompt_per_token_ms = n_prompt_tokens_processed > 0 ? t_prompt_processing / n_prompt_tokens_processed : 0.0;
-        timings.prompt_per_second   = n_prompt_tokens_processed > 0 ? 1e3 / t_prompt_processing * n_prompt_tokens_processed : 0.0;
-
-        timings.predicted_n            = n_decoded;
-        timings.predicted_ms           = t_token_generation;
-        timings.predicted_per_token_ms = t_token_generation / n_decoded;
-        timings.predicted_per_second   = 1e3 / t_token_generation * n_decoded;
-
-        // Add speculative metrics
-        if (n_draft_total > 0) {
-            timings.draft_n          = n_draft_total;
-            timings.draft_n_accepted = n_draft_accepted;
-        }
-
-        return timings;
     }
 
     size_t find_stopping_strings(const std::string & text, const size_t last_token_size, bool is_full_stop) {
@@ -1584,7 +642,7 @@ struct server_slot {
     }
 
     void print_timings_tg() {
-        if (n_decoded < 100) {
+        if (stats.n_gen < 100) {
             return;
         }
 
@@ -1594,49 +652,62 @@ struct server_slot {
             return;
         }
 
-        const double n_gen_second     = 1e3 / (t_token_generation)   * (n_decoded);
-        const double n_gen_second_win = 1e6 / (t_now - t_print_last) * (n_decoded - n_decoded_last);
+        const double n_gen_second     = stats.n_gen_tps();
+        const double n_gen_second_win = 1e6 / (t_now - t_print_last) * (stats.n_gen - n_gen_last);
 
         t_print_last = t_now;
-        n_decoded_last = n_decoded;
+        n_gen_last = stats.n_gen;
 
-        SLT_INF(*this, "n_decoded = %6d, tg = %6.2f t/s, tg_3s = %6.2f t/s\n", n_decoded, n_gen_second, n_gen_second_win);
+        SLT_INF(*this, "n_gen = %6d, tg = %6.2f t/s, tg_3s = %6.2f t/s\n", (int) stats.n_gen, n_gen_second, n_gen_second_win);
     }
 
     void print_timings_pp() const {
-        const double n_prompt_second = 1e3 / t_prompt_processing * n_prompt_tokens_processed;
-        const double f_progress = (float) prompt.n_tokens() / task->n_tokens();
+        const double t_prompt_total = stats.t_prompt_ms();
 
-        if (t_prompt_processing < 3000.0) {
+        if (t_prompt_total < 3000.0) {
             return;
         }
 
+        const double n_prompt_second = stats.n_prompt_tps();
+        const double f_progress = task->n_tokens() > 0 ? (double) prompt.n_tokens() / task->n_tokens() : 0.0;
+
         SLT_INF(*this, "prompt processing, n_tokens = %6d, progress = %.2f, t = %6.2f s / %.2f tokens per second\n",
-                n_prompt_tokens_processed, f_progress, t_prompt_processing / 1e3, n_prompt_second);
+                (int) stats.n_prompt_processed, f_progress, t_prompt_total / 1e3, n_prompt_second);
     }
 
     void print_timings() const {
-        const double t_prompt        =       t_prompt_processing / n_prompt_tokens_processed;
-        const double n_prompt_second = 1e3 / t_prompt_processing * n_prompt_tokens_processed;
+        const double t_prompt_total = stats.t_prompt_ms();
+        const double t_gen_total    = stats.t_gen_ms();
 
-        const double t_gen        =       t_token_generation / n_decoded;
-        const double n_gen_second = 1e3 / t_token_generation * n_decoded;
+        const double t_prompt        = stats.t_prompt_per_token_ms();
+        const double n_prompt_second = stats.n_prompt_tps();
+
+        const double t_gen        = stats.t_gen_per_token_ms();
+        const double n_gen_second = stats.n_gen_tps();
 
         SLT_INF(*this,
                 "prompt eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)\n",
-                t_prompt_processing, n_prompt_tokens_processed, t_prompt, n_prompt_second);
+                t_prompt_total, (int) stats.n_prompt_processed, t_prompt, n_prompt_second);
 
         SLT_INF(*this,
                 "       eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)\n",
-                t_token_generation, n_decoded, t_gen, n_gen_second);
+                t_gen_total, (int) stats.n_gen, t_gen, n_gen_second);
 
         SLT_INF(*this,
                 "      total time = %10.2f ms / %5d tokens\n",
-                t_prompt_processing + t_token_generation, n_prompt_tokens_processed + n_decoded);
+                t_prompt_total + t_gen_total, (int) (stats.n_prompt_processed + stats.n_gen));
 
         SLT_INF(*this,
                 "   graphs reused = %10d\n",
                 llama_perf_context(ctx_tgt).n_reused);
+
+        SLT_INF(*this,
+                "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
+                llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
+
+        const int32_t n_draft_total       = stats.n_draft_tokens;
+        const int32_t n_draft_accepted    = stats.n_draft_accepted;
+        const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
 
         if (n_draft_total > 0) {
             const float  draft_ratio  = (float) n_draft_accepted / n_draft_total;
@@ -1677,25 +748,33 @@ struct server_slot {
         if (ptask) {
             res["id_task"] = ptask->id;
             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
-            res["n_prompt_tokens_processed"] = n_prompt_tokens_processed;
-            res["n_prompt_tokens_cache"]     = n_prompt_tokens_cache;
+            res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
+            res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
             res["params"] = ptask->params.to_json(only_metrics);
             res["next_token"] = json::array({
                 {
                     {"has_next_token", has_next_token},
                     {"has_new_line",   has_new_line},
-                    {"n_remain",       n_remaining},
-                    {"n_decoded",      n_decoded},
+                    {"n_remain",       n_remaining()},
+                    {"n_decoded",      stats.n_gen},
                 }
             });
 
             if (!only_metrics) {
                 res["prompt"] = ptask->tokens.detokenize(ctx_tgt, true);
-                res["generated"] = generated_text.empty() ? debug_generated_text : generated_text;
+                res["generated"] = generated.empty() ? debug_generated_text : generated.text;
             }
         }
 
         return res;
+    }
+
+    // the other slot continues from the tokens processed so far
+    void copy_prompt_to(server_slot & other) const {
+        mem.seq_rm(other.id,     -1, -1);
+        mem.seq_cp(id, other.id, -1, -1);
+
+        other.prompt = prompt.clone();
     }
 
     void copy_state_to(server_slot & other) const {
@@ -1704,122 +783,171 @@ struct server_slot {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
 
-        other.n_decoded   = n_decoded;
-        other.n_remaining = n_remaining;
-        other.i_batch     = i_batch;
+        other.i_batch = i_batch;
 
-        other.t_start_process_prompt    = t_start_process_prompt;
-        other.t_prompt_processing       = t_prompt_processing;
-        other.n_prompt_tokens_cache     = n_prompt_tokens_cache;
-        other.n_prompt_tokens_processed = n_prompt_tokens_processed;
+        other.stats = stats;
 
         other.prompt = prompt.clone();
         other.init_sampler();
     }
-
-    // returns 0 on success
-    // caller need to update prompt.tokens after a successful call to keep track of the processing progress
-    int process_mtmd_chunk(size_t idx, size_t & n_tokens_out) {
-        GGML_ASSERT(mctx);
-        const auto & input_tokens = task->tokens;
-        const auto & chunk = input_tokens.find_chunk(idx);
-        int32_t res = 0;
-
-        // stub tripwire: a placeholder chunk (identity-only, no pixels/samples — e.g. one
-        // rehydrated by a manual media restore) can never be encoded. No request-driven path
-        // puts one here (request chunks always carry real data), so reaching this means the
-        // slot's state is inconsistent — refuse and clear (seq + prompt cache) rather than
-        // fail mid-decode with the sequence half-written.
-        if (mtmd_input_chunk_is_placeholder(chunk.get())) {
-            SLT_ERR(*this, "refusing to encode a placeholder media chunk, idx = %zu; clearing slot state\n", idx);
-            prompt_clear();
-            return -1;
-        }
-
-        auto try_decode = [&]() -> int32_t {
-            if (mbatch) {
-                float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
-                if (embd) {
-                    void * cb_data = spec;
-                    static auto cb = [](llama_batch batch, void * user_data) {
-                        common_speculative * spec = static_cast<common_speculative *>(user_data);
-                        if (!common_speculative_process(spec, batch)) {
-                            return 1;
-                        }
-                        return 0;
-                    };
-
-                    llama_pos new_n_past; // unused for now
-                    res = mtmd_helper_decode_image_chunk(
-                        mctx,
-                        ctx_tgt,
-                        chunk.get(),
-                        embd,
-                        prompt.tokens.pos_next(),
-                        id,
-                        llama_n_batch(ctx_tgt),
-                        &new_n_past,
-                        cb,
-                        cb_data
-                    );
-                    if (res != 0) {
-                        SLT_ERR(*this, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
-                        return -1;
-                    }
-                    n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
-                    return 0; // success
-                }
-            }
-            return 1; // (non-error) need to create & encode batch
-        };
-
-        // if the batch is already exist, try searching & encode
-        res = try_decode();
-        if (res == 0) {
-            return 0;
-        }
-        if (res < 0) {
-            // fatal error
-            return res;
-        }
-
-        // otherwise, the batch is either uninitialized or is used up
-        // we need to create & encode a new batch
-        mbatch.reset(mtmd_batch_init(mctx));
-        res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
-        GGML_ASSERT(res == 0); // we should never have an empty batch
-
-        // try batching as much as possible
-        int n_added = 1;
-        size_t idx_cur = idx;
-        while (res == 0) {
-            auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx_cur);
-            if (next_chunk == nullptr) {
-                break;
-            }
-            res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
-            n_added += (res == 0 ? 1 : 0);
-            idx_cur = next_idx;
-            SLT_DBG(*this, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
-            // if res != 0, batch is full or chunk is not compatible -> this loop breaks
-        }
-
-        // TODO @ngxson : move this log line to debug when it become more stable
-        SLT_TRC(*this, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
-
-        res = mtmd_batch_encode(mbatch.get());
-        if (res != 0) {
-            SLT_ERR(*this, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
-            return -1;
-        }
-
-        return try_decode();
-    }
 };
 
+// encode the mtmd chunk at idx, batched with as many of the next chunks as possible
+// returns 0 on success
+static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+    const auto & mctx = slot.mctx;
+    const auto & input_tokens = slot.task->tokens;
+    const auto & chunk = input_tokens.find_chunk(idx);
+
+    mbatch.reset(mtmd_batch_init(mctx));
+    int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
+    GGML_ASSERT(res == 0); // we should never have an empty batch
+
+    // try batching as much as possible
+    int n_added = 1;
+    size_t idx_cur = idx;
+    while (res == 0) {
+        auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx_cur);
+        if (next_chunk == nullptr) {
+            break;
+        }
+        res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
+        n_added += (res == 0 ? 1 : 0);
+        idx_cur = next_idx;
+        SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
+        // if res != 0, batch is full or chunk is not compatible -> this loop breaks
+    }
+
+    // TODO @ngxson : move this log line to debug when it become more stable
+    SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
+
+    res = mtmd_batch_encode(mbatch.get());
+    if (res != 0) {
+        SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
+        return -1;
+    }
+
+    return 0;
+}
+
+// returns 0 on success
+// caller need to update prompt.tokens after a successful call to keep track of the processing progress
+// note: this is not a member of server_slot because we want to run it inside yield_to_queue
+//       slot is passed as const to avoid accidental modification of the slot state
+//       some pointers are allowed to be used, they are not used by to_json()
+static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+    GGML_ASSERT(slot.mctx);
+    const auto & mctx = slot.mctx;
+    const auto & input_tokens = slot.task->tokens;
+    const auto & chunk = input_tokens.find_chunk(idx);
+    int32_t res = 0;
+
+    // stub tripwire: a placeholder chunk (identity-only, no pixels/samples, e.g. one rehydrated
+    // by a manual media restore) can never be encoded. No request-driven path puts one here
+    // (request chunks always carry real data), so reaching this means the slot's state is
+    // inconsistent. Refuse rather than fail mid-decode with the sequence half-written; the
+    // caller turns a non-zero return into send_error() + slot.release().
+    if (mtmd_input_chunk_is_placeholder(chunk.get())) {
+        SLT_ERR(slot, "refusing to encode a placeholder media chunk, idx = %zu\n", idx);
+        return -1;
+    }
 
 
-//
+    auto try_decode = [&]() -> int32_t {
+        if (mbatch) {
+            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+            if (embd) {
+                struct cb_data_t {
+                    common_speculative * spec;
+                    llama_context * ctx;
+                } cb_data = { slot.spec, slot.ctx_tgt };
+
+                static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
+                    const auto * data = static_cast<cb_data_t *>(user_data);
+
+                    common_batch batch(data->ctx);
+                    for (int32_t i = 0; i < b->n_tokens; ++i) {
+                        llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
+                        for (int32_t j = 0; j < b->n_pos; ++j) {
+                            pos[j] = b->pos[j * b->n_tokens + i];
+                        }
+                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
+                    }
+
+                    return common_speculative_process(data->spec, batch) ? 0 : 1;
+                };
+
+                llama_pos new_n_past; // unused for now
+                res = mtmd_helper_decode_image_chunk(
+                    mctx,
+                    slot.ctx_tgt,
+                    chunk.get(),
+                    embd,
+                    slot.prompt.tokens.pos_next(),
+                    slot.id,
+                    llama_n_batch(slot.ctx_tgt),
+                    &new_n_past,
+                    cb,
+                    &cb_data
+                );
+                if (res != 0) {
+                    SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
+                    return -1;
+                }
+                n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+                return 0; // success
+            }
+        }
+        return 1; // (non-error) need to create & encode batch
+    };
+
+    // if the batch is already exist, try searching & encode
+    res = try_decode();
+    if (res == 0) {
+        return 0;
+    }
+    if (res < 0) {
+        // fatal error
+        return res;
+    }
+
+    // otherwise, the batch is either uninitialized or is used up
+    // we need to create & encode a new batch
+    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+        return -1;
+    }
+
+    return try_decode();
+}
+
+// add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
+// embd is the output of the encoder for this chunk
+// returns false if the batch is full
+static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, server_batch & batch) {
+    // positions are the ones of mtmd_helper_decode_image_chunk()
+    const auto * image    = mtmd_input_chunk_get_tokens_image(chunk);
+    const bool   is_mrope = mtmd_decode_use_mrope(slot.mctx);
+    const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+    const size_t n_embd   = batch.n_embd;
+    const llama_pos pos_0 = slot.prompt.tokens.pos_next();
+
+    for (size_t i = 0; i < n_tokens; i++) {
+        const llama_pos p = pos_0 + (llama_pos) i;
+        llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, p };
+        if (is_mrope && image) {
+            const mtmd_decoder_pos rel = mtmd_image_tokens_get_decoder_pos(image, pos_0, i);
+            pos[0] = rel.t;
+            pos[1] = rel.y;
+            pos[2] = rel.x;
+            pos[3] = rel.z;
+        }
+        if (!batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 //
 // server_context_impl (private implementation)
 //
@@ -1838,9 +966,7 @@ public:
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
 
-    // gguf-header hash of the loaded mmproj file, computed once at load whenever
-    // --mmproj is set (0 on a text-only server); see mmproj_header_fingerprint.
-    uint64_t fp_mmproj = 0;
+    server_decision_context decision;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -1855,6 +981,7 @@ public:
     }
 
     ~server_context_impl() {
+        disk_cache_destruct(); // fork: auto disk cache
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1862,104 +989,14 @@ public:
         }
     }
 
-    server_metrics get_metrics() const {
-        return metrics;
+    server_metrics get_metrics() {
+        server_metrics m = metrics;
+        auto_metrics_fill(m);
+        return m;
     }
 
     void reset_metrics_bucket() {
         metrics.reset_bucket();
-    }
-
-    // queued prompt metrics (decode is async, flush after sync)
-    void metrics_queue_prompt(uint64_t n_tokens) {
-        if (n_tokens == 0) {
-            return;
-        }
-        if (n_prompt_queued == 0) {
-            t_prompt_start = t_decode_start;
-        }
-        n_prompt_queued += n_tokens;
-    }
-
-    // call only after the context is synchronized, otherwise the time is meaningless
-    void metrics_flush_prompt() {
-        if (n_prompt_queued == 0) {
-            return;
-        }
-        metrics.add_prompt(n_prompt_queued, ggml_time_us() - t_prompt_start);
-        n_prompt_queued = 0;
-    }
-
-    // has_output is computed by the caller, which also already synchronized the context if it is set
-    void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
-        metrics.n_decode++;
-        for (const auto & slot : slots) {
-            if (slot.is_processing()) {
-                metrics.n_busy_slots++;
-            }
-            metrics.n_tokens_max = std::max(metrics.n_tokens_max, (uint64_t) slot.prompt.n_tokens());
-        }
-
-        // apply enqueued prompt tokens stats
-        // note: a slot can be released before we get here, which clears its stats
-        //       the tokens were still computed, counted in the global metrics, not in slot
-        uint64_t n_prompt_tokens = 0;
-
-        for (int i = off; i < off + n_tokens; ++i) {
-            const auto & t = batch.tokens[i];
-
-            if (!t.is_prompt) {
-                continue; // generated tokens are handled after sampling
-            }
-
-            n_prompt_tokens++;
-
-            auto & slot = slots[t.id_slot];
-            if (slot.stats.is_set()) {
-                slot.stats.n_prompt_processed++;
-            }
-        }
-
-        metrics_queue_prompt(n_prompt_tokens);
-
-        if (has_output) {
-            // the context is already synchronized, so the timings are correct
-            metrics_flush_prompt();
-        }
-
-        // advance the prompt timing of the slots that had tokens in this batch
-        // note: a second pass, it must run after the sync to reflect the compute
-        const int64_t t_now = ggml_time_us();
-        for (int i = off; i < off + n_tokens; ++i) {
-            const auto & t = batch.tokens[i];
-            auto & slot = slots[t.id_slot];
-            if (t.is_prompt && slot.stats.is_set()) {
-                slot.stats.set_prompt_last(t_now);
-            }
-        }
-    }
-
-    void metrics_on_prediction(const server_slot & slot) {
-        const uint64_t n       = (uint64_t) std::max(0, slot.n_decoded);
-        const uint64_t n_steps = (uint64_t) std::max(0, slot.n_decoded);
-        const uint64_t t_us    = (uint64_t) std::max<int64_t>(0, slot.t_token_generation * 1e3);
-
-        metrics.predict       .add(n, n_steps, t_us);
-        metrics.predict_bucket.add(n, n_steps, t_us);
-
-        metrics.n_draft_tokens      += (uint64_t) slot.n_draft_total;
-        metrics.n_draft_accepted    += (uint64_t) slot.n_draft_accepted;
-        metrics.n_draft_verif_steps += (uint64_t) slot.n_draft_verif_steps;
-
-        auto & dst = metrics.n_accepted_per_pos;
-        const auto & src = slot.n_accepted_per_pos;
-
-        if (dst.size() < src.size()) {
-            dst.resize(src.size(), 0);
-        }
-        for (size_t i = 0; i < src.size(); i++) {
-            dst[i] += (uint64_t) src[i];
-        }
     }
 
 private:
@@ -1993,25 +1030,6 @@ private:
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
 
-    // P0.1 (anchored-resume): does THIS model's memory class actually honour a position range in
-    // state_write_range? The base-class default (src/llama-memory.h:132-136) IGNORES [p0,p1) and
-    // writes the WHOLE sequence, and only 4 of the 7+ memory implementations override it. On a
-    // non-overriding class a "delta node" silently contains [0,N); composing root [0,lo) + that node
-    // under NO_CLEAR yields DUPLICATE cells per position => wrong attention, silently.
-    // We cannot ask the engine (no API reports what it serialised) and we cannot sniff the blob
-    // (composite classes concatenate independently-narrowing sections). So we PROBE, once, on the
-    // first delta write, against real resident state: write the range AND the whole sequence and
-    // compare byte counts. Probe-don't-declare mirrors common_context_can_seq_rm, which likewise
-    // decodes and tries the operation rather than trusting a class predicate.
-    // Fails CLOSED: unknown/no => never write deltas, only whole roots at anchors.
-    enum class delta_cap : uint8_t { unknown, yes, no };
-    delta_cap delta_capable = delta_cap::unknown;
-
-    // The value the ENGINE masks with (llama_model_n_swa), NEVER zeroed by --swa-full. Every disk
-    // save/restore soundness decision must use THIS, not n_swa: --swa-full enlarges the SWA cache but
-    // does not disable masking, so saves stay windowed even when n_swa above has been zeroed.
-    int32_t n_swa_mem = 0;
-
     // slots / clients
     std::vector<server_slot> slots;
 
@@ -2044,85 +1062,6 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
-    // --- auto disk prompt/KV cache (opt-in: --slot-save-auto) ---
-    // Default-constructed: empty and untouched when the feature is OFF (invariant 1).
-    // `cur_fp` is the live model fingerprint, computed once at load (only when enabled).
-    auto_cache_index auto_idx;
-    model_fp         cur_fp;
-
-    // The ONE gate for the entire auto disk cache. When false, NO hook below does
-    // any work (no scan, no hash, no alloc). This is invariant 1 — the first
-    // statement of every auto_* hook is `if (!auto_cache_enabled()) return;`.
-    bool auto_cache_enabled() const {
-        return params_base.slot_save_auto && !params_base.slot_save_path.empty();
-    }
-
-    // Can a loaded snapshot of length L only ever be reused as a WHOLE prefix, never trimmed back
-    // to a shorter verified prefix v < L? Reuse lengths are block-aligned, so any v < L is at least
-    // one whole block short, and that is outside what these classes can do:
-    //   FULL - llama_memory_seq_rm refuses ANY partial range, so the legal resume points are
-    //          {0, L} and nothing in between.
-    //   RS   - partial seq_rm is legal only within llama_n_rs_seq(ctx) positions of the tail
-    //          (llama-memory-recurrent.cpp: the rollback must be in [1, n_rs_seq], typically 2-5;
-    //          outside it seq_rm returns false and common_context_seq_rm turns that into a
-    //          GGML_ABORT). That window is NOT merely un-exploited here, it is UNSOUND after a
-    //          restore, and this is a correctness requirement rather than conservatism: state_write
-    //          serializes only ONE row per cell (llama-memory-recurrent.cpp, cell_id = rs_idx_cur *
-    //          size + src) and state_read unconditionally resets rs_idx to 0, so the (1 + n_rs_seq)
-    //          rollback history rows a restored sequence would rewind INTO are NOT RESTORED. They are
-    //          not zeroed either: they hold whatever that memory last had, i.e. plausible-looking
-    //          state from a previous conversation, which is why the failure is silent rather than
-    //          obviously broken.
-    //          seq_rm's rollback branch only range-checks `1 <= rollback <= n_rs_seq`; it does not
-    //          check the row exists, so such a rewind returns TRUE and reads an unwritten row —
-    //          silent garbage, not a GGML_ABORT that would announce itself. Do NOT "optimise" this
-    //          by bounding --slot-save-block below n_rs_seq: the block size is not what makes it
-    //          unsafe. RS is whole-prefix-only unconditionally.
-    //   SWA  - llama_kv_cache::state_write DROPS every SWA-masked cell at save time, so a snapshot
-    //          of length L persists only the window [L - n_swa_mem, L): a shorter prefix has no
-    //          cells behind it and re-decoding from there would attend over a hole.
-    //   NO   - the capability probe itself failed, so per-token rewind is NOT known to work. This is
-    //          a LIVE serving state, not a dead one: common_context_can_seq_rm returns NO both for a
-    //          context with no memory module and for one whose 2-token probe decode merely failed
-    //          (common/common.cpp), and the server only logs "speculative decoding not supported by
-    //          this context" and carries on loading. Before this was listed, NO with n_swa_mem == 0
-    //          fell into the partial-rewind else-branch below and took block-aligned mid-snapshot
-    //          reuse. Which way that went depended on what the model ACTUALLY was, which is exactly
-    //          what a failed probe leaves unknown:
-    //            - not per-token rewindable (would have probed FULL): the partial seq_rm GGML_ABORTs
-    //              the process.
-    //            - genuinely per-token rewindable: it simply worked.
-    //          So the old behaviour was a bet on "probably attention" that pays a crash when wrong.
-    //          Fail CLOSED instead. The price is real and is NOT one cold prefill: every request
-    //          that would have partially matched now gets whole-prefix-only reuse, for as long as
-    //          the context stays in the NO state. That is the correct trade against aborting the
-    //          server, but do not record it as free.
-    //          Only NO with n_swa_mem == 0 changes here: n_swa_mem comes from llama_model_n_swa(),
-    //          which is model-derived and independent of the probe, so an SWA model whose probe
-    //          failed was already taking this arm via the n_swa_mem term.
-    // The only class this returns false for is PART with n_swa_mem == 0 (plain attention), which
-    // rewinds per token. Uses n_swa_mem, never n_swa: --swa-full
-    // zeroes n_swa for the batch planner but the engine keeps masking on save.
-    bool restore_is_whole_prefix_only() const {
-        return ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-               ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS   ||
-               ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO   ||
-               n_swa_mem > 0;
-    }
-
-    // Whether a snapshot taken at a SMALLER n_ctx may be restored into this
-    // context. Gated on n_swa_mem: for an iSWA / hybrid-iSWA model the SWA
-    // sub-cache classes are unanalysed for cross-ctx reuse, so they stay on
-    // exact fingerprint matching. n_swa_mem comes from llama_model_n_swa() and
-    // is NOT zeroed by --swa-full, unlike n_swa, so it is the reliable gate.
-    //
-    // NOTE n_swa_mem == 0 does NOT mean "plain attention" — for the hybrid
-    // recurrent models this is aimed at it means the recurrent tier, whose
-    // sizing is n_ctx-invariant outright.
-    bool auto_allow_smaller_ctx() const {
-        return n_swa_mem == 0;
-    }
-
     void destroy() {
         spec.reset();
         spec_init.reset();
@@ -2140,2571 +1079,7 @@ private:
         fp_mmproj = 0;
     }
 
-    // ----- auto disk cache: fingerprint, index, restore, save (all gated by auto_cache_enabled()) -----
-
-    // hash of the active LoRA set (ids/scales) for the fingerprint; 0 when no adapter is active.
-    static uint64_t auto_lora_hash(const std::vector<common_adapter_lora_info> & lora) {
-        uint64_t h = 0xcbf29ce484222325ULL;
-        bool any = false;
-        for (const auto & a : lora) {
-            if (a.scale == 0.0f) {
-                continue; // disabled adapter does not affect inference identity
-            }
-            any = true;
-            for (char c : a.path) {
-                h ^= (uint64_t) (unsigned char) c; h *= 0x100000001b3ULL;
-            }
-            uint32_t sc; std::memcpy(&sc, &a.scale, sizeof(sc));
-            h = auto_hash_mix(h, (int32_t) sc);
-        }
-        return any ? h : 0;
-    }
-
-    // Compute the live model fingerprint once at load (invariant 3). Pure-CPU; only called from
-    // an auto_cache_enabled() branch so it costs nothing when OFF.
-    // See README "Automatic disk prompt cache" for which flags invalidate the cache.
-    model_fp auto_compute_fingerprint() const {
-        model_fp fp;
-        // model identity string (arch + params + quant), hardened with size/n_params/n_embd/n_layer.
-        char desc[256] = {0};
-        llama_model_desc(model_tgt, desc, sizeof(desc));
-        uint64_t h = 0xcbf29ce484222325ULL;
-        for (const char * p = desc; *p; ++p) {
-            h ^= (uint64_t) (unsigned char) *p; h *= 0x100000001b3ULL;
-        }
-        const uint64_t sz = llama_model_size(model_tgt);
-        const uint64_t np = llama_model_n_params(model_tgt);
-        h = auto_hash_mix(h, (int32_t) (sz & 0xFFFFFFFFu)); h = auto_hash_mix(h, (int32_t) (sz >> 32));
-        h = auto_hash_mix(h, (int32_t) (np & 0xFFFFFFFFu)); h = auto_hash_mix(h, (int32_t) (np >> 32));
-
-        fp.fp_model       = h;
-        fp.fp_n_vocab     = (uint32_t) llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-        fp.fp_n_ctx_train = (uint32_t) llama_model_n_ctx_train(model_tgt);
-        fp.fp_n_embd      = (uint32_t) llama_model_n_embd(model_tgt);
-        fp.fp_n_layer     = (uint32_t) llama_model_n_layer(model_tgt);
-        fp.fp_rope_type   = (uint32_t) llama_model_rope_type(model_tgt);
-        // K/V cache type has no live-ctx getter — capture from the server's own params (the value
-        // used to construct ctx_tgt). Blob-layout-critical: a Q4_0-KV blob into an F16 ctx corrupts.
-        fp.fp_cache_k     = (uint32_t) params_base.cache_type_k;
-        fp.fp_cache_v     = (uint32_t) params_base.cache_type_v;
-        fp.fp_n_ctx       = (uint32_t) llama_n_ctx_seq(ctx_tgt);
-        fp.fp_kv_full     = (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) ? 1u : 0u;
-        fp.fp_block       = (uint32_t) params_base.slot_save_block;
-        // effective rope scale (positions are baked into the saved state). rope_freq_scale==0 means
-        // "use the model's trained value", so fall back to that for a stable comparison.
-        float rs = params_base.rope_freq_scale != 0.0f
-                       ? params_base.rope_freq_scale
-                       : llama_model_rope_freq_scale_train(model_tgt);
-        uint32_t rsb; std::memcpy(&rsb, &rs, sizeof(rsb));
-        fp.fp_rope_scale  = (uint64_t) rsb;
-        // rope_freq_base + the five YaRN params also bake positions into the saved
-        // KV, so they MUST be part of identity. There is no public getter for the model's trained
-        // rope base, so we normalize "use-model-default" to a single canonical 0 sentinel: when the
-        // operator left the knob at its default (rope_freq_base==0; YaRN floats<0, i.e. -1.0 "auto";
-        // yarn_orig_ctx<=0), we store 0. Two runs that both rely on the model default thus match;
-        // any explicit override (or two different overrides) yields a different fp and refuses
-        // (conservative — a needless miss is safe, a wrong restore is not). yarn_orig_ctx is an int.
-        auto bitcast_f = [](float v) -> uint32_t { uint32_t u; std::memcpy(&u, &v, sizeof(u)); return u; };
-        auto norm_yarn = [&](float v) -> uint32_t { return v < 0.0f ? 0u : bitcast_f(v); }; // <0 == model default
-        const float rb = params_base.rope_freq_base > 0.0f ? params_base.rope_freq_base : 0.0f; // 0 == model default
-        uint32_t rbb; std::memcpy(&rbb, &rb, sizeof(rbb));
-        fp.fp_rope_base      = (uint64_t) rbb;
-        fp.fp_yarn_ext       = norm_yarn(params_base.yarn_ext_factor);
-        fp.fp_yarn_attn      = norm_yarn(params_base.yarn_attn_factor);
-        fp.fp_yarn_beta_fast = norm_yarn(params_base.yarn_beta_fast);
-        fp.fp_yarn_beta_slow = norm_yarn(params_base.yarn_beta_slow);
-        fp.fp_yarn_orig_ctx  = params_base.yarn_orig_ctx > 0 ? (uint32_t) params_base.yarn_orig_ctx : 0u;
-        // LoRA: fingerprint the global adapter set so a snapshot under adapter A never restores
-        // under B. (Per-request adapter overrides additionally gate at the restore hook.)
-        fp.fp_lora        = auto_lora_hash(params_base.lora_adapters);
-        // deployment-shape bit (invariant 3): text-only server vs --mmproj server get
-        // disjoint stores (mmproj-aware rope/projector wiring can change the text KV layout).
-        fp.fp_mmproj_loaded = (mctx != nullptr) ? 1u : 0u;
-        // projector identity, computed at mmproj load (0 on a text-only server).
-        fp.fp_mmproj        = fp_mmproj;
-        return fp;
-    }
-
-    // Auto-snapshot filename: a full-identity prefix (every operator== field, not just fp_model)
-    // so that peers sharing one dir who agree on the token prefix but differ in any geometry field
-    // get DISJOINT names instead of atomically renaming over each other; chain-hash + token-count
-    // make it deterministic across same-config processes (a same-prefix save from another process
-    // yields the same name -> atomic-rename-idempotent). The prefix is naming/collision-avoidance
-    // only: the scan still verifies fp == cur_fp after reading the sidecar (it never parses the
-    // prefix), and the block chain keeps its fp_model salt, so foreign v1 units written under the
-    // old fp_model-prefixed name still index and restore unchanged.
-    std::string auto_state_filename(uint64_t chain_hash, size_t n_tokens) const {
-        char buf[96]; // "auto-" + 16 hex id + "-" + 16 hex hash + "-" + up to 20-digit count + ".bin" < 96
-        snprintf(buf, sizeof(buf), "auto-%016" PRIx64 "-%016" PRIx64 "-%zu.bin",
-                 cur_fp.identity_hash(), chain_hash, n_tokens);
-        return params_base.slot_save_path + std::string(buf);
-    }
-
-    // Insert a snapshot at a boundary it reaches. Multiple snapshots are RETAINED per boundary
-    // (longest first, deduped by length) so a longer superset does NOT shadow a shorter exact-length
-    // snapshot — the shorter one is the only candidate a FULL model can restore when the request ends
-    // before the longer one (see auto_index_lookup). The list is capped; the shortest is dropped first
-    // (deep-context snapshots cost the most to lose and reconstruct).
-    void auto_index_insert_locked(uint64_t boundary, const auto_cache_entry & e) {
-        auto & v = auto_idx.by_boundary[boundary];
-        for (auto & c : v) {
-            if (c.n_tokens == e.n_tokens) {
-                c.state_path = e.state_path; // same length/prefix: keep the newest file for this length
-                c.fp         = e.fp;
-                c.pinned     = e.pinned;
-                c.msg_count  = e.msg_count;
-                c.boundary   = e.boundary;
-                return;
-            }
-        }
-        // keep the vector sorted by descending n_tokens
-        auto pos = std::lower_bound(v.begin(), v.end(), e,
-            [](const auto_cache_entry & a, const auto_cache_entry & b) { return a.n_tokens > b.n_tokens; });
-        v.insert(pos, e);
-        if (v.size() > AUTO_MAX_CANDIDATES_PER_BOUNDARY) {
-            // Over the cap: NEVER drop the SHORTEST entry, and never a pinned one.
-            //
-            // The shortest entry at a boundary is the snapshot that ends closest to it — i.e. the
-            // SHARED BASE for this prefix. It is the only real strict-prefix parent the incremental
-            // save parent-find can use, and the only candidate a *different* conversation sharing this
-            // prefix can restore from. Every longer entry is a divergent sibling: losing one costs that
-            // one lineage its deep reuse; losing the base costs EVERY lineage the shared prefix and
-            // forces each later sibling to fall back to a whole (v1) snapshot.
-            //
-            // This used to drop the shortest unpinned entry, protecting the base only via a MANUAL
-            // `<state>.pin` marker. That is backwards: bases created automatically (the mid-prefill
-            // context base, and any root a chat happens to establish) are never pinned, so the one
-            // entry the bucket exists to serve was the first thing evicted. A boundary shared by more
-            // than the cap — one long conversation with >32 saved nodes, or >32 chats behind a common
-            // system prompt — silently un-indexed the shared prefix while its file stayed on disk, and
-            // every new chat then cold-prefilled it. `.pin` stays honoured, but is no longer
-            // load-bearing for correctness of the common case.
-            //
-            // Scan shortest-first among the REST (skip the last element, the base); the .pin marker is
-            // re-stat'd for authority (a pin touched after the entry was indexed — the normal deploy
-            // order — is honoured and the cached flag refreshed). If every droppable entry is pinned,
-            // leave the bucket one over the cap rather than evict a base or a pinned entry.
-            for (auto rit = std::next(v.rbegin()); rit != v.rend(); ++rit) {
-                std::error_code pec;
-                rit->pinned = std::filesystem::exists(rit->state_path + ".pin", pec) && !pec;
-                if (!rit->pinned) {
-                    v.erase(std::next(rit).base());
-                    break;
-                }
-            }
-        }
-    }
-
-    // True iff an entry of EXACTLY n_tokens length is already indexed at `boundary`. The
-    // shared-context checkpoint uses this for its redundant-write dedup: the 2nd..Nth chat sharing
-    // the same [0,B) prefix finds the base already published at bhs[B/block-1] and writes nothing.
-    // Unlike the whole-save path's equal-or-longer dedup, the base must match on EXACT length — a
-    // LONGER snapshot at the same boundary is a divergent sibling prefix, not this base, so it must
-    // not suppress the base write. CALLER MUST HOLD auto_idx.mtx.
-    bool auto_index_has_exact_locked(uint64_t boundary, uint32_t n_tokens) const {
-        auto it = auto_idx.by_boundary.find(boundary);
-        if (it == auto_idx.by_boundary.end()) {
-            return false;
-        }
-        for (const auto_cache_entry & c : it->second) {
-            if (c.n_tokens == n_tokens) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Scan the slot-save dir and (re)build index entries from .meta sidecars: header-only reads
-    // (never the multi-GB state). Each bad/foreign file is skipped individually (invariant 4);
-    // foreign-model files are left on disk (a sibling model may own them). Idempotent: re-running it
-    // only ever keep-longer-inserts the same/new entries (auto_index_insert_locked), so it is safe to
-    // call repeatedly for the cross-process refresh. Records the dir mtime so a refresh can cheaply
-    // tell whether anything changed. CALLER MUST HOLD auto_idx.mtx.
-    void auto_index_scan_locked() {
-        SRV_INF("auto cache: scanning directory %s\n", params_base.slot_save_path.c_str());
-        std::error_code mec;
-        const auto dmt = std::filesystem::last_write_time(params_base.slot_save_path, mec);
-        if (!mec) {
-            auto_idx.dir_mtime = dmt; // snapshot the dir mtime we are scanning at
-        }
-        std::error_code ec;
-        // collect .bin and .bin.meta basenames for orphan detection (a .bin without a .meta is an
-        // incomplete/torn save; a .meta without a .bin is a leftover sidecar).
-        std::unordered_set<std::string> bin_files, meta_files;
-        for (std::filesystem::directory_iterator it(params_base.slot_save_path, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            std::error_code fec;
-            if (!it->is_regular_file(fec) || fec) {
-                continue;
-            }
-            const std::string p = it->path().string();
-            const std::string base = it->path().filename().string();
-            // skip in-flight temp files (a concurrent save owns them)
-            if (p.size() >= 4 && p.compare(p.size() - 4, 4, ".tmp") == 0) {
-                continue;
-            }
-            if (p.size() >= 9 && p.compare(p.size() - 9, 9, ".bin.meta") == 0) {
-                meta_files.insert(base.substr(0, base.size() - 9)); // base without ".bin.meta"
-                continue; // sidecar: indexed via its .bin below
-            }
-            if (p.size() < 4 || p.compare(p.size() - 4, 4, ".bin") != 0) {
-                continue; // not a .bin state file
-            }
-            bin_files.insert(base.substr(0, base.size() - 4)); // base without ".bin"
-            // already indexed — or already parse-rejected — by a prior scan? cheap skip so a
-            // refresh only opens NEW files (units are immutable after their atomic rename).
-            if (auto_idx.indexed_files.count(p) || auto_idx.rejected_files.count(p)) {
-                continue;
-            }
-            // The publish sequence renames the .bin first and the .meta LAST, so a scan can
-            // legitimately list a final-named .bin whose sidecar has not landed yet (a peer
-            // mid-publish, or a writer that crashed in between — a later identical-prefix
-            // save completes the unit under the same deterministic name). A MISSING sidecar
-            // is therefore transient, not a verdict: skip WITHOUT caching so the next scan
-            // retries. Only a sidecar that already EXISTS is immutable published state, so
-            // only its parse failures may be remembered as permanent rejections. The
-            // existence check runs BEFORE the read: a .meta that lands in between is simply
-            // parsed (or retried next scan), never mis-cached.
-            std::error_code sec;
-            const bool meta_present = std::filesystem::exists(slot_meta_sidecar_path(p), sec) && !sec;
-            model_fp fp;
-            llama_tokens toks;
-            std::vector<server_media_record> media;
-            uint32_t msg_count = 0;
-            uint32_t boundary  = SLOT_BOUNDARY_GENERATED;
-            if (!slot_meta_read(p, cur_fp.fp_mmproj, fp, toks, media,
-                                nullptr, nullptr, nullptr, &msg_count, &boundary)) {
-                if (meta_present) {
-                    // short/corrupt meta, or an unknown version -> not indexable (invariant 4);
-                    // remember the rejection so rescans never re-open the file.
-                    auto_idx.rejected_files.insert(p);
-                }
-                continue;
-            }
-            if (!fp.restore_compatible(cur_fp, auto_allow_smaller_ctx())) {
-                SRV_INF("auto cache: skipping %s - fingerprint mismatch"
-                        " (cached: model=%lu n_ctx_train=%u n_embd=%u n_layer=%u rope=%u n_ctx=%u"
-                        " kv_full=%u block=%lu rope_scale=%lu rope_base=%lu yarn=(%u,%u,%u,%u,%u)"
-                        " lora=%lu mmproj=%u/%lu; current: model=%lu n_ctx_train=%u n_embd=%u n_layer=%u"
-                        " rope=%u n_ctx=%u kv_full=%u block=%lu rope_scale=%lu rope_base=%lu"
-                        " yarn=(%u,%u,%u,%u,%u) lora=%lu mmproj=%u/%lu)\n",
-                        base.c_str(),
-                        (unsigned long) fp.fp_model, fp.fp_n_ctx_train, fp.fp_n_embd, fp.fp_n_layer, fp.fp_rope_type, fp.fp_n_ctx,
-                        fp.fp_kv_full, (unsigned long) fp.fp_block, (unsigned long) fp.fp_rope_scale, (unsigned long) fp.fp_rope_base,
-                        fp.fp_yarn_ext, fp.fp_yarn_attn, fp.fp_yarn_beta_fast, fp.fp_yarn_beta_slow, fp.fp_yarn_orig_ctx,
-                        (unsigned long) fp.fp_lora, fp.fp_mmproj_loaded, (unsigned long) fp.fp_mmproj,
-                        (unsigned long) cur_fp.fp_model, cur_fp.fp_n_ctx_train, cur_fp.fp_n_embd, cur_fp.fp_n_layer, cur_fp.fp_rope_type, cur_fp.fp_n_ctx,
-                        cur_fp.fp_kv_full, (unsigned long) cur_fp.fp_block, (unsigned long) cur_fp.fp_rope_scale, (unsigned long) cur_fp.fp_rope_base,
-                        cur_fp.fp_yarn_ext, cur_fp.fp_yarn_attn, cur_fp.fp_yarn_beta_fast, cur_fp.fp_yarn_beta_slow, cur_fp.fp_yarn_orig_ctx,
-                        (unsigned long) cur_fp.fp_lora, cur_fp.fp_mmproj_loaded, (unsigned long) cur_fp.fp_mmproj);
-                continue; // foreign model / requant / different ctx geometry (invariant 3)
-            }
-            SRV_INF("auto cache: loaded %s (%zu tokens)\n", base.c_str(), toks.size());
-            // rehash from the sidecar's cells + media records (media empty on v1 => the
-            // text-only chain, bit-identical to what the writer keyed the file with). Only
-            // chunk-safe boundaries are emitted — including a media unit's pure-text
-            // pre-image boundaries, so a text request can reuse a media snapshot's prefix.
-            const auto bhs = auto_block_hashes(toks, media, params_base.slot_save_block,
-                                               cur_fp.fp_model, cur_fp.fp_mmproj);
-            // pin-awareness: a sibling "<state>.pin" marks this snapshot pinned so the per-boundary cap
-            // never drops it (protects a pinned base that shares a bucket with >32 divergent siblings).
-            std::error_code pec;
-            const bool pinned = std::filesystem::exists(p + ".pin", pec) && !pec;
-            auto_cache_entry e{ p, (uint32_t) toks.size(), fp, pinned, msg_count, boundary };
-            for (uint64_t bh : bhs) {
-                auto_index_insert_locked(bh, e);
-            }
-            auto_idx.indexed_files.insert(p);
-        }
-
-        // orphan detection: a .bin without a .meta is an incomplete/torn save (the publish
-        // sequence renames .meta LAST); a .meta without a .bin is a leftover sidecar. Both are
-        // benign transient states during a concurrent publish, but persistent ones signal a crashed
-        // save or a manual file deletion.
-        for (const auto & b : bin_files) {
-            if (meta_files.find(b) == meta_files.end()) {
-                SRV_WRN("auto cache: orphan bin file (no .meta): %s.bin\n", b.c_str());
-            }
-        }
-        for (const auto & m : meta_files) {
-            if (bin_files.find(m) == bin_files.end()) {
-                SRV_WRN("auto cache: orphan meta file (no .bin): %s.bin.meta\n", m.c_str());
-            }
-        }
-    }
-
-    // One-time startup scan: builds the initial index. Invariant 1: only ever called from an
-    // auto_cache_enabled() branch.
-    void auto_index_scan() {
-        std::lock_guard<std::mutex> lk(auto_idx.mtx);
-        if (auto_idx.scanned) {
-            return;
-        }
-        auto_idx.scanned = true;
-        auto_idx.last_refresh = std::chrono::steady_clock::now();
-        auto_index_scan_locked();
-    }
-
-    // Cross-process refresh: make snapshots that OTHER processes created visible here WITHOUT a
-    // restart. Cheap by design: throttled to at most once per AUTO_REFRESH_MIN_MS, and even then it
-    // only does one stat of the dir mtime — a full re-scan happens ONLY when the dir actually changed
-    // (a peer create/rename/delete bumps the dir mtime) or when `force` is set (a lookup miss, where
-    // we are about to pay a cold prefill anyway so the scan is free in comparison). On a change we
-    // also drop entries whose files a peer evicted. CALLER MUST HOLD auto_idx.mtx.
-    void auto_index_refresh_locked(bool force) {
-        const auto now = std::chrono::steady_clock::now();
-        if (!force &&
-            now - auto_idx.last_refresh < std::chrono::milliseconds(AUTO_REFRESH_MIN_MS)) {
-            return; // throttled: avoid a stat storm during a burst of lookups
-        }
-        auto_idx.last_refresh = now;
-        std::error_code ec;
-        const auto dmt = std::filesystem::last_write_time(params_base.slot_save_path, ec);
-        if (!ec && dmt == auto_idx.dir_mtime && !force) {
-            return; // nothing changed on disk since the last scan
-        }
-        // a peer changed the dir (or forced): re-scan for NEW files, then reconcile deletions.
-        auto_index_scan_locked();
-        auto_index_drop_missing_locked();
-    }
-
-    // Longest-prefix lookup over the request's cell-aligned tokens. Returns candidate snapshots to
-    // try, BEST FIRST (deepest boundary first; within a boundary, longest first). For every class
-    // restore_is_whole_prefix_only() covers (FULL, RS and SWA), snapshots longer than the request are
-    // filtered out here: the whole snapshot must be a prefix of the request, so a longer one can never
-    // restore. Plain-attention PART can rewind, so all lengths are kept. That predicate is the single
-    // definition of the class set, named here so the prose and the filter cannot drift apart again
-    // (RS was missing from the filter while this comment already said "recurrent").
-    // The caller tries each in order until one restores (each
-    // rejected candidate costs only a small .meta read + byte-compare; the multi-GB state loads only
-    // once a candidate passes its gates) — this fall-through is what stops a longer superset from
-    // shadowing a shorter usable one at the same boundary. Verification (byte-compare of the
-    // candidate's persisted cells + per-record media identity) is mandatory and done by the caller
-    // (invariant 2). O(#blocks).
-    //
-    // `max_attempts` caps how many candidates are returned. The RESTORE path keeps the default (each
-    // rejected restore costs a full .meta read + byte-compare, and a restore-side shadow was already
-    // cured by the multi-candidate index) — but the incremental SAVE parent-find passes SIZE_MAX to
-    // scan the FULL per-boundary candidate vectors: the deepest strict-prefix parent (the base) is the
-    // SHORTEST entry in its bucket, so with many divergent siblings it falls past the top few; a 4-cap
-    // there hides it and forces a whole (v1) snapshot instead of a small delta. Ordering is unchanged
-    // (deepest boundary first, longest first within a boundary), so the caller's first strict-prefix
-    // match is still the deepest parent.
-    std::vector<auto_cache_entry> auto_index_lookup(const server_tokens & req,
-                                                    size_t max_attempts = AUTO_MAX_RESTORE_ATTEMPTS) {
-        std::vector<auto_cache_entry> out;
-        if (!auto_cache_enabled()) {
-            return out; // off by default
-        }
-        // request-side identity records (empty for a text-only request, whose chain is then
-        // bit-identical to the pre-media one). An identity-less chunk (e.g. a placeholder
-        // bitmap) can never be verified against any snapshot, so such a request does not
-        // look up at all — mirrors the save-side refusal.
-        std::vector<server_media_record> media;
-        try {
-            media = req.extract_media_records();
-        } catch (const std::exception & e) {
-            SRV_WRN("auto-restore: lookup refused, %s\n", e.what());
-            return out;
-        }
-        const auto bhs = auto_block_hashes(req.get_cell_tokens(), media, params_base.slot_save_block,
-                                           cur_fp.fp_model, cur_fp.fp_mmproj);
-        std::lock_guard<std::mutex> lk(auto_idx.mtx);
-        // Cross-process visibility: cheaply pick up snapshots a peer process created since our last
-        // scan (throttled dir-mtime check). Then search; on a MISS, force a re-scan and search again
-        // — the force is justified because a miss means we are about to cold-prefill, so the scan
-        // cost is negligible against it, and a peer's snapshot written <1s ago (within the throttle
-        // window) is still found on this first request rather than only the next one.
-        auto_index_refresh_locked(/*force=*/false);
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            out.clear();
-            std::unordered_set<std::string> seen;
-            for (size_t k = bhs.size(); k-- > 0; ) { // longest boundary first
-                auto it = auto_idx.by_boundary.find(bhs[k]);
-                if (it == auto_idx.by_boundary.end()) {
-                    continue;
-                }
-                for (const auto_cache_entry & c : it->second) { // longest first within the boundary
-                    // Cross-rung reuse is allowed as a bootstrap: a peer growing its own context
-                    // rung restores its smaller-ctx snapshots instead of cold-prefilling. The save
-                    // dedup is rung-aware, so this peer still publishes its OWN rung's unit after
-                    // the restore - every context rung ends up with its own snapshot either way, and
-                    // no peer is left depending on another rung's unit.
-                    if (!c.fp.restore_compatible(cur_fp, auto_allow_smaller_ctx())) {
-                        continue; // invariant 3
-                    }
-                    if (restore_is_whole_prefix_only() && c.n_tokens > req.size()) {
-                        // A snapshot longer than the request is never a whole prefix of it, and every
-                        // class in restore_is_whole_prefix_only() (FULL, RS and SWA alike) can restore
-                        // only a whole prefix. For SWA specifically, its persisted window is anchored at
-                        // its own end, so a longer snapshot can only ever be refused by the restore gate,
-                        // and because the store is dominated by release-time (prompt+generated)
-                        // snapshots, such siblings are the COMMON case. Left unfiltered they exhaust
-                        // AUTO_MAX_RESTORE_ATTEMPTS and starve the shorter, usable mid-prefill base
-                        // (which sorts last).
-                        continue;
-                    }
-                    if (!seen.insert(c.state_path).second) {
-                        continue; // the same snapshot reaches several boundaries
-                    }
-                    out.push_back(c);
-                    if (out.size() >= max_attempts) {
-                        return out;
-                    }
-                }
-            }
-            if (!out.empty()) {
-                return out;
-            }
-            if (attempt == 0) {
-                auto_index_refresh_locked(/*force=*/true); // miss -> rescan once before giving up
-            }
-        }
-        return out;
-    }
-
-    // After an LRU eviction (which deletes files silently — ours OR a peer process's), drop index
-    // boundaries pointing at files that no longer exist, and forget them in indexed_files so a future
-    // re-create can be re-indexed. Cheap stat per unique path; keeps index <-> disk consistent (invariant 4).
-    // A lookup that races an eviction and finds a now-deleted file simply fails the load -> prefill.
-    // CALLER MUST HOLD auto_idx.mtx.
-    void auto_index_drop_missing_locked() {
-        std::unordered_set<std::string> gone;
-        for (auto it = auto_idx.by_boundary.begin(); it != auto_idx.by_boundary.end(); ) {
-            auto & vec = it->second;
-            for (auto vit = vec.begin(); vit != vec.end(); ) {
-                std::error_code ec;
-                if (!std::filesystem::exists(vit->state_path, ec) || ec) {
-                    gone.insert(vit->state_path);
-                    vit = vec.erase(vit);
-                } else {
-                    ++vit;
-                }
-            }
-            if (vec.empty()) {
-                it = auto_idx.by_boundary.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (const auto & p : gone) {
-            auto_idx.indexed_files.erase(p);
-        }
-        // also forget parse-rejected units whose files a peer evicted, so a later
-        // re-create under the same deterministic name is examined afresh.
-        for (auto it = auto_idx.rejected_files.begin(); it != auto_idx.rejected_files.end(); ) {
-            std::error_code ec;
-            if (!std::filesystem::exists(*it, ec) || ec) {
-                it = auto_idx.rejected_files.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-    void auto_index_drop_missing() {
-        std::lock_guard<std::mutex> lk(auto_idx.mtx);
-        auto_index_drop_missing_locked();
-    }
-
-    // Restore a disk snapshot INTO `slot`, mirroring the SLOT_RESTORE handler body. Returns true on
-    // success (slot.prompt.tokens / n_past-equivalent + just_restored + restored_logits are set as
-    // for a manual restore). On ANY failure (load <=0, capacity exceeded) the slot seq is left
-    // cleared and false is returned so the caller falls through to a normal prefill (invariant 4).
-    bool do_slot_restore(server_slot & slot, const std::vector<std::string> & node_paths,
-                         size_t * out_token_count = nullptr, size_t * out_nread = nullptr) {
-        if (node_paths.empty()) {
-            slot.prompt.tokens.clear();
-            if (out_nread)       { *out_nread = 0; }
-            if (out_token_count) { *out_token_count = 0; }
-            return false;
-        }
-        // A snapshot is a ctx_tgt state file: llama_state_seq_load_file_ext below writes ctx_tgt only,
-        // and nothing draft-side is ever persisted. So whatever ctx_dft holds for this seq belongs to
-        // the PREVIOUS prompt, and after the restore the MTP/EAGLE3 head would draft while attending
-        // over another conversation's cells (the post-restore prefill only decodes the SUFFIX, and the
-        // seq_rm at [p0, -1) that precedes it removes nothing below p0). Reset it: a COLD draft is
-        // correct, only unaccelerated. This does NOT reconstruct draft state for [0, L), no snapshot
-        // carries it, so drafting stays cold until generation refills ctx_dft.
-        // ORDER IS NOT LOAD-BEARING: placed before the load only for locality. ctx_dft and ctx_tgt
-        // always own DISTINCT memory objects (llama_context builds its own via model.create_memory,
-        // passing the other context's memory as mem_other rather than sharing the pointer), so a clear
-        // of ctx_dft can never touch cells the load just wrote, in either order. On a shared-CELLS
-        // draft (common/speculative.cpp is_mem_shared, gemma4-class: llama_get_ctx_other(ctx_dft) ==
-        // ctx_tgt) this call is a no-op by construction: llama_kv_cache::seq_rm returns true
-        // immediately when `other` is set, and none is needed there because the draft reads the
-        // target's own cells, which node [0] repopulates. The reset therefore only ever affects a
-        // genuinely separate draft KV (the qwen35 MTP case), which is exactly the stale-conversation
-        // case this is here for.
-        // ACCEPTED LOSS: the clear is unconditional, so it also fires when the snapshot is a PREFIX of
-        // what this slot already holds (the manual /slots rollback: restore an earlier snapshot of the
-        // conversation the slot is already serving). There ctx_dft held a valid [0, L+G) that the
-        // suffix prefill's seq_rm at [p0, -1) would have trimmed to a warm, correct [0, L); after this
-        // it is empty and no draft impl rebuilds a gap below the live decode point, so that
-        // conversation drafts cold from here on. Note the gap is also SILENT: EVERY begin() override
-        // that tests for this at all checks it the same blind way — MTP `pos_max < N - 1`, EAGLE3
-        // `pos_max < N - 1`, draft-model `pos_max < N - 2` — and llama_memory_seq_pos_max returns the
-        // maximum POSITION rather than a count, so it cannot see a hole BELOW a populated tail. On
-        // this path the post-restore suffix prefill writes ctx_dft cells right up to N-1, so the test
-        // is false while [0, L) is still missing and no warning fires. Measured 0 warnings over 6
-        // runs on qwen3.8-27b + MTP, on this build and the pre-fix one — note those two are silent
-        // for DIFFERENT reasons: here the cells below are absent, pre-fix they were present but
-        // belonged to another conversation, and pos_max cannot distinguish absent from stale.
-        // Scoped deliberately: the warning CAN fire elsewhere, e.g. the restore-continue fast path
-        // calls common_speculative_begin with nothing decoded, so pos_max == -1 there (FULL target
-        // plus a separate draft model). Do not rely on it to detect a draft-side hole. We take the
-        // loss over the alternative, because the pre-load slot prompt is not known to agree with the
-        // snapshot past the auto path's verified margin, so "prefix of the current prompt" cannot be
-        // decided cheaply and safely before the load.
-        // Deliberately a direct llama_memory_seq_rm on ctx_dft, not slot.mem.seq_rm: the wrapper mirrors
-        // onto both contexts and cannot express "load into one, reset the other". (-1, -1) is the rm_all
-        // path, legal on every memory class, so the result is not checked (same style as
-        // auto_restore_drop below).
-        if (ctx_dft) {
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
-        }
-        // Load the chain in position order: node [0] clears the destination seq (a whole base/root
-        // snapshot), nodes [1..] append their delta cells with NO_CLEAR so base + deltas compose.
-        // A 1-element chain is exactly the previous single clearing load — byte-for-byte the same.
-        llama_tokens tokens;
-        tokens.resize(slot.n_ctx);
-        size_t token_count = 0;
-        size_t total_nread = 0;
-        for (size_t i = 0; i < node_paths.size(); ++i) {
-            const llama_state_seq_flags flags = (i == 0) ? 0 : LLAMA_STATE_SEQ_FLAGS_NO_CLEAR;
-            size_t node_token_count = 0;
-            const size_t nread = llama_state_seq_load_file_ext(
-                ctx_tgt, node_paths[i].c_str(), slot.id, flags,
-                tokens.data(), tokens.size(), &node_token_count);
-            if (nread == 0) {
-                slot.prompt.tokens.clear(); // KV may already have been invalidated by the partial load
-                if (out_nread)       { *out_nread = total_nread; }
-                if (out_token_count) { *out_token_count = 0; }
-                return false;
-            }
-            total_nread += nread;
-            token_count = node_token_count; // the tip (last) node header carries the full [0, hi) list
-        }
-        if (out_nread)       { *out_nread = total_nread; }
-        if (out_token_count) { *out_token_count = token_count; }
-        tokens.resize(token_count);
-        slot.prompt.tokens.clear();
-        slot.prompt.tokens.insert(tokens);
-        slot.just_restored = true;
-
-        // Drop the previous task's checkpoints UNCONDITIONALLY, for every class, before any synth
-        // below. They snapshot a DIFFERENT prompt's ctx_tgt state and the sequence they described no
-        // longer exists. The auto path already clears the list before calling in; the manual /slots
-        // restore clears it only inside its own SWA branch, so without this an RS
-        // (or plain-attention) manual restore carried the previous task's checkpoints forward: the next
-        // request diverging at d < L gets pos_min_thold == d against a recurrent tail pos_min of L-1,
-        // opens the consumer gate, and a surviving checkpoint with cur.pos_min == 0 is accepted and
-        // loaded, i.e. a foreign conversation's state.
-        slot.prompt.checkpoints.clear();
-
-        // FULL only. Reconstruct a context checkpoint at the restored position so a FULL model, which
-        // cannot partially rewind, can reuse this state for the suffix.
-        // RS is deliberately NOT included, and this is not an oversight, do not add it "for symmetry".
-        // ON THE AUTO PATH, where the whole-prefix rule in auto_restore_into_slot holds, an RS restore
-        // leaves n_past == pos_next == L while a recurrent pos_min is the TAIL (L-1), so: when the
-        // request EXTENDS, pos_min_thold == L and the consumer gate `pos_min >= pos_min_thold` is
-        // false, the checkpoint list is never iterated; on an exact resend, pos_min_thold == L-1 and
-        // the acceptance test `cur.pos_min < pos_min_thold` is L-1 < L-1, false. The checkpoint would
-        // be unreachable in one case and rejected in the other, while create_checkpoint pays a
-        // whole-sequence PARTIAL_ONLY state copy per restore. On the MANUAL path no whole-prefix rule
-        // applies and the next request may diverge at any d < L, which would make such a checkpoint
-        // reachable, so the clear above is what keeps an RS slot from having one at all rather than
-        // this predicate. Adding an RS synth only becomes live if someone relaxes the consumer to
-        // accept cur.pos_min == pos_min_thold for tail memories, and that is exactly the GGML_ABORT the
-        // NOTE at the acceptance predicate documents. The same reasoning forbids extending the SWA
-        // synth in auto_restore_into_slot to RS.
-        // SWA gets its own synth there (it is a real window start, not a tail).
-        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
-            const auto ckpt_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-            const auto ckpt_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-            if (ckpt_pos_min >= 0) {
-                create_checkpoint(slot, 0, ckpt_pos_min, ckpt_pos_max);
-            }
-        }
-
-        // The restored state's running distribution is unknown; invalidate any stale capture so a
-        // later SLOT_SAVE cannot persist a mismatched sidecar.
-        slot.logits_last.clear();
-        slot.logits_last_n_tokens = -1;
-
-        // Load the regenerate logits sidecar (FULL only) so an exact-prompt regenerate can emit the
-        // first token without re-decoding into the restored recurrent state.
-        slot.restored_logits.clear();
-        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
-            const int nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-            if (slot_logits_read(node_paths.back(), nv, (uint32_t) token_count, slot.restored_logits)) {
-                SLT_INF(slot, "loaded logits sidecar (%d vocab, %zu tokens) — regenerate fast-path armed\n", nv, token_count);
-            }
-        }
-        return true;
-    }
-
-    // Drop a just-restored snapshot entirely: empty the slot's KV seq and prompt/restore state so
-    // the caller falls back to a clean cold prefill (invariant 4). Canonical post-restore bail-out
-    // for auto_restore_into_slot — every abort after do_slot_restore succeeded goes through here.
-    void auto_restore_drop(server_slot & slot) {
-        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
-        slot.prompt.tokens.clear();
-        slot.prompt.checkpoints.clear();
-        slot.just_restored = false;
-        slot.restored_logits.clear();
-    }
-
-    // MANUAL-RESTORE rehydration: a media snapshot's state file persists LLAMA_TOKEN_NULL
-    // cells, so after do_slot_restore the slot's prompt holds NULL cells with no live chunks
-    // behind them — a shape no downstream consumer can traverse. Unlike the auto path there is
-    // no request to rebuild from, so the v2 .meta sidecar's identity records are rehydrated
-    // into STUB chunks (mtmd_input_chunk_init_stub: id + geometry, placeholder data). Stubs
-    // verify and count positions exactly like live chunks; the persisted embeddings are already
-    // inside the loaded KV state, so their pixels are never needed — any path that would
-    // re-encode one refuses and clears (see process_mtmd_chunk). Returns false with `err` set
-    // when the snapshot cannot be rehydrated (missing/invalid sidecar, fingerprint mismatch,
-    // sidecar/state divergence, irreproducible chunk geometry); the caller must then drop the
-    // restored state. A text snapshot (no NULL cells) returns true untouched.
-    bool manual_restore_rehydrate_media(server_slot & slot, const std::string & filepath, std::string & err) {
-        const llama_tokens & cells = slot.prompt.tokens.get_cell_tokens();
-        if (std::find(cells.begin(), cells.end(), LLAMA_TOKEN_NULL) == cells.end()) {
-            return true; // text snapshot: nothing to rehydrate
-        }
-        if (!mctx) {
-            err = "state file contains media cells but the server has no multimodal projector loaded";
-            return false;
-        }
-        model_fp disk_fp;
-        llama_tokens disk_toks;
-        std::vector<server_media_record> disk_media;
-        if (!slot_meta_read(filepath, cur_fp.fp_mmproj, disk_fp, disk_toks, disk_media)) {
-            err = "state file contains media cells but has no valid .meta sidecar to rebuild them from";
-            return false;
-        }
-        if (disk_media.empty()) {
-            // unreachable via our own writers (a v1 sidecar with NULL cells is rejected by
-            // slot_meta_read), kept as an explicit guard against future format drift
-            err = ".meta sidecar carries no media records for a media state file";
-            return false;
-        }
-        // EXACT on purpose: manual /slots restore, an operator-driven path where an
-        // exact fingerprint match is the documented contract.
-        if (!(disk_fp == cur_fp)) {
-            err = "snapshot fingerprint mismatch (model, projector or context geometry changed)";
-            return false;
-        }
-        if (disk_toks != cells) {
-            err = ".meta sidecar does not describe this state file";
-            return false;
-        }
-        // rebuild the prompt: text cells verbatim, each record as a stub chunk. slot_meta_read
-        // guarantees the records tile the NULL cells exactly, so this walk covers every cell
-        // (push_back(llama_token) throws on a NULL cell outside a record — impossible here, but
-        // the catch keeps a corrupt sidecar from unwinding through the server loop).
-        server_tokens rebuilt;
-        rebuilt.has_mtmd = true;
-        try {
-            size_t r = 0;
-            for (size_t i = 0; i < cells.size(); ) {
-                if (r < disk_media.size() && i == (size_t) disk_media[r].start_idx) {
-                    const auto & rec = disk_media[r];
-                    mtmd::input_chunk_ptr stub(mtmd_input_chunk_init_stub(
-                            mctx, rec.is_audio != 0, rec.id.c_str(),
-                            rec.n_tokens, (llama_pos) rec.n_pos, rec.nx, rec.ny));
-                    if (!stub) {
-                        err = "cannot rebuild a media chunk with the snapshot's geometry on this model";
-                        return false;
-                    }
-                    rebuilt.push_back(stub.get()); // copies
-                    i += rec.n_tokens;
-                    r++;
-                } else {
-                    rebuilt.push_back(cells[i]);
-                    i++;
-                }
-            }
-        } catch (const std::exception & e) {
-            err = std::string("rehydration failed: ") + e.what();
-            return false;
-        }
-        if (rebuilt.get_cell_tokens() != cells || !rebuilt.validate(ctx_tgt)) {
-            err = "rehydrated prompt failed validation";
-            return false;
-        }
-        slot.prompt.tokens = std::move(rebuilt);
-        return true;
-    }
-
-    // Peek the number of KV cells a range-save .bin actually serialized, WITHOUT loading the
-    // multi-GB state into a seq. The .bin layout is: magic(u32) version(u32) n_token_count(u32)
-    // tokens[n_token_count] then the memory state — and for every media-relevant family the state
-    // opens with n_stream(u32) followed by, per stream, cell_count(u32) [+ meta + data when the
-    // count is non-zero, nothing when zero]. A range save writes the delta sub-cache FIRST (plain
-    // FULL attention writes the single cache; iSWA writes kv_base's [p0,p1) delta before the whole
-    // kv_swa; hybrid writes the attention delta before the whole recurrent state), and a single-seq
-    // slot save populates exactly ONE stream, so the first non-zero cell_count is the delta's cell
-    // count. Returns true and sets `cells_out` on a well-formed header whose n_token_count matches
-    // `n_tokens` (a guard that this is the file we just wrote); false on any short read / mismatch,
-    // which the caller treats as a failed verify. Best-effort, never throws.
-    bool delta_bin_cell_count(const std::string & bin_path, size_t n_tokens, uint32_t & cells_out) {
-        std::ifstream f(bin_path, std::ios::binary);
-        if (!f) {
-            return false;
-        }
-        auto rd_u32 = [&](uint32_t & v) -> bool {
-            unsigned char b[4];
-            f.read((char *) b, 4);
-            if (f.gcount() != 4) {
-                return false;
-            }
-            v = (uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) | ((uint32_t) b[3] << 24);
-            return true;
-        };
-        uint32_t magic = 0, version = 0, tok_count = 0, n_stream = 0;
-        if (!rd_u32(magic) || !rd_u32(version) || !rd_u32(tok_count)) {
-            return false;
-        }
-        if ((size_t) tok_count != n_tokens) {
-            return false; // header token count disagrees -> not the delta we just wrote
-        }
-        f.seekg((std::streamoff) tok_count * (std::streamoff) sizeof(llama_token), std::ios::cur);
-        if (!f || !rd_u32(n_stream)) {
-            return false;
-        }
-        // exactly one stream holds this seq's cells; empty streams write only cell_count == 0 with no
-        // meta/data following, so scan cell_counts until the first non-zero one (the delta count).
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            uint32_t cell_count = 0;
-            if (!rd_u32(cell_count)) {
-                return false;
-            }
-            if (cell_count != 0) {
-                cells_out = cell_count;
-                return true;
-            }
-        }
-        cells_out = 0; // every stream empty: a delta that serialized nothing (a mismatch upstream)
-        return true;
-    }
-
-    // Build the root->tip chain of node .bin paths for a (possibly delta) tip by walking parent
-    // links ON DISK (the tree is DERIVED FROM DISK — no in-RAM map) and verifying every hop.
-    // `tip_path` is the tip's .bin; `tip_toks` is its authoritative full [0, range_hi) cell-token
-    // list (the meta is WHOLE even for a v3/v4 delta, so this is the byte-authority every parent
-    // prefix is checked against); (parent_id, range_lo) are the tip's node-tail fields — (0, 0)
-    // means a whole snapshot whose chain is just itself (a single clearing load == the pre-delta
-    // behaviour). On success `chain` is root..tip in position order and returns true; on ANY
-    // inconsistency (missing/corrupt/fingerprint-drift/non-contiguous/byte-mismatch parent, or a
-    // pathological depth) returns false so the caller cold-prefills (invariant 4). SHARED by both
-    // the auto-restore path and the manual /slots restore path so a v4 media delta tip composes
-    // base + deltas (NO_CLEAR) identically on both — never mis-loading a partial .bin (decision 2).
-    bool auto_build_restore_chain(const std::string & tip_path, const llama_tokens & tip_toks,
-                                  uint64_t parent_id, uint32_t range_lo,
-                                  std::vector<std::string> & chain) {
-        chain.clear();
-        chain.push_back(tip_path);
-        // A v1/v2 whole snapshot is its own root: a single-element chain == the previous single
-        // clearing load. A v3/v4 delta only stores its tail cells, so walk parent links to the
-        // root and load base + deltas in position order (NO_CLEAR) to recompose the full prefix.
-        if (parent_id == 0 && range_lo == 0) {
-            return true;
-        }
-        uint64_t cur_parent_id = parent_id;
-        uint32_t cur_range_lo  = range_lo;
-        const size_t MAX_CHAIN_DEPTH = 4096; // bounded walk: a corrupt/looping link never hangs.
-        while (true) {
-            if (chain.size() > MAX_CHAIN_DEPTH) {
-                return false; // pathological depth -> cold prefill (invariant 4)
-            }
-            const std::string parent_path = auto_state_filename(cur_parent_id, cur_range_lo);
-            model_fp     parent_fp;
-            llama_tokens parent_toks;
-            std::vector<server_media_record> parent_media;
-            uint64_t     parent_parent_id = 0;
-            uint32_t     parent_lo        = 0;
-            uint32_t     parent_hi        = 0;
-            if (!slot_meta_read(parent_path, cur_fp.fp_mmproj, parent_fp, parent_toks, parent_media,
-                                &parent_parent_id, &parent_lo, &parent_hi)) {
-                return false; // parent meta missing/corrupt -> cold prefill
-            }
-            // EXACT on purpose. Delta parents resolve by FILENAME via auto_state_filename,
-            // whose identity_hash folds fp_n_ctx - so any parent found here necessarily
-            // shares our n_ctx and an exact compare is already the right test. Relaxing it
-            // would be dead code today, and would silently become load-bearing if
-            // identity_hash ever drops fp_n_ctx.
-            if (!(parent_fp == cur_fp)) {
-                return false; // fingerprint drift on the parent -> cold prefill
-            }
-            // contiguity: the parent must end exactly where its child begins.
-            if (parent_hi != cur_range_lo) {
-                return false;
-            }
-            // IDENTITY: hash + range-contiguity alone do NOT prove this .bin holds the tip's actual
-            // prefix — a parent_id/n_tokens filename collision (two distinct prefixes of equal length
-            // whose block-boundary hash coincides) or a base rewritten for a different prefix could
-            // land on the same deterministic name and compose the WRONG KV for [0, parent_hi) under
-            // NO_CLEAR, silently. `tip_toks` is the authoritative full [0, range_hi) token record, so
-            // byte-verify the parent's recorded tokens against that tip prefix. Media cells are
-            // LLAMA_TOKEN_NULL on both sides (a media parent of a media delta), so this compare is
-            // NULL==NULL for the shared media prefix — the per-record identity backstop that closes
-            // that gap is enforced save-side (parent-find) and restore-side (tip full tiling verify).
-            if (parent_toks.size() != (size_t) parent_hi ||
-                (size_t) parent_hi > tip_toks.size() ||
-                !std::equal(parent_toks.begin(), parent_toks.end(), tip_toks.begin())) {
-                return false; // parent KV does not correspond to this prefix -> cold prefill
-            }
-            // the parent .bin must exist (meta is published last, but an orphan-reap can race).
-            { std::ifstream pf(parent_path, std::ios::binary); if (!pf) { return false; } }
-            chain.push_back(parent_path);
-            if (parent_parent_id == 0 && parent_lo == 0) {
-                break; // reached the root covering [0, hi)
-            }
-            cur_parent_id = parent_parent_id;
-            cur_range_lo  = parent_lo;
-        }
-        // chain is tip..root; reverse to root..tip (position order) for the compose load.
-        std::reverse(chain.begin(), chain.end());
-        return true;
-    }
-
-    // AUTO-RESTORE VERIFY: byte-verify a candidate's persisted cells against the request prefix
-    // and its media records against the request's live chunks (invariant 2), confirm the
-    // fingerprint (invariant 3), then compute the block-aligned verified prefix length. This is the
-    // CHEAP part of a restore (a .meta read + byte-compare only; the multi-GB state file is never
-    // opened). Returns the verified prefix length (>0) or 0 with a short reason in `rej_reason`.
-    // Split out of auto_restore_into_slot so the candidate loop can stat EVERY indexed candidate
-    // with a real verified-prefix value before paying for a single multi-GB load.
-    int auto_verify_candidate(const auto_cache_entry & cand, const server_tokens & req,
-                              int n_keep_mem, std::string * rej_reason = nullptr) {
-        if (rej_reason) {
-            rej_reason->clear();
-        }
-        // read the small .meta sidecar (tokens + fp + media records) — never opens the multi-GB
-        // state file (invariant 5).
-        model_fp disk_fp;
-        llama_tokens disk_toks;
-        std::vector<server_media_record> disk_media;
-        uint64_t disk_parent_id = 0;
-        uint32_t disk_range_lo  = 0;
-        uint32_t disk_range_hi  = 0;
-        if (!slot_meta_read(cand.state_path, cur_fp.fp_mmproj, disk_fp, disk_toks, disk_media,
-                            &disk_parent_id, &disk_range_lo, &disk_range_hi)) {
-            if (rej_reason) { *rej_reason = "unreadable .meta sidecar"; }
-            return 0; // invariant 4
-        }
-        if (!disk_fp.restore_compatible(cur_fp, auto_allow_smaller_ctx())) {
-            if (rej_reason) { *rej_reason = "fingerprint mismatch"; }
-            return 0; // invariant 3
-        }
-        if (disk_fp.fp_n_ctx != cur_fp.fp_n_ctx) {
-            // Cross-rung restore. Logged unconditionally: if the relaxed
-            // fingerprint is ever wrong the symptom is a CONFIDENT WRONG
-            // ANSWER, and this line is the only forensic trail.
-            SRV_INF("auto restore: cross-ctx reuse, snapshot n_ctx=%u into live n_ctx=%u\n",
-                    (unsigned) disk_fp.fp_n_ctx, (unsigned) cur_fp.fp_n_ctx);
-        }
-        // request-side identity: cell-aligned tokens plus media records (empty on a text-only
-        // request). The extraction throws on an identity-less chunk (e.g. a placeholder
-        // bitmap) — unverifiable, so the request simply does not restore (invariant 4).
-        const llama_tokens & req_cells = req.get_cell_tokens();
-        std::vector<server_media_record> req_media;
-        try {
-            req_media = req.extract_media_records();
-        } catch (const std::exception & e) {
-            if (rej_reason) { *rej_reason = string_format("media identity: %s", e.what()); }
-            return 0;
-        }
-        // byte-verify: longest common prefix of the persisted cells and the request cells
-        // (invariant 2). Media cells are LLAMA_TOKEN_NULL on both sides and pass this compare
-        // blindly — their content identity is verified per record next.
-        const size_t lim = std::min(disk_toks.size(), req_cells.size());
-        size_t v = 0;
-        while (v < lim && disk_toks[v] == req_cells[v]) {
-            ++v;
-        }
-        // per-record verification: every disk record starting inside the LCP must match a
-        // request record at EXACTLY its start index — id, shape and type. Iterating the
-        // records (never "the next chunk after") verifies each image of an adjacent pair
-        // separately; a missing request record or an unequal field is a hard mismatch that
-        // truncates the LCP to that record's start — same text + a different image reuses
-        // exactly the pre-image prefix. Both sides are ordered by start_idx, and verified
-        // records align the chunk boundaries inside the LCP, so the truncated v can only
-        // fall on a text cell or a chunk start (chunk-safe by construction).
-        for (const auto & rec : disk_media) {
-            if ((size_t) rec.start_idx >= v) {
-                break; // this and all later records start outside the verified prefix
-            }
-            const auto it = std::lower_bound(req_media.begin(), req_media.end(), rec.start_idx,
-                [](const server_media_record & r, uint32_t s) { return r.start_idx < s; });
-            const bool match = it != req_media.end()      &&
-                               it->start_idx == rec.start_idx &&
-                               it->id        == rec.id        &&
-                               it->n_tokens  == rec.n_tokens  &&
-                               it->n_pos     == rec.n_pos     &&
-                               it->nx        == rec.nx        &&
-                               it->ny        == rec.ny        &&
-                               it->is_audio  == rec.is_audio;
-            if (!match) {
-                v = rec.start_idx;
-                break;
-            }
-        }
-        // Only WHOLE-block prefixes are valid reuse lengths (hash boundaries).
-        const int B = params_base.slot_save_block;
-        int n_keep_disk;
-        if (restore_is_whole_prefix_only()) {
-            // FULL, RS and SWA can only ever resume a snapshot as a WHOLE prefix (see
-            // restore_is_whole_prefix_only): do_slot_restore loads the ENTIRE L-token snapshot, and a
-            // later keep_first(n_past < L) would issue a partial common_context_seq_rm that either
-            // GGML_ABORTs (FULL refuses any partial range; RS refuses a rollback beyond n_rs_seq) or
-            // attends over cells that were never persisted (SWA keeps only [L - n_swa_mem, L)).
-            // So auto-restore this snapshot ONLY when the request diverges at or beyond its end
-            // (v == disk_toks.size(), i.e. the request strictly extends it, or matches it exactly).
-            // No block-boundary clamp here: the whole snapshot is the only legal restore length.
-            // Refuse BEFORE the multi-GB read so the candidate loop falls through to a SHORTER snapshot
-            // that IS a whole prefix of this request (e.g. the mid-prefill context base).
-            // A snapshot that diverges ONLY at its last token (v == size-1) is NOT accepted here: the
-            // extra trailing token is the stale sampled-but-undelivered one that the in-memory cache
-            // discards via the common-prefix match on every turn, but a snapshot persisted WITH that
-            // token restores it as a real KV cell, and a whole-prefix-only class cannot remove it
-            // (the seq_rm after keep_first would abort on FULL/RS and the restored state is unusable).
-            // Such a snapshot is rejected so the loop falls through to a snapshot that restores cleanly
-            // (or cold-prefills) instead of losing every candidate to a single stale tip cell.
-            if (v != disk_toks.size()) {
-                if (rej_reason) { *rej_reason = string_format("snapshot diverges from request at token %zu of %zu", v, disk_toks.size()); }
-                return 0;
-            }
-            // n_keep_disk is the verified common prefix length (v) for the MARGIN/floor gates below;
-            // the restore loads the full snapshot, and v == size here so nothing needs rewinding.
-            n_keep_disk = (int) v;
-        } else {
-            // Reached for the ONE class restore_is_whole_prefix_only() rejects: PART with
-            // n_swa_mem == 0 (plain attention), which supports per-token partial seq_rm. NO used to
-            // land here too, which was a latent GGML_ABORT on a context whose capability probe had
-            // merely failed; it is now folded into the helper and fails closed. See the helper.
-            // A mid-snapshot divergence is fine here: claim the verified prefix clamped down to the
-            // last whole block boundary <= v. Every class that CANNOT do that is now diverted by the
-            // branch above, which admits only v == disk_toks.size() and never clamps. An exact
-            // full-snapshot match keeps the whole snapshot length.
-            if (v == disk_toks.size()) {
-                n_keep_disk = (int) disk_toks.size();
-            } else {
-                n_keep_disk = (int) (v - (v % (size_t) B));
-                // shared chunk-boundary rule (same predicate the hash sites emit boundaries
-                // with): a reuse length may not split a media chunk, so step down block by
-                // block until the cut is chunk-safe.
-                while (n_keep_disk > 0 &&
-                       !boundary_is_chunk_safe(disk_toks, disk_media, (size_t) n_keep_disk)) {
-                    n_keep_disk -= B;
-                }
-            }
-        }
-        if (n_keep_disk <= 0) {
-            if (rej_reason) { *rej_reason = "no block-aligned verified prefix"; }
-            return 0;
-        }
-        // MARGIN gate (invariant 5): only pay a multi-GB load if disk strictly beats the
-        // in-memory match by at least one block — never thrash a reload to save a few tokens.
-        // Reported via `rej_reason` but NOT a validity failure: the candidate IS a verified prefix
-        // of the request, it is just not a BETTER one than what is already resident, so the caller
-        // still gets the real verified-prefix value for the stats (it is a restorable cache).
-        if (n_keep_disk < n_keep_mem + B) {
-            if (rej_reason) { *rej_reason = string_format("in-memory match %d is already within one block of disk match %d", n_keep_mem, n_keep_disk); }
-        }
-        // ABSOLUTE restore floor (--slot-restore-min-tokens, default 0 = off): skip the multi-GB
-        // disk load and reprocess instead when the byte-verified, block-aligned matched prefix is
-        // below the floor — for a near-cold slot reprocessing a tiny prefix beats paying the NVMe
-        // read + H2D copy. Gated on n_keep_disk (the ACTUAL verified match), NOT cand.n_tokens (the
-        // snapshot length, which can far exceed the match). Placed after the relative MARGIN gate
-        // (which handles "is disk worth more than the resident match") and before the only multi-GB
-        // read: return 0 falls through to the caller recomputing n_past + a cold prefill (invariant 4).
-        // Also a reason, not a validity failure: the candidate is verified but below the floor.
-        if (n_keep_disk < params_base.slot_restore_min_tokens) {
-            if (rej_reason) { *rej_reason = string_format("verified match %d below --slot-restore-min-tokens", n_keep_disk); }
-        }
-        // The verified prefix is real regardless of the margin/floor reason; the CALLER decides
-        // whether to pay the load based on that reason.
-        return n_keep_disk;
-    }
-
-    // AUTO-RESTORE wrapper: verify a candidate, then restore it into the slot. Returns the verified
-    // prefix length actually restored, or 0 if nothing was restored (caller keeps the in-memory
-    // prefill path). `req` is the full request; `n_keep_mem` is the in-memory match to beat.
-    // On a 0 return `rej_reason` (when non-null) holds a short human-readable cause, so the
-    // caller can log a per-request restore summary without --verbose.
-    int auto_restore_into_slot(server_slot & slot, const auto_cache_entry & cand,
-                               const server_tokens & req, int n_keep_mem,
-                               std::string * rej_reason = nullptr) {
-        if (rej_reason) {
-            rej_reason->clear();
-        }
-        // cheap verification gate: read the .meta, byte-compare, confirm fingerprint, and compute
-        // the block-aligned verified prefix. Nothing here opens the multi-GB state file. A non-empty
-        // `rej_reason` here means the margin or floor gate tripped: the candidate is a verified
-        // prefix but NOT one worth paying a multi-GB load for (in-memory already as good, or below
-        // the absolute floor) - so refuse the load here, keeping the in-memory prefill path.
-        const int n_keep_disk = auto_verify_candidate(cand, req, n_keep_mem, rej_reason);
-        if (n_keep_disk <= 0 || (rej_reason && !rej_reason->empty())) {
-            return 0;
-        }
-        // Re-read the .meta for the chain build and media rebuild below (the helper already validated
-        // it; this second read is cheap and keeps the disk-side identity records in scope). Log the
-        // per-candidate verification detail here too (the shared helper cannot, it has no slot handle
-        // and must stay side-effect-free for the stats pass).
-        model_fp disk_fp;
-        llama_tokens disk_toks;
-        std::vector<server_media_record> disk_media;
-        uint64_t disk_parent_id = 0;
-        uint32_t disk_range_lo  = 0;
-        uint32_t disk_range_hi  = 0;
-        size_t v = 0;
-        if (!slot_meta_read(cand.state_path, cur_fp.fp_mmproj, disk_fp, disk_toks, disk_media,
-                            &disk_parent_id, &disk_range_lo, &disk_range_hi)) {
-            if (rej_reason) { *rej_reason = "unreadable .meta sidecar"; }
-            return 0;
-        }
-        {
-            const size_t dn = disk_toks.size();
-            const llama_tokens & req_cells = req.get_cell_tokens();
-            const size_t lim = std::min(dn, req_cells.size());
-            while (v < lim && disk_toks[v] == req_cells[v]) {
-                ++v;
-            }
-            SLT_INF(slot, "auto-restore: cand %s: disk %zu tokens (last2=%d,%d), req %zu tokens (last2=%d,%d), common prefix v=%zu\n",
-                    std::filesystem::path(cand.state_path).filename().string().c_str(),
-                    dn, dn >= 2 ? (int) disk_toks[dn-2] : -1, dn >= 1 ? (int) disk_toks[dn-1] : -1,
-                    req_cells.size(), req_cells.size() >= 2 ? (int) req_cells[req_cells.size()-2] : -1,
-                    req_cells.size() >= 1 ? (int) req_cells[req_cells.size()-1] : -1,
-                    v);
-        }
-        // Build the root->tip chain of node .bin paths via the shared walker. Done BEFORE touching
-        // the slot so any inconsistency (missing/corrupt/non-contiguous node) simply returns 0 for a
-        // cold prefill, never disturbing the resident KV (invariant 4). `disk_toks` (the tip's full
-        // [0, range_hi) record) is the byte-authority each parent prefix is verified against; it is
-        // already byte-verified against the request up to `v`, and the compare keeps the legitimate
-        // PART mid-parent divergence case restorable. Identical composition for v3 text and v4 media
-        // tips, and shared with the manual /slots restore path.
-        std::vector<std::string> chain;
-        if (!auto_build_restore_chain(cand.state_path, disk_toks, disk_parent_id, disk_range_lo, chain)) {
-            if (rej_reason) { *rej_reason = "broken delta chain (missing/corrupt/non-contiguous node)"; }
-            return 0;
-        }
-        // Clear the slot's resident KV before loading the snapshot (mirror the restore-continue safe
-        // fallback): seq removal + token/checkpoint clear so the restore writes into an empty seq.
-        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
-        slot.prompt.tokens.clear();
-        slot.prompt.checkpoints.clear();
-
-        if (!do_slot_restore(slot, chain)) {
-            // restore failed -> slot seq already cleared by do_slot_restore; caller reprefills (invariant 4).
-            if (rej_reason) { *rej_reason = "state load failed (corrupt/short file, KV capacity, or raced eviction)"; }
-            return 0;
-        }
-        if (!disk_media.empty()) {
-            // do_slot_restore filled prompt.tokens with the RAW disk cells: for a media unit
-            // those contain LLAMA_TOKEN_NULL cells with no live chunks behind them, which no
-            // downstream consumer can traverse. Rebuild the prompt from the REQUEST instead:
-            // the verified prefix [0, v) is cell-identical to the snapshot's, and the
-            // request's clone carries the live chunks (with pixels) for exactly those cells
-            // — the persisted embeddings are already inside the loaded KV state, so no
-            // pixel ever needs to come from disk. v is chunk-safe (see the per-record
-            // verification above), so keep_first cannot cut mid-image.
-            bool rebuilt_ok = false;
-            try {
-                server_tokens rebuilt = req.clone();
-                rebuilt.keep_first(v);
-                slot.prompt.tokens = std::move(rebuilt);
-                rebuilt_ok = slot.prompt.tokens.validate(ctx_tgt);
-            } catch (const std::exception & e) {
-                SLT_WRN(slot, "auto-restore: prompt rebuild failed, %s\n", e.what());
-            }
-            if (!rebuilt_ok) {
-                // safety-clear tripwire: a NULL cell without a live chunk (or an unsafe cut)
-                // is impossible by construction here — if it happens anyway, drop the
-                // restored state entirely and fall back to a clean cold prefill rather than
-                // let a later find_chunk() throw mid-decode (invariant 4).
-                SLT_WRN(slot, "%s", "auto-restore: rebuilt prompt failed validation; clearing restored state\n");
-                auto_restore_drop(slot);
-                if (rej_reason) { *rej_reason = "rebuilt media prompt failed validation"; }
-                return 0;
-            }
-        }
-        // SWA models (PART seq_rm, n_swa > 0): the downstream checkpoint search refuses any
-        // checkpoint whose pos_max exceeds the request's pos_next, and a fresh process has no
-        // checkpoints at all — without one it forces a full re-process, silently discarding the
-        // restore. Trim the restored seq to the verified prefix NOW (the snapshot may extend past
-        // the request, e.g. by generated tokens) and reconstruct a checkpoint at that boundary,
-        // mirroring the FULL branch inside do_slot_restore (which never needs the trim: FULL only
-        // restores whole-snapshot extend-matches). Non-SWA attention models skip the checkpoint
-        // machinery entirely and need none of this.
-        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa_mem > 0) {
-            // (this trim is dead since the whole-prefix gate above forces v == disk_toks.size();
-            // kept as a belt-and-braces guard. It was already dead before the gate was merged, the
-            // old SWA branch forced the same equality.)
-            if (v < disk_toks.size()) {
-                if (disk_media.empty()) {
-                    slot.prompt.tokens.keep_first(v); // media prompts were already rebuilt to exactly v cells
-                }
-                const llama_pos p0 = slot.prompt.tokens.pos_next();
-                llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, p0, -1);
-            }
-            const auto ckpt_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-            const auto ckpt_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-            if (ckpt_pos_min < 0) {
-                // the trim emptied the SWA cache: the request diverges more than the SWA window
-                // before the snapshot end, so the loaded window holds no position at or below the
-                // verified prefix (for an iswa memory, seq_pos_min reports the SWA cache). Keeping
-                // the restore would report n_past = v > 0 over an empty window and trip the
-                // downstream pos_min==-1 GGML_ABORT — drop it and cold-prefill instead (invariant 4).
-                SLT_WRN(slot, "%s", "auto-restore: verified prefix is outside the snapshot's SWA window; clearing restored state\n");
-                auto_restore_drop(slot);
-                if (rej_reason) { *rej_reason = "verified prefix outside the snapshot's SWA window"; }
-                return 0;
-            }
-            slot.prompt.checkpoints.clear();
-            create_checkpoint(slot, 0, ckpt_pos_min, ckpt_pos_max);
-        }
-        // do_slot_restore loaded the snapshot. For every restore_is_whole_prefix_only() class (FULL, RS
-        // and SWA) n_keep_disk == snapshot length (gated above), so the existing regenerate /
-        // suffix-reuse path takes over with no partial rewind. For plain-attention PART the request may
-        // diverge inside the snapshot; keep_first(n_past) + a PARTIAL seq_rm then reprefills the
-        // divergent tail (supported for PART). The verified prefix is what we claim as reused.
-        // Bump every node on the chain's mtime so the LRU treats a reused-but-not-rewritten base (and
-        // each shared delta) as recently-used (true LRU, not least-recently-written) — critical for
-        // the fan-out case where many requests restore one hot base prefix, and so eviction keeps the
-        // whole live chain warm. Best-effort; never errors the restore (invariant 4).
-        for (const std::string & node_path : chain) {
-            auto_touch_unit(node_path);
-        }
-        SLT_INF(slot, "auto-restore: reused %d tokens from disk (in-memory match was %d), file=%s\n",
-                n_keep_disk, n_keep_mem, cand.state_path.c_str());
-        return n_keep_disk;
-    }
-
-    // Compact shorter exact-prefix auto-cache WHOLE-ROOT snapshots after a whole-root save.
-    // Called with auto_idx.mtx held. Only runs when --slot-save-incremental is OFF (whole snapshots
-    // supersede shorter prefixes) and --slot-save-compact is enabled, and only for dense attention
-    // models: FULL/recurrent/hybrid and SWA models cannot partially rewind a restore, so shorter
-    // prefixes stay independently useful there and are never compacted. Only whole-root (full)
-    // caches are ever compacted — delta nodes from a --slot-save-incremental run are never
-    // compacted (their space is reclaimed by the tree-aware LRU). Manual saves are skipped by
-    // filename; a whole root that still has live delta children on disk is protected so
-    // compaction never leaves an orphan delta behind. A candidate is deleted only when its cell
-    // tokens (and media records) are an EXACT prefix of the just-saved snapshot. The new snapshot
-    // must already be safely on disk before this runs to avoid data loss if interrupted during save.
-    void auto_compact_after_save_locked(const std::string & new_path,
-                                        const llama_tokens & new_toks,
-                                        const std::vector<server_media_record> & new_media,
-                                        uint32_t new_msg_count) {
-        // trailing compaction (--slot-save-trailing N): runs only when N >= 1. Keeps the N most
-        // recent trailing snapshots of the chain (the new tip plus the next N-1 longest smaller
-        // exact prefixes) and removes the rest. Unlike the deprecated --slot-save-compact, this
-        // applies to ALL model types (the dense-only gate was a design mistake: it silently left
-        // the feature useless for FULL/recurrent/hybrid and SWA models, the very class that most
-        // needs the mid-range coverage). N == 1 keeps only the tip (= the old compaction).
-        if (params_base.slot_save_incremental || params_base.slot_save_trailing < 1 || new_toks.empty()) {
-            return;
-        }
-        // only auto-cache files are candidates; manual filenames are user-owned and never compacted
-        const std::string new_fname = std::filesystem::path(new_path).filename().string();
-        if (new_fname.rfind("auto-", 0) != 0) {
-            return;
-        }
-
-        struct compact_entry {
-            std::string path;
-            llama_tokens toks;
-            std::vector<server_media_record> media;
-            uint64_t parent_id = 0;
-            uint32_t range_lo  = 0;
-            uint32_t msg_count = 0;
-            uint32_t boundary  = SLOT_BOUNDARY_GENERATED;
-            bool     has_children = false;
-        };
-
-        std::error_code ec;
-        std::vector<compact_entry> all;
-        std::map<std::pair<uint64_t, uint32_t>, size_t> node_by_key;
-
-        for (std::filesystem::directory_iterator it(params_base.slot_save_path, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            std::error_code fec;
-            if (!it->is_regular_file(fec) || fec) {
-                continue;
-            }
-            const std::string p = it->path().string();
-            const std::string fname = it->path().filename().string();
-            if (fname.rfind("auto-", 0) != 0) {
-                continue; // manual saves are never auto-compacted
-            }
-            if (p.size() < 4 || p.compare(p.size() - 4, 4, ".bin") != 0) {
-                continue;
-            }
-            if (p == new_path) {
-                continue; // skip the just-written snapshot
-            }
-            model_fp fp;
-            llama_tokens meta_toks;
-            std::vector<server_media_record> meta_media;
-            uint64_t parent_id = 0;
-            uint32_t range_lo = 0, range_hi = 0;
-            uint32_t msg_count = 0, boundary = SLOT_BOUNDARY_GENERATED;
-            if (!slot_meta_read(p, cur_fp.fp_mmproj, fp, meta_toks, meta_media,
-                                &parent_id, &range_lo, &range_hi, &msg_count, &boundary)) {
-                continue;
-            }
-            if (!(fp == cur_fp)) {
-                continue; // different model/geometry: not a prefix of this prompt
-            }
-            compact_entry e;
-            e.path = p;
-            e.toks = std::move(meta_toks);
-            e.media = std::move(meta_media);
-            e.parent_id = parent_id;
-            e.range_lo  = range_lo;
-            e.msg_count = msg_count;
-            e.boundary  = boundary;
-            all.push_back(std::move(e));
-        }
-
-        // Build the on-disk node identity map so we can protect parents of live delta chains.
-        for (size_t i = 0; i < all.size(); ++i) {
-            uint64_t node_id = 0;
-            uint32_t n_tokens = 0;
-            if (slot_save_parse_node_id(all[i].path, node_id, n_tokens)) {
-                node_by_key[{node_id, n_tokens}] = i;
-            }
-        }
-        for (size_t i = 0; i < all.size(); ++i) {
-            if (all[i].parent_id != 0) {
-                auto it = node_by_key.find({all[i].parent_id, all[i].range_lo});
-                if (it != node_by_key.end()) {
-                    all[it->second].has_children = true;
-                }
-            }
-        }
-
-        // compaction candidates with their token length + message count; the trailing keep picks
-        // the allowed trailing offsets of the chain
-        struct cand {
-            size_t n_tokens = 0;
-            std::string path;
-            uint32_t msg_count = 0;
-            uint32_t boundary  = SLOT_BOUNDARY_GENERATED;
-        };
-        std::vector<cand> candidates;
-        for (const auto & e : all) {
-            // only WHOLE-ROOT snapshots are compaction candidates. A delta node (parent_id != 0)
-            // is part of an incremental checkpoint tree and is never compacted here — its space
-            // is reclaimed by the tree-aware LRU, never by prefix compaction. This also keeps a
-            // previous --slot-save-incremental run safe when the server is later restarted without
-            // incremental mode: its delta nodes are left untouched.
-            if (e.parent_id != 0) {
-                continue;
-            }
-            if (e.has_children) {
-                continue; // a live delta still depends on this whole root
-            }
-            // a pinned snapshot is user-reserved and must survive compaction like it survives LRU
-            std::error_code pec;
-            if (std::filesystem::exists(e.path + ".pin", pec) && !pec) {
-                continue;
-            }
-            if (e.toks.size() >= new_toks.size()) {
-                continue; // only shorter prefixes are superseded
-            }
-            // exact cell-token prefix match (media cells are LLAMA_TOKEN_NULL on both sides)
-            if (!std::equal(e.toks.begin(), e.toks.end(), new_toks.begin())) {
-                continue;
-            }
-            // media records inside the shared prefix must also match byte-for-byte
-            bool media_ok = true;
-            for (const auto & rec : e.media) {
-                if ((size_t) rec.start_idx >= e.toks.size()) {
-                    break; // record starts outside the shared prefix
-                }
-                const auto it = std::lower_bound(new_media.begin(), new_media.end(), rec.start_idx,
-                    [](const server_media_record & r, uint32_t s) { return r.start_idx < s; });
-                const bool match = it != new_media.end()             &&
-                                   it->start_idx == rec.start_idx    &&
-                                   it->id        == rec.id           &&
-                                   it->n_tokens  == rec.n_tokens     &&
-                                   it->n_pos     == rec.n_pos        &&
-                                   it->nx        == rec.nx           &&
-                                   it->ny        == rec.ny           &&
-                                   it->is_audio  == rec.is_audio;
-                if (!match) {
-                    media_ok = false;
-                    break;
-                }
-            }
-            if (!media_ok) {
-                continue;
-            }
-            candidates.push_back({e.toks.size(), e.path, e.msg_count, e.boundary});
-        }
-
-        // trailing-offset keep (--slot-save-trailing N): a candidate's offset is the tip's message
-        // count minus its own, and the allowed offsets are {1, 2} plus powers of two up to the
-        // oldest the item limit permits (2^(N-2): N=4 keeps {1,2,4}, N=5 {1,2,4,8}, ...). Old/text
-        // units with no message count cannot be placed in the trailing hierarchy and are pushed
-        // away. The system-prompt CONTEXT base is never compacted. A text tip (no message count)
-        // falls back to keeping the N-1 longest exact prefixes (the pre-msg-meta behaviour).
-        const int N = params_base.slot_save_trailing;
-        const uint32_t oldest_allowed = N >= 2 ? (uint32_t) (1u << (N - 2)) : 0u;
-        std::unordered_set<std::string> to_delete;
-
-        // per-candidate keep/drop decision for the trailing-cache log: the N-behind offset, whether
-        // the snapshot survives, the keep-rule slot it fills (its own offset for {1,2}, the
-        // power-of-two anchor for a representative, 0 otherwise), and a one-line reason. Collected
-        // so the resulting cache state is inspectable at a glance (one candidate per line).
-        struct trail_decision {
-            uint32_t offset = 0;
-            uint32_t msg_count = 0;
-            uint32_t boundary = SLOT_BOUNDARY_GENERATED;
-            std::string path;
-            bool     kept = false;
-            uint32_t slot = 0;
-            const char * reason = "";
-        };
-        std::vector<trail_decision> decisions;
-
-        if (new_msg_count > 0) {
-            // trailing-offset keep: offsets {1, 2} (capped by the item limit) always survive; for
-            // each power-of-two anchor 4..oldest (oldest = 2^(N-2)) the largest offset past the
-            // previous anchor's pick survives, so a filler under a missing anchor is not dropped
-            // before it can reach a far anchor (a powers-only rule would lose that coverage).
-            // Everything else on the trail is compacted away. CONTEXT and non-placeable old/text
-            // units are handled out of band.
-            std::vector<std::pair<uint32_t, std::string>> trail; // (offset, path) past the {1,2} cap
-            std::map<std::string, const cand *> by_path;
-            for (const auto & c : candidates) {
-                by_path[c.path] = &c;
-            }
-            for (const auto & c : candidates) {
-                if (c.boundary == SLOT_BOUNDARY_CONTEXT) {
-                    continue; // system-prompt base: never compacted
-                }
-                // image-boundary pairing: a pre-image checkpoint's main is its turn's full cache
-                // (gb), which shares its message count. The current turn's checkpoint (same count
-                // as the new tip) is kept with the tip; an older one shares its gb's offset below
-                // and is kept or dropped with it — never removed on its own.
-                if (c.boundary == SLOT_BOUNDARY_IMAGE && c.msg_count == new_msg_count) {
-                    decisions.push_back({0, c.msg_count, c.boundary, c.path, true, 0, "image-boundary of the tip"});
-                    continue; // kept with its full cache (the new tip)
-                }
-                const bool placeable = c.msg_count > 0 && c.msg_count < new_msg_count;
-                if (!placeable) {
-                    to_delete.insert(c.path); // old/text unit: cannot be placed, pushed away
-                    decisions.push_back({0, c.msg_count, c.boundary, c.path, false, 0, "no message count (old/text unit)"});
-                    continue;
-                }
-                const uint32_t offset = new_msg_count - c.msg_count;
-                if (offset <= 2 && offset <= oldest_allowed) {
-                    decisions.push_back({offset, c.msg_count, c.boundary, c.path, true, offset, "keep offset"});
-                    continue; // {1, 2} within the item limit always survive
-                }
-                trail.push_back({offset, c.path});
-            }
-            std::sort(trail.begin(), trail.end()); // offset ascending
-            std::unordered_set<uint32_t> keep_offsets;
-            std::map<uint32_t, uint32_t> off_to_anchor; // representative offset -> the anchor slot it fills
-            uint32_t prev = 2;
-            for (uint32_t anchor = 4; anchor <= oldest_allowed; anchor <<= 1) {
-                uint32_t best = 0;
-                for (const auto & t : trail) {
-                    if (t.first > prev && t.first <= anchor) {
-                        best = t.first; // ascending scan: last in-range is the largest
-                    }
-                }
-                if (best != 0) {
-                    keep_offsets.insert(best);
-                    off_to_anchor[best] = anchor;
-                    prev = best;
-                }
-            }
-            for (const auto & t : trail) {
-                const cand & c = *by_path[t.second];
-                if (keep_offsets.count(t.first)) {
-                    decisions.push_back({t.first, c.msg_count, c.boundary, c.path, true, off_to_anchor[t.first], "anchor representative"});
-                } else {
-                    to_delete.insert(t.second);
-                    decisions.push_back({t.first, c.msg_count, c.boundary, c.path, false, 0, "not a keep offset"});
-                }
-            }
-        } else {
-            std::sort(candidates.begin(), candidates.end(),
-                      [](const cand & a, const cand & b) { return a.n_tokens > b.n_tokens; });
-            const int keep = std::max(0, N - 1);
-            int kept = 0;
-            for (const auto & c : candidates) {
-                if (c.boundary == SLOT_BOUNDARY_CONTEXT) {
-                    continue;
-                }
-                if (kept < keep) {
-                    ++kept;
-                    continue; // this candidate survives as a trailing item
-                }
-                to_delete.insert(c.path);
-            }
-        }
-
-        for (const auto & path : to_delete) {
-            std::error_code dec;
-            std::filesystem::remove(path, dec);
-            std::filesystem::remove(slot_meta_sidecar_path(path), dec);
-            std::filesystem::remove(slot_logits_sidecar_path(path), dec);
-        }
-        // remove now-stale index entries immediately so a concurrent restore does not try to use a
-        // compacted-away file (it would fail safely anyway, but avoiding the attempt is cleaner).
-        if (!to_delete.empty()) {
-            auto_index_drop_missing_locked();
-        }
-        // Clear trailing-cache state log (INFO, visible without verbose): the N-behind array showing
-        // which keep-rule slots hold a snapshot ([0]=tip, [1]/[2] the {1,2} offsets, [4]/[8]/... the
-        // power-of-two anchors - an anchor filled by a smaller-offset representative shows its real
-        // offset), then each kept/compacted candidate on its own line with its offset and reason.
-        if (new_msg_count > 0) {
-            std::vector<uint32_t> slots;
-            for (uint32_t s = 1; s <= 2 && s <= oldest_allowed; ++s) { slots.push_back(s); }
-            for (uint32_t a = 4; a <= oldest_allowed; a <<= 1) { slots.push_back(a); }
-            std::string array;
-            {
-                char tmp[40];
-                snprintf(tmp, sizeof tmp, "[0]=msg%u(tip)", new_msg_count);
-                array = tmp;
-            }
-            for (uint32_t s : slots) {
-                const trail_decision * d = nullptr;
-                for (const auto & dec : decisions) {
-                    if (dec.kept && dec.slot == s) { d = &dec; break; }
-                }
-                char tmp[80];
-                if (d == nullptr) {
-                    snprintf(tmp, sizeof tmp, " [%u]=None", s);
-                } else if (d->offset != s) {
-                    snprintf(tmp, sizeof tmp, " [%u]=msg%u(off%u)", s, d->msg_count, d->offset);
-                } else {
-                    snprintf(tmp, sizeof tmp, " [%u]=msg%u", s, d->msg_count);
-                }
-                array += tmp;
-            }
-            SRV_INF("auto cache: trailing tip msg=%u gb (trailing=%d, oldest=%u); N-behind%s\n",
-                    new_msg_count, N, oldest_allowed, array.c_str());
-            for (const auto & dec : decisions) {
-                const char * b = dec.boundary == SLOT_BOUNDARY_IMAGE ? "ib" : dec.boundary == SLOT_BOUNDARY_PROMPT ? "pb" : "gb";
-                const std::string fname = std::filesystem::path(dec.path).filename().string();
-                SRV_INF("auto cache:   %s [off %3u] msg=%-6u %s %s (%s)\n",
-                        dec.kept ? "keep" : "drop", dec.offset, dec.msg_count, b, fname.c_str(), dec.reason);
-            }
-            SRV_INF("auto cache: compacted %zu file(s)\n", to_delete.size());
-        }
-    }
-
-    // INFO log of the current trailing-cache state on EVERY request (not just saves): the tip's
-    // message count and the N-behind keep-rule slots (which offsets hold a snapshot). Computed
-    // from the index without running compaction, so a request that restores nothing still shows
-    // the cache state it will be matched against.
-    void auto_log_trailing_state(server_slot & slot, const char * why) {
-        if (!auto_cache_enabled() || params_base.slot_save_trailing < 1) {
-            return;
-        }
-        std::lock_guard<std::mutex> lk(auto_idx.mtx);
-        // Collect unique snapshots (deduplicated by path; a snapshot reaches several boundaries).
-        std::map<std::string, const auto_cache_entry *> uniq;
-        for (const auto & kv : auto_idx.by_boundary) {
-            for (const auto & e : kv.second) {
-                if (e.msg_count > 0 && e.boundary != SLOT_BOUNDARY_CONTEXT) {
-                    uniq.emplace(e.state_path, &e);
-                }
-            }
-        }
-        if (uniq.empty()) {
-            return;
-        }
-        // Tip = highest msg_count among indexed snapshots.
-        uint32_t tip = 0;
-        for (const auto & kv : uniq) {
-            tip = std::max(tip, kv.second->msg_count);
-        }
-        const int N = params_base.slot_save_trailing;
-        const uint32_t oldest_allowed = N >= 2 ? (uint32_t) (1u << (N - 2)) : 0u;
-        std::vector<uint32_t> slots_list;
-        for (uint32_t s = 1; s <= 2 && s <= oldest_allowed; ++s) { slots_list.push_back(s); }
-        for (uint32_t a = 4; a <= oldest_allowed; a <<= 1) { slots_list.push_back(a); }
-        std::string array;
-        {
-            char tmp[48];
-            snprintf(tmp, sizeof tmp, "[0]=msg%u(tip)", tip);
-            array = tmp;
-        }
-        for (uint32_t s : slots_list) {
-            // Find a snapshot at offset == s (tip_msg - snap_msg == s).
-            const auto_cache_entry * found = nullptr;
-            for (const auto & kv : uniq) {
-                if (tip - kv.second->msg_count == s) { found = kv.second; break; }
-            }
-            char tmp[64];
-            if (found == nullptr) {
-                snprintf(tmp, sizeof tmp, " [%u]=None", s);
-            } else {
-                snprintf(tmp, sizeof tmp, " [%u]=msg%u", s, found->msg_count);
-            }
-            array += tmp;
-        }
-        SLT_INF(slot, "auto cache: trailing state [%s]: tip msg=%u (trailing=%d, oldest=%u); N-behind%s; %zu indexed msg-snapshots\n",
-                why, tip, N, oldest_allowed, array.c_str(), uniq.size());
-    }
-
-    // AUTO-SAVE: persist a slot's KV before it is discarded, keyed by its token-prefix block hash.
-    // Text-only prompts publish v1 .meta sidecars byte-identical to the pre-media format; media
-    // prompts publish v2 sidecars carrying per-chunk identity records (the KV state file already
-    // holds the embeddings, so identity metadata is all the disk side needs).
-    // Skips redundant writes (an equal-or-longer snapshot already covers this prefix), writes the
-    // state + .logits + .meta as a 3-file unit (atomically, .meta LAST so a torn write is never
-    // indexed), enforces the bounded LRU, then reconciles the index. Invariant 1: first statement
-    // is the gate; invariant 5: only called on slot release/reassign, never during generation.
-    // SHARED atomic-publish tail, factored out of auto_save_slot_if_useful so the temp->fsync->
-    // rename (meta last) publish invariant, the capacity pre-flight and the per-boundary index
-    // insert live in ONE place. Persists KV cells [lo, hi) of slot.id's sequence as one disk unit
-    // named auto_state_filename(hash, hi):
-    //   - a ROOT snapshot when lo == 0 (v1 text / v2 media, `media` selecting which); either the
-    //     WHOLE prompt (hi == toks.size(), byte-identical to the pre-refactor save_file path) or a
-    //     PARTIAL [0, hi) root — the shared-context checkpoint — persisted via the range API;
-    //   - a v3 DELTA node when lo > 0 (lo == parent_hi): cells [lo, hi=N) parented on `parent_id`.
-    // `hash` is the chain hash that names the file and commits the prefix; the index is populated at
-    // boundaries bhs[0..kb] inclusive. Behaviour-preserving for the whole-save and delta callers.
-    void auto_publish_snapshot(server_slot & slot,
-                               llama_context * ctx,
-                               const llama_tokens & toks,
-                               int32_t lo,
-                               int32_t hi,
-                               uint64_t hash,
-                               const std::vector<uint64_t> & bhs,
-                               size_t kb,
-                               const model_fp & fp,
-                               const std::vector<server_media_record> & media = {},
-                               uint64_t parent_id = 0,
-                               bool allow_compact = true,
-                               uint32_t msg_count = 0,
-                               uint32_t boundary = SLOT_BOUNDARY_GENERATED,
-                               const char * why = "unknown") {
-        bool     is_node   = lo > 0;      // lo > 0 <=> a delta parented at parent_hi == lo
-        uint32_t parent_hi = (uint32_t) lo; // both cleared below if the U6 delta cell-count check fails
-        // the snapshot's own token prefix [0, hi): equals `toks` for a whole/delta save (hi == N),
-        // a strict prefix for a partial-root checkpoint. Avoid the copy in the common hi == N path.
-        const llama_tokens   snap_owned = ((size_t) hi == toks.size())
-                                          ? llama_tokens{}
-                                          : llama_tokens(toks.begin(), toks.begin() + hi);
-        const llama_tokens & snap_toks  = ((size_t) hi == toks.size()) ? toks : snap_owned;
-
-        // A snapshot worth saving MUST be saved - never skipped silently. On insufficient free
-        // space the save first evicts oldest auto-cache snapshots (LRU, tree-aware, pin-respect;
-        // disabled by --no-slot-save-auto-clean), then halts and retries until the operator frees
-        // disk space. Halting blocks the server loop on purpose: proceeding without saving is
-        // exactly the silent data loss this path exists to prevent. The only way to abandon the
-        // save is killing the process (a second Ctrl+C exits outright from the signal handler).
-        // Transient mid-write I/O failures retry the whole attempt for the same reason.
-        const size_t sz_state = llama_state_seq_get_size(ctx, slot.id);
-        const size_t sz_need  = sz_state + snap_toks.size() * sizeof(llama_token);
-
-        const std::string fname = auto_state_filename(hash, snap_toks.size());
-        // cross-process atomicity: the temp path MUST be unique per writer. The final
-        // name (fname) is deterministic (fp + chain hash + tok count), so two processes sharing one
-        // --slot-save-path would otherwise both stream a multi-GB state into the SAME "<fname>.tmp"
-        // and interleave -> a corrupt temp gets renamed over a good final file. We disambiguate the
-        // temp with pid + a per-process monotonic counter, so each writer owns its own complete temp
-        // and the deterministic-name rename is the ONLY shared, atomic step (idempotent: identical
-        // content). The sidecar temps derive from this same unique base so they are unique too.
-        // (nonce is atomic so it stays correct if save I/O is later threaded.)
-        static std::atomic<uint64_t> s_tmp_nonce{0};
-
-        // P0.1: a class that does not honour ranges must never publish a delta. (Correctness gate,
-        // not a transient failure: refuse without retry.)
-        if (is_node && delta_capable == delta_cap::no) {
-            return; // fail closed: this instance only writes whole roots
-        }
-
-        bool wait_warned = false;
-        for (;;) {
-            // capacity pre-flight (statvfs via std::filesystem::space): on btrfs an ENOSPC
-            // mid-write can flip the whole filesystem read-only, so never START a multi-GB
-            // write the filesystem cannot hold. Exact state size + the token array, with 10%
-            // slack covering the file header and the .logits/.meta sidecars.
-            for (;;) {
-                std::error_code sec;
-                const auto sinfo = std::filesystem::space(params_base.slot_save_path, sec);
-                if (!sec && sinfo.available >= sz_need + sz_need / 10) {
-                    break;
-                }
-                const size_t avail = sec ? 0 : (size_t) sinfo.available;
-                if (params_base.slot_save_auto_clean) {
-                    const uintmax_t freed = slot_save_evict_oldest(params_base.slot_save_path, fname);
-                    if (freed > 0) {
-                        SLT_WRN(slot, "auto-save: low disk space (need %zu bytes + 10%% slack, available %zu); "
-                                      "evicted %llu bytes of old snapshots, retrying\n",
-                                sz_need, avail, (unsigned long long) freed);
-                        continue;
-                    }
-                }
-                if (!wait_warned) {
-                    wait_warned = true;
-                    if (params_base.slot_save_auto_clean) {
-                        SLT_ERR(slot, "auto-save: insufficient free space (need %zu bytes + 10%% slack, available %zu%s) "
-                                      "and no evictable cache snapshots remain (all pinned or parents of live deltas); "
-                                      "halting until space is freed (retrying every 5 s; free disk space or press Ctrl+C twice to abandon the save)\n",
-                                sz_need, avail, sec ? " (space query failed)" : "");
-                    } else {
-                        SLT_ERR(slot, "auto-save: insufficient free space (need %zu bytes + 10%% slack, available %zu%s) "
-                                      "and --no-slot-save-auto-clean is set; "
-                                      "halting until space is freed (retrying every 5 s; free disk space or press Ctrl+C twice to abandon the save)\n",
-                                sz_need, avail, sec ? " (space query failed)" : "");
-                    }
-                } else {
-                    SLT_WRN(slot, "auto-save: still waiting for free space (need %zu bytes, available %zu)\n",
-                            sz_need, avail);
-                }
-                std::this_thread::sleep_for(std::chrono::seconds(5));
-            }
-            wait_warned = false; // re-arm for the next attempt
-
-            const uint64_t nonce = s_tmp_nonce.fetch_add(1, std::memory_order_relaxed);
-            const std::string tmp = fname + "." + std::to_string((long) getpid()) + "." +
-                                    std::to_string(nonce) + ".tmp";
-
-            // 1) write the state to the per-writer-unique temp path (atomic via rename below). NOTE:
-            //    llama_state_seq_save_file writes in place, so we write to the unique temp then rename - a
-            //    crash mid-write never leaves a corrupt state file the index would trust.
-            //    A DELTA node (lo > 0) writes only cells [lo, N) via the range save; a PARTIAL root
-            //    (checkpoint, hi < N) writes cells [0, hi) via the range save; the WHOLE root takes the
-            //    byte-identical save_file path.
-            size_t nwrite;
-            if (is_node) {
-                // U5 (mm-delta decision 1): the range save filters by POSITION, so the boundary is
-                // slot.prompt.tokens.pos_next(parent_hi) - the same function that assigned the cell
-                // positions (mtmd decode seeds on pos_next). For text pos_next == parent_hi (byte-identical
-                // delta); for media the two differ and pos_next is the correct boundary.
-                nwrite = llama_state_seq_save_file_range(ctx, tmp.c_str(), slot.id,
-                                                         slot.prompt.tokens.pos_next((llama_pos) lo), -1,
-                                                         snap_toks.data(), snap_toks.size());
-            } else if ((size_t) hi == toks.size()) {
-                nwrite = llama_state_seq_save_file(ctx, tmp.c_str(), slot.id, snap_toks.data(), snap_toks.size());
-            } else {
-                nwrite = llama_state_seq_save_file_range(ctx, tmp.c_str(), slot.id,
-                                                         0, (llama_pos) hi, snap_toks.data(), snap_toks.size());
-            }
-            if (nwrite == 0) {
-                std::error_code ec; std::filesystem::remove(tmp, ec);
-                SLT_WRN(slot, "%s", "auto-save: state write failed (disk full / I/O error); retrying\n");
-                std::this_thread::sleep_for(std::chrono::seconds(5));
-                continue;
-            }
-
-            // P0.1: resolve the probe on the FIRST delta write. Cost: one extra whole-sequence write,
-            // once per instance. If the range was ignored the two byte counts match (the "delta" is a
-            // whole save wearing a delta's .meta) and composing it would duplicate cells -> refuse, and
-            // never attempt a delta again on this instance.
-            if (is_node && delta_capable == delta_cap::unknown) {
-                const std::string probe = tmp + ".probe";
-                const size_t nwhole = llama_state_seq_save_file(ctx, probe.c_str(), slot.id,
-                                                                snap_toks.data(), snap_toks.size());
-                std::error_code pec; std::filesystem::remove(probe, pec);
-                if (nwhole == 0) {
-                    // could not probe (I/O failure writing the probe): do not guess - write this
-                    // prefix WHOLE instead (the same fallback the U6 cell-count check uses) and
-                    // leave delta_capable unknown so a later save retries the probe.
-                    SLT_WRN(slot, "%s", "auto-save: delta capability probe failed; falling back to a whole snapshot\n");
-                    std::error_code ec; std::filesystem::remove(tmp, ec);
-                    is_node   = false;
-                    parent_id = 0;
-                    parent_hi = 0;
-                    nwrite = llama_state_seq_save_file(ctx, tmp.c_str(), slot.id, snap_toks.data(), snap_toks.size());
-                    if (nwrite == 0) {
-                        std::filesystem::remove(tmp, ec);
-                        SLT_WRN(slot, "%s", "auto-save: state write failed (disk full / I/O error); retrying\n");
-                        std::this_thread::sleep_for(std::chrono::seconds(5));
-                        continue;
-                    }
-                } else {
-                    delta_capable = (nwrite < nwhole) ? delta_cap::yes : delta_cap::no;
-                    SRV_INF("auto disk cache: delta capability probed = %s (range %zu B vs whole %zu B)\n",
-                            delta_capable == delta_cap::yes ? "YES" : "NO (whole roots only)", nwrite, nwhole);
-                    if (delta_capable == delta_cap::no) {
-                        std::error_code ec; std::filesystem::remove(tmp, ec);
-                        return; // fail closed: this instance only writes whole roots
-                    }
-                }
-            }
-
-            // P0.4: refuse to publish a snapshot with NO memory payload. llama_kv_cache::state_write and
-            // state_read are SILENT NO-OPS when the cache is a shared view (`if (other) return;`,
-            // src/llama-kv-cache.cpp:2125-2127 / :2204-2206) - as on LLM_ARCH_GEMMA4_ASSISTANT, whose
-            // sub-caches both carry mem_other. llama_state_seq_save_file still returns nwrite > 0 (file
-            // header + token array), so the existing nwrite==0 gate passes, the .meta claims N tokens,
-            // and a later restore loads NOTHING while reporting success. Class-agnostic guard: a real
-            // snapshot must be substantially larger than its own header + token array. (The early return
-            // in the engine is CORRECT for a pure view sharing v_cells_impl - we refuse the empty
-            // SNAPSHOT, never the model.)
-            {
-                const size_t hdr_and_toks = 256 + snap_toks.size() * sizeof(llama_token);
-                if (nwrite <= hdr_and_toks) {
-                    SRV_WRN("auto disk cache: refusing to publish a snapshot with no memory payload "
-                            "(%zu B for %zu tokens) - the memory type serialised nothing\n",
-                            nwrite, snap_toks.size());
-                    std::error_code ec; std::filesystem::remove(tmp, ec);
-                    return;
-                }
-            }
-            // 1b) U6 (mm-delta decision 4): a range-save delta selects suffix cells by POSITION, so a
-            //     mid-chunk anomaly could leave the boundary value right yet silently drop/duplicate suffix
-            //     cells - and restore's byte-verify is NULL-blind. Peek the delta .bin's serialized cell
-            //     count (no multi-GB load) and require it to equal N - parent_hi. On any mismatch do NOT
-            //     persist a corrupt delta: discard and fall back to a WHOLE save of this exact prefix
-            //     (is_node cleared => the meta below is v1/v2 by `media`, byte-identical to a no-parent save).
-            if (is_node) {
-                uint32_t written_cells = 0;
-                const bool ok = delta_bin_cell_count(tmp, snap_toks.size(), written_cells) &&
-                                (size_t) written_cells == snap_toks.size() - parent_hi;
-                if (!ok) {
-                    SLT_WRN(slot, "auto-save: delta cell-count check failed (expected %zu, got %u); "
-                                  "falling back to a whole snapshot\n",
-                            snap_toks.size() - parent_hi, written_cells);
-                    std::error_code ec; std::filesystem::remove(tmp, ec);
-                    is_node   = false;
-                    parent_id = 0;
-                    parent_hi = 0;
-                    nwrite = llama_state_seq_save_file(ctx, tmp.c_str(), slot.id, snap_toks.data(), snap_toks.size());
-                    if (nwrite == 0) {
-                        std::filesystem::remove(tmp, ec);
-                        SLT_WRN(slot, "%s", "auto-save: state write failed (disk full / I/O error); retrying\n");
-                        std::this_thread::sleep_for(std::chrono::seconds(5));
-                        continue;
-                    }
-                }
-            }
-            // 2) regenerate logits sidecar on the temp path (FULL only, and only when the captured
-            //    distribution provably belongs to this exact state - the same stamp check SLOT_SAVE uses).
-            if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
-                slot.logits_last_n_tokens == (int32_t) snap_toks.size() && !slot.logits_last.empty()) {
-                const int nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-                slot_logits_write(tmp, slot.logits_last, nv, (uint32_t) snap_toks.size());
-            }
-            // 3) meta sidecar on the temp path. Written but renamed LAST. A whole/partial ROOT writes the
-            //    v1 meta (text-only, `media` empty => byte-identical) or the v2 meta (media identity
-            //    records). A DELTA (is_node) passes the FULL `media` records so slot_meta_write's
-            //    (is_node, media-empty) dispatch selects v3 for a text delta (byte-identical) and v4 for a
-            //    media delta; the meta stays WHOLE ([0,N) tokens + full tiling) while the .bin holds only
-            //    cells [lo, N), so restore's byte-verify is the exact v2 path and the .bin composes via NO_CLEAR.
-            const bool meta_ok = is_node
-                ? slot_meta_write(tmp, fp, snap_toks, hash, /*media=*/media, /*is_node=*/true,
-                                  parent_id, parent_hi, (uint32_t) snap_toks.size())
-                : slot_meta_write(tmp, fp, snap_toks, hash, media, /*is_node=*/false, /*parent_id=*/0,
-                                  /*range_lo=*/0, /*range_hi=*/0, msg_count, boundary);
-            if (!meta_ok) {
-                std::error_code ec;
-                std::filesystem::remove(tmp, ec);
-                std::filesystem::remove(slot_logits_sidecar_path(tmp), ec);
-                std::filesystem::remove(slot_meta_sidecar_path(tmp), ec);
-                SLT_WRN(slot, "%s", "auto-save: .meta sidecar write failed (disk full / I/O error); retrying\n");
-                std::this_thread::sleep_for(std::chrono::seconds(5));
-                continue;
-            }
-            // 4) atomic publish: rename state first, then sidecars to their final names. .meta is the
-            //    last to appear, so the startup scan (which keys on .meta) never sees a half-written unit.
-            std::error_code ec;
-            std::filesystem::rename(tmp, fname, ec);
-            if (ec) {
-                std::filesystem::remove(tmp, ec);
-                std::filesystem::remove(slot_logits_sidecar_path(tmp), ec);
-                std::filesystem::remove(slot_meta_sidecar_path(tmp), ec);
-                SLT_WRN(slot, "auto-save: publish rename failed (%s); retrying\n", ec.message().c_str());
-                std::this_thread::sleep_for(std::chrono::seconds(5));
-                continue;
-            }
-            std::filesystem::rename(slot_logits_sidecar_path(tmp), slot_logits_sidecar_path(fname), ec);
-            ec.clear();
-            std::filesystem::rename(slot_meta_sidecar_path(tmp), slot_meta_sidecar_path(fname), ec);
-            // the .meta is the scan key - a unit whose .meta never landed must NOT be
-            // published. If the meta rename failed, the .bin is already in place but unindexable, so we
-            // unlink the orphan .bin (and any leftover temps) and retry the whole save from scratch
-            // instead of returning with nothing persisted.
-            if (ec) {
-                std::error_code rec;
-                std::filesystem::remove(fname, rec);
-                std::filesystem::remove(slot_logits_sidecar_path(fname), rec);
-                std::filesystem::remove(slot_logits_sidecar_path(tmp), rec);
-                std::filesystem::remove(slot_meta_sidecar_path(tmp), rec);
-                SLT_WRN(slot, "auto-save: .meta publish rename failed (%s); retrying\n", ec.message().c_str());
-                std::this_thread::sleep_for(std::chrono::seconds(5));
-                continue;
-            }
-
-            break; // published
-        }
-
-        if (media.empty()) {
-            SLT_INF(slot, "auto-save: persisted %zu tokens to %s (reason: %s)\n",
-                    snap_toks.size(), fname.c_str(), why);
-        } else {
-            SLT_INF(slot, "auto-save: persisted %zu cells incl. %zu media chunks to %s (reason: %s)\n",
-                    snap_toks.size(), media.size(), fname.c_str(), why);
-        }
-
-        // Compact shorter exact-prefix whole snapshots (only when incremental is off). The new
-        // snapshot is safely on disk, so deleting older prefixes cannot lose data. Delta parents
-        // and manual saves are protected. Runs under the same lock as the index insert.
-        {
-            std::lock_guard<std::mutex> lk(auto_idx.mtx);
-            if (allow_compact && !is_node) {
-                auto_compact_after_save_locked(fname, snap_toks, media, msg_count);
-            }
-            auto_cache_entry e{ fname, (uint32_t) snap_toks.size(), fp, /*pinned=*/false, msg_count, boundary };
-            for (size_t i = 0; i <= kb && i < bhs.size(); ++i) {
-                auto_index_insert_locked(bhs[i], e);
-            }
-            auto_idx.indexed_files.insert(fname); // remember our own write so a refresh won't re-open it
-        }
-        // Eviction is opt-in and scoped to the auto cache. This hook already runs only under
-        // auto_cache_enabled(), but the gate is stated at the call site too so the invariant
-        // (a bounded, self-reaping store belongs to --slot-save-auto, never plain --slot-save-path)
-        // is local to every enforce_limits caller.
-        if (auto_cache_enabled() &&
-            (params_base.slot_save_max_count > 0 || params_base.slot_save_max_bytes > 0)) {
-            bool oversized = false;
-            slot_save_enforce_limits(params_base.slot_save_path,
-                                     params_base.slot_save_max_count,
-                                     params_base.slot_save_max_bytes,
-                                     fname, oversized);
-        }
-        // Reconcile index with what the LRU kept (ours or a peer's) AND adopt the post-write dir
-        // mtime as our scan baseline — both under ONE lock. Re-baselining here means OUR OWN
-        // save+evict does not make the next lookup think a PEER changed the dir (which would force a
-        // redundant full re-scan); a real peer write afterwards bumps the mtime again -> still
-        // detected. CALLER holds no lock here.
-        {
-            std::lock_guard<std::mutex> lk(auto_idx.mtx);
-            auto_index_drop_missing_locked();
-            std::error_code mec;
-            const auto dmt = std::filesystem::last_write_time(params_base.slot_save_path, mec);
-            if (!mec) {
-                auto_idx.dir_mtime = dmt;
-            }
-        }
-    }
-
-    // MID-PREFILL SHARED-CONTEXT BASE (Option A): persist the leading shared preamble [0, B_ctx) ONCE
-    // as a deduplicated WHOLE-state v1 ROOT, so N chats sharing that prefix each restore this base via
-    // the existing longest-prefix restore instead of re-prefilling it (and, with --slot-save-incremental,
-    // collapse their own save to a small [B_ctx, N) delta parented on it — the incremental parent-find
-    // discovers it for free). Called from update_slots() at the exact instant a COLD-prefilling slot has
-    // decoded EXACTLY cells [0, B_ctx) and NOTHING beyond (armed via slot.ctx_save_pos at prompt start,
-    // clamped there by the prefill loop). Because the resident sequence IS the true whole state at
-    // B_ctx, the whole-save (auto_publish_snapshot lo==0, hi==toks.size() -> llama_state_seq_save_file
-    // whole-root branch) serialises the correct recurrent/attention state — SOUND for dense, SWA AND
-    // recurrent/hybrid. This is why there is NO model-class gate here (the old idle-flush [0,B) sub-range
-    // checkpoint, taken with the slot sitting at N, mislabelled the state-after-N as a B-length prefix
-    // and had to be hard-gated to PART && n_swa == 0; the mid-prefill whole-save removes that unsoundness
-    // for every class). Every early return is a clean no-op (invariant 4). Remaining gates:
-    //   - TEXT-ONLY: media makes the block-hash array sparse (auto_block_hashes only emits at chunk-safe
-    //     boundaries), so bhs[B_ctx/block-1] would index the wrong prefix length. Arming already excludes
-    //     media requests; re-checked here for safety.
-    //   - LoRA-equal: the fingerprint captures the global LoRA set; refuse a base taken under a per-request
-    //     adapter override (invariant 3), same guard as the whole-prefix save path.
-    void auto_save_context_base(server_slot & slot) {
-        if (!auto_cache_enabled()) {
-            return; // off by default
-        }
-        if (slot.prompt.tokens.has_media()) {
-            return; // text-only keeps bhs dense so the positional hash lookup below is exact
-        }
-        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
-            return; // fp captures the global LoRA set (invariant 3)
-        }
-        // B_ctx = the armed target. The slot is resident at EXACTLY B_ctx here (clamped there and this
-        // batch decoded), so get_text_tokens() has length B_ctx and a whole-save serialises the whole
-        // state at B_ctx. The two equalities below are guaranteed by the arm gates + clamp; re-checked
-        // defensively so a spurious call can only no-op, never write a mislabelled prefix.
-        const int32_t B_ctx = slot.ctx_save_pos;
-        if (B_ctx <= 0) {
-            return;
-        }
-        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
-        if ((int32_t) toks.size() != B_ctx) {
-            return; // defensive: the hook must fire with the slot resident at exactly B_ctx
-        }
-        const int B = params_base.slot_save_block;
-        if (B <= 0 || (B_ctx % B) != 0) {
-            return; // defensive: B_ctx is block-aligned by construction (arm uses boundary - boundary % B)
-        }
-        // dense (text) block-hash chain over [0, B_ctx); the boundary hash names the base.
-        const auto bhs = auto_block_hashes(toks, {}, B, cur_fp.fp_model, cur_fp.fp_mmproj);
-        const size_t kb = (size_t) (B_ctx / B) - 1;                  // bhs dense (text) => positional index OK
-        if (kb >= bhs.size()) {
-            return;                                                  // defensive: never index past the chain
-        }
-        const uint64_t ckpt_hash = bhs[kb];                         // NO re-hash: the boundary hash is in bhs
-        // EXACT-LENGTH redundant-write dedup (not equal-or-longer): the 2nd..Nth chat sharing this
-        // [0, B_ctx) preamble finds the base already published at this boundary and writes nothing.
-        {
-            std::lock_guard<std::mutex> lk(auto_idx.mtx);
-            if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) B_ctx)) {
-                return;
-            }
-        }
-        // Write cells [0, B_ctx) as a WHOLE-state v1 ROOT: lo == 0 and hi == B_ctx == toks.size() so
-        // auto_publish_snapshot takes the llama_state_seq_save_file (whole-root) branch — NOT the range
-        // branch — which serialises the true whole recurrent/attention state at B_ctx (text-only =>
-        // media empty, parent_id 0). Same capacity pre-flight, pid+nonce temp, three-file temp->rename
-        // (meta last) publish + per-boundary index insert as every other save.
-        auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/B_ctx,
-                              ckpt_hash, bhs, /*kb=*/kb, cur_fp,
-                              /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,
-                              /*msg_count=*/0, /*boundary=*/SLOT_BOUNDARY_CONTEXT,
-                              /*why=*/ "context-base");
-    }
-
-    // Compute the trailing-chain reconstruction boundaries for a multi-message prefill (a large
-    // continued chat submitted in one request). When the whole history is prefilled in one shot the
-    // turn-by-turn trailing snapshots were never persisted, so the chain is rebuilt here: a save point
-    // is armed at each keep-rule offset (powers of two 2,4,8... up to 2^(N-2); behind-1 is the full
-    // prompt and is saved at DONE_PROMPT by auto_save_prompt_boundary, so only k >= 2 get mid-prefill
-    // points). msg_count == the rendered message count is required for the position mapping
-    // (spans[num_messages + 1 - k].pos is the prompt-of-(num_messages + 1 - k)-messages boundary); a
-    // mismatch skips the reconstruction rather than misplace boundaries. Points are block-aligned down,
-    // sorted ascending, and dedup happens per-point at the save hook (exact-prefix check).
-    // The rendered message count (the template's message boundaries) is the authoritative count
-    // for the trailing cache's msg_count offsets. The raw request message count and the span count
-    // can disagree in both directions: the spans may include one priming span (the template's
-    // generation prompt), so spans.size() can be raw + 1; or the raw count can exceed the spans
-    // (the template merges tool-call messages or omits the continuation-target span). The count
-    // that maps cleanly onto the spans is the smaller of the two; use it, falling back to the raw
-    // count when no spans were parsed.
-    static int32_t eff_msg_count(const server_task & task) {
-        const auto & spans = task.params.message_spans.spans;
-        const int32_t raw = task.params.msg_count;
-        if (spans.empty()) {
-            return raw;
-        }
-        return std::min(raw, (int32_t) spans.size());
-    }
-
-    std::vector<server_slot::trailing_save_point> compute_trailing_save_points(server_slot & slot, int32_t n_past) {
-        std::vector<server_slot::trailing_save_point> out;
-        if (!auto_cache_enabled() || params_base.slot_save_trailing < 1 || params_base.slot_save_incremental) {
-            return out;
-        }
-        if (!slot.task || !slot.task->need_sampling() || slot.task->params.msg_count <= 0) {
-            return out;
-        }
-        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
-            return out;
-        }
-        if (slot.prompt.tokens.has_media()) {
-            return out; // text-only: media makes the block-hash chain sparse; media prompts keep behind-1 via the prompt-boundary save
-        }
-        const auto & spans = slot.task->params.message_spans.spans;
-        const int32_t num_messages = (int32_t) spans.size();
-        if (num_messages == 0) {
-            return out; // no message boundaries -> cannot map msg_counts to positions
-        }
-        // Use the rendered count, not the raw request count (see eff_msg_count). This is the count
-        // that maps cleanly onto the spans: it excludes a trailing priming span when one exists and
-        // uses the rendered span count when the raw count over-counts merged messages, so the
-        // boundary mapping below never indexes past the spans and the skip never fires spuriously.
-        const int32_t msg_count = eff_msg_count(*slot.task);
-        const int32_t prompt_end = slot.task->n_tokens();
-        const int N = params_base.slot_save_trailing;
-        const uint32_t oldest = N >= 2 ? (1u << (N - 2)) : 0u;
-        const int B = params_base.slot_save_block;
-        const int32_t floor_len = std::max(B, params_base.slot_save_min_tokens);
-        for (uint32_t k = 2; k <= oldest; k <<= 1) {
-            // behind-k state = the prompt of (msg_count + 1 - k) messages; its boundary is the start
-            // of the next message (0-indexed span msg_count - k + 1).
-            const int32_t msg_idx = msg_count - (int32_t) k + 1;
-            if (msg_idx < 1 || msg_idx >= num_messages) {
-                continue; // offset reaches past the first message or past the rendered spans
-            }
-            int32_t pos = spans[msg_idx].pos;
-            pos -= B > 0 ? pos % B : 0; // block-align down
-            if (pos < floor_len || pos <= n_past || pos >= prompt_end) {
-                continue;
-            }
-            out.push_back({pos, (uint32_t) msg_idx});
-        }
-        std::sort(out.begin(), out.end(), [](const auto & a, const auto & b) { return a.pos < b.pos; });
-        for (const auto & pt : out) {
-            SLT_INF(slot, "trailing reconstruction: candidate point msg_count=%u pos=%d (n_past=%d prompt_end=%d oldest=%u)\n",
-                    pt.msg_count, pt.pos, n_past, prompt_end, oldest);
-        }
-        return out;
-    }
-
-    // Fire one armed trailing-reconstruction save point (slot.trailing_saves.front()) at the instant a
-    // cold-prefilling slot is resident at exactly point.pos (clamped there, this batch decoded). The
-    // resident sequence IS the true whole state at point.pos, so the whole-save is sound for dense, SWA
-    // and recurrent/hybrid - the same argument as the mid-prefill base save. Text-only, block-aligned,
-    // exact-prefix dedup; the point is popped on fire and on every definitive-skip path.
-    void auto_save_trailing_point(server_slot & slot) {
-        if (!auto_cache_enabled() || params_base.slot_save_incremental) {
-            slot.trailing_saves.clear();
-            return;
-        }
-        if (slot.trailing_saves.empty()) {
-            return;
-        }
-        if (slot.prompt.tokens.has_media() || !are_lora_equal(slot.lora, params_base.lora_adapters)) {
-            slot.trailing_saves.clear();
-            return;
-        }
-        const auto point = slot.trailing_saves.front();
-        const int32_t pos = point.pos;
-        if (!slot.task || pos <= 0 || pos >= slot.task->n_tokens()) {
-            slot.trailing_saves.erase(slot.trailing_saves.begin());
-            return;
-        }
-        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
-        if ((int32_t) toks.size() != pos) {
-            return; // defensive: the hook must fire with the slot resident at exactly pos
-        }
-        const int B = params_base.slot_save_block;
-        if (B <= 0 || (pos % B) != 0) {
-            slot.trailing_saves.erase(slot.trailing_saves.begin());
-            return;
-        }
-        const auto bhs = auto_block_hashes(toks, {}, B, cur_fp.fp_model, cur_fp.fp_mmproj);
-        const size_t kb = (size_t) (pos / B) - 1;
-        if (kb >= bhs.size()) {
-            slot.trailing_saves.erase(slot.trailing_saves.begin());
-            return;
-        }
-        const uint64_t ckpt_hash = bhs[kb];
-        {
-            std::lock_guard<std::mutex> lk(auto_idx.mtx);
-            if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) pos)) {
-                slot.trailing_saves.erase(slot.trailing_saves.begin());
-                return; // dedup: an exact-prefix snapshot already covers this boundary
-            }
-        }
-        SLT_INF(slot, "trailing reconstruction: save msg_count=%u pos=%d\n", point.msg_count, pos);
-        auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/pos,
-                              ckpt_hash, bhs, /*kb=*/kb, cur_fp,
-                              /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,
-                              /*msg_count=*/point.msg_count, /*boundary=*/SLOT_BOUNDARY_PROMPT,
-                              /*why=*/ "trailing-point");
-        slot.trailing_saves.erase(slot.trailing_saves.begin());
-    }
-
-    // FIRST-IMAGE-BOUNDARY whole-save (--slot-save-image-boundary): persist the pre-image text prefix
-    // [0, media_save_pos) at the instant a cold-prefilling media slot is resident at exactly
-    // media_save_pos (clamped there, this batch decoded, strictly before the first media chunk). The
-    // resident sequence IS the true whole state at the boundary, so the whole-save is sound for dense,
-    // SWA AND recurrent/hybrid - the same argument as the mid-prefill base save above. The prefix is
-    // text-only, so the dense block-hash positional index applies (as in auto_save_context_base). A
-    // resend carrying a DIFFERENT image restores this shared pre-image prefix on a whole-prefix-only
-    // model, which forbids rewinding the longer prompt-boundary tip to it.
-    void auto_save_media_boundary(server_slot & slot) {
-        if (!auto_cache_enabled()) {
-            return; // off by default
-        }
-        if (params_base.slot_save_incremental) {
-            return; // delta cache is incompatible: a whole pre-image root cannot join a delta chain
-        }
-        if (!params_base.slot_save_image_boundary) {
-            return; // standalone option disabled
-        }
-        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
-            return; // fp captures the global LoRA set (invariant 3)
-        }
-        // slot is resident at EXACTLY media_save_pos (clamped there and this batch decoded), strictly
-        // before the first media chunk: prompt.tokens is the pre-image TEXT prefix (no media yet).
-        const int32_t B_img = slot.media_save_pos;
-        if (B_img <= 0) {
-            return;
-        }
-        if (slot.prompt.tokens.has_media()) {
-            return; // defensive: the pre-image prefix must be text-only
-        }
-        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
-        if ((int32_t) toks.size() != B_img) {
-            return; // defensive: the hook must fire with the slot resident at exactly B_img
-        }
-        const int B = params_base.slot_save_block;
-        if (B <= 0 || (B_img % B) != 0) {
-            return; // defensive: B_img is block-aligned by construction
-        }
-        // dense (text) block-hash chain over [0, B_img); the boundary hash names the checkpoint.
-        const auto bhs = auto_block_hashes(toks, {}, B, cur_fp.fp_model, cur_fp.fp_mmproj);
-        const size_t kb = (size_t) (B_img / B) - 1;                  // bhs dense (text) => positional index OK
-        if (kb >= bhs.size()) {
-            return;                                                  // defensive: never index past the chain
-        }
-        const uint64_t ckpt_hash = bhs[kb];                         // NO re-hash: the boundary hash is in bhs
-        // EXACT-LENGTH redundant-write dedup: a same-prefix resend finds the checkpoint already published.
-        {
-            std::lock_guard<std::mutex> lk(auto_idx.mtx);
-            if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) B_img)) {
-                return;
-            }
-        }
-        // Write cells [0, B_img) as a WHOLE-state v1 ROOT: lo == 0 and hi == B_img == toks.size() so
-        // auto_publish_snapshot takes the whole-root branch (text-only prefix => media empty, parent_id 0).
-        // The message count matches its turn's full cache (gb = prompt + reply), so the trailing
-        // compaction keeps or drops this pre-image checkpoint in lock-step with that full cache.
-        const uint32_t msg_count = slot.task ? (uint32_t) slot.task->params.msg_count + 1 : 0;
-        auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/B_img,
-                              ckpt_hash, bhs, /*kb=*/kb, cur_fp,
-                              /*media=*/{}, /*parent_id=*/0, /*allow_compact=*/false,
-                              msg_count, SLOT_BOUNDARY_IMAGE,
-                              /*why=*/ "image-boundary");
-    }
-
-    // PROMPT-BOUNDARY whole-save ("1 message behind"): persist the whole prompt state at the instant a
-    // cold-prefilling slot has decoded EXACTLY the full prompt and nothing beyond (slot DONE_PROMPT, KV
-    // decoded, before the first generated token). The resident sequence IS the true whole state at the
-    // prompt boundary, so the whole-save (hi == toks.size() -> llama_state_seq_save_file whole-root
-    // branch) is SOUND for dense, SWA AND recurrent/hybrid - the same argument as the mid-prefill base
-    // save above. This is the snapshot a byte-identical resend of the same prompt restores on a
-    // whole-prefix-only class (SWA/FULL/RS/recurrent), which forbids rewinding a longer release tip; a
-    // PART (dense) model can already rewind that tip, so the base is redundant there and skipped.
-    void auto_save_prompt_boundary(server_slot & slot) {
-        if (!auto_cache_enabled()) {
-            return; // off by default
-        }
-        if (params_base.slot_save_incremental) {
-            return; // delta cache is incompatible: a whole prompt root cannot join a delta chain
-        }
-        // Under trailing compaction this save IS the offset-1 (1-behind) trail item - the full prompt
-        // a regenerate of the latest message restores on a whole-prefix-only model - so it must still
-        // fire (the keep rule retains offset 1). Without it the trailing chain has a gap at offset 1:
-        // the release tip is offset 0 and earlier tips sit at offsets >= 2, leaving nothing at the
-        // prompt boundary a regenerate needs.
-        if (!params_base.slot_save_prompt_boundary) {
-            return; // standalone option disabled
-        }
-        if (!restore_is_whole_prefix_only()) {
-            return; // PART (dense) can rewind the longer release snapshot; this base is redundant there
-        }
-        if (!slot.task || !slot.task->need_sampling()) {
-            return; // generative tasks only (COMPLETION/INFILL)
-        }
-        // Under trailing, the behind-1 exact-prompt snapshot is only worth its file for the
-        // trailing-chain reconstruction: a COLD MULTI-MESSAGE prefill (a large continued chat with no
-        // trailing item to restore from). A warm turn restores a trailing item that already covers the
-        // regenerate case, and a single-message (turn-1) prompt's regenerate is a corner case. Gate to
-        // cold multi-message prefills so the turn-by-turn chain is unchanged.
-        if (params_base.slot_save_trailing >= 1 &&
-            (slot.n_past_at_launch > 0 || slot.task->params.msg_count <= 1)) {
-            return; // not the reconstruction: warm turn, or a single-message prompt
-        }
-        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
-            return; // fp captures the global LoRA set (invariant 3)
-        }
-        // slot is DONE_PROMPT: prompt.tokens holds EXACTLY the full prompt (n_decoded == 0), KV decoded.
-        const bool prompt_has_media = slot.prompt.tokens.has_media();
-        std::vector<server_media_record> media;
-        if (prompt_has_media) {
-            try {
-                media = slot.prompt.tokens.extract_media_records();
-            } catch (const std::exception & e) {
-                SLT_WRN(slot, "prompt-boundary save: skipped, %s\n", e.what());
-                return;
-            }
-        }
-        const llama_tokens toks = prompt_has_media ? slot.prompt.tokens.get_cell_tokens()
-                                                   : slot.prompt.tokens.get_text_tokens();
-        const int32_t n_prompt = (int32_t) toks.size();
-        const int B = params_base.slot_save_block;
-        const int save_floor = std::max(B, params_base.slot_save_min_tokens);
-        if (B <= 0 || n_prompt < save_floor) {
-            return; // below the floor: not worth a multi-GB write
-        }
-        // media-aware chain over the whole prompt; full_hash names the snapshot (chain hash at n_prompt).
-        uint64_t full_hash = 0;
-        const auto bhs = auto_block_hashes(toks, media, B, cur_fp.fp_model, cur_fp.fp_mmproj, &full_hash);
-        if (bhs.empty()) {
-            return;
-        }
-        // redundant-write dedup: a snapshot covering this exact prompt already published at its deepest
-        // boundary (a same-prompt re-prefill, e.g. a regenerate, writes nothing the second time).
-        {
-            std::lock_guard<std::mutex> lk(auto_idx.mtx);
-            if (auto_index_has_exact_locked(bhs.back(), (uint32_t) n_prompt)) {
-                return;
-            }
-        }
-        // whole-save the prompt state (hi == toks.size() -> whole-root branch), indexed at every prompt
-        // boundary so a byte-identical resend's longest-prefix lookup finds it at the deepest one. The
-        // message count is the rendered input messages (no generated reply yet); text completion leaves
-        // it 0 so the byte-frozen v1-v4 layout holds.
-        const uint32_t msg_count = (uint32_t) eff_msg_count(*slot.task);
-        // allow_compact stays off: the trailing compaction must run after the release tip (gb) with
-        // the tip's message count as the offset reference; running it here would take the pb's count
-        // and shift every older snapshot's offset by one, mis-placing the chain.
-        auto_publish_snapshot(slot, ctx_tgt, toks, /*lo=*/0, /*hi=*/n_prompt,
-                              full_hash, bhs, /*kb=*/ bhs.size() - 1, cur_fp,
-                              /*media=*/ media, /*parent_id=*/0, /*allow_compact=*/ false,
-                              msg_count, SLOT_BOUNDARY_PROMPT,
-                              /*why=*/ "prompt-boundary");
-    }
-
-    // `why` names the save trigger (idle flush, slot reassign, RAM eviction, shutdown, ...)
-    // so every persisted snapshot is attributable to its cause in the INFO log line.
-    void auto_save_slot_if_useful(server_slot & slot, const char * why) {
-        if (!auto_cache_enabled()) {
-            return; // off by default
-        }
-        // exclusions reuse the existing guards. NOTE: an idle slot has already been reset(), so
-        // `slot.task` is null here — the just-finished task survives as `slot.task_prev`. Use it for
-        // the generative check (COMPLETION/INFILL only).
-        const auto & wtask = slot.task ? slot.task : slot.task_prev;
-        if (!wtask || !wtask->need_sampling()) {
-            return;
-        }
-        // The fingerprint captures the GLOBAL LoRA set; refuse to persist a snapshot taken under a
-        // per-request adapter override that differs from it (invariant 3). (Conservative: a future version
-        // could fold the slot's adapters into the snapshot fingerprint instead.)
-        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
-            return;
-        }
-        // media branch, gated on the PER-REQUEST has_media() (not the server-wide has_mtmd/mctx)
-        // so an --mmproj server still persists its text-only turns as byte-identical v1 units.
-        // A media prompt saves on exactly the same terms as a text one — including a
-        // prompt+generation snapshot on a FULL-seq-rm model. A later conversation turn re-renders
-        // the assistant history to byte-identical tokens (qwencode_prefix_stability, verified) and
-        // so extends the WHOLE snapshot, which is the FULL restore condition — the same way a
-        // text turn does. (An earlier gate refused such media snapshots on the belief they were
-        // unrestorable; that was wrong and silently denied multi-turn image conversations any disk
-        // cache, so it is gone: media is aligned with text.)
-        const bool prompt_has_media = slot.prompt.tokens.has_media();
-        std::vector<server_media_record> media;
-        if (prompt_has_media) {
-            try {
-                media = slot.prompt.tokens.extract_media_records();
-            } catch (const std::exception & e) {
-                // identity-less chunk (e.g. a placeholder bitmap): it can never be re-verified
-                // against a future request, so the snapshot must not be persisted (invariant 4)
-                SLT_WRN(slot, "auto-save: skipped, %s\n", e.what());
-                return;
-            }
-        }
-        // Text prompts: get_text_tokens() (not get_tokens()) — media-safe accessor that never
-        // trips the get_tokens() GGML_ASSERT(!has_mtmd) under mmproj. For a no-media prompt it
-        // equals the full token-id prefix, so the persisted token stream and the block-hash key
-        // are byte-identical to what a text-only server would write.
-        // Media prompts: get_cell_tokens() — the cell-aligned list (media cells
-        // LLAMA_TOKEN_NULL) whose length equals the KV cell count llama_state_seq_save_file
-        // persists; `media` tiles its NULL cells exactly.
-        llama_tokens toks = prompt_has_media ? slot.prompt.tokens.get_cell_tokens()
-                                             : slot.prompt.tokens.get_text_tokens();
-        // Truncate to the resident KV length before saving. prompt.tokens runs one token past the
-        // real state: the last sampled token is appended to prompt.tokens for the next decode batch
-        // but is NOT decoded into the KV once generation stops (EOS, cancel, or a stop limit), so it
-        // is a stale suffix the in-memory cache never holds - and it is whatever was sampled last,
-        // not necessarily an EOG. Saving it makes the snapshot one token longer than the real state
-        // and diverges from the request at its last token, so the restore rejects the whole snapshot
-        // and the cache is lost (the in-memory cache, at kv_len tokens, stays usable). Truncate to
-        // the resident KV length so the saved stream is exactly the state the in-memory cache holds.
-        const llama_pos kv_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-        const size_t kv_len = kv_pos_max >= 0 ? (size_t) kv_pos_max + 1 : 0;
-        if (kv_len > 0 && toks.size() > kv_len) {
-            toks.resize(kv_len);
-        }
-        SRV_INF("auto-save [%s]: kv_pos_max=%d kv_len=%zu toks.size()=%zu (truncated=%s)\n", why, (int) kv_pos_max, kv_len, toks.size(), toks.size() == kv_len ? "yes" : "no");
-        if (!media.empty()) {
-            // chunk-completeness tripwire: process_mtmd_chunk() only ever appends whole chunks
-            // to prompt.tokens (and keep_first() refuses mid-chunk cuts), so a prompt cannot
-            // end inside a media chunk. The records must tile the cell list they are stored
-            // with — slot_meta_read rejects the unit otherwise.
-            GGML_ASSERT((size_t) media.back().start_idx + media.back().n_tokens <= toks.size());
-        }
-        // effective floor = max(block, min-tokens): a snapshot must cover >= 1 block AND clear the
-        // configured minimum-size threshold. A trivially small prefix saves little prefill against
-        // the state-file write + later restore, so it is skipped. Applies to text and media alike.
-        const int save_floor = std::max(params_base.slot_save_block, params_base.slot_save_min_tokens);
-        if ((int) toks.size() < save_floor) {
-            return; // below the floor: not worth a multi-GB write
-        }
-        // media-aware chain: text cells contribute their token ids (bit-identical to the
-        // pre-media chain for a text-only prompt), media cells their record identity; only
-        // chunk-safe block boundaries are emitted, so a media prompt with no safe boundary
-        // yields an empty chain and is skipped below.
-        const auto bhs = auto_block_hashes(toks, media, params_base.slot_save_block,
-                                           cur_fp.fp_model, cur_fp.fp_mmproj);
-        if (bhs.empty()) {
-            return;
-        }
-        // NOTE: the shared-context preamble base is NO LONGER written here at idle-flush. It is now
-        // whole-saved MID-PREFILL (Option A: auto_save_context_base, fired from update_slots when a cold
-        // slot is resident at exactly the block-aligned first-user boundary B_ctx), which is sound for
-        // dense, SWA AND recurrent/hybrid. The old idle-flush [0,B_ctx) sub-range checkpoint — unsound
-        // for FULL/RS and SWA and therefore a no-op on the production qwen3.6 (hybrid) — is gone.
-        const uint64_t full_hash = bhs.back(); // commits the whole whole-block prefix
-        {
-            std::lock_guard<std::mutex> lk(auto_idx.mtx);
-            auto it = auto_idx.by_boundary.find(full_hash);
-            if (it != auto_idx.by_boundary.end()) {
-                for (const auto_cache_entry & c : it->second) {
-                    // Whole-prefix classes (FULL, RS, SWA): only an EXACT-length snapshot substitutes,
-                    // a longer one can never be rewound to this prefix and a shorter one is a different
-                    // resume point, otherwise this save would be suppressed by a snapshot the model can
-                    // never restore. PART with n_swa_mem == 0: an equal-or-longer snapshot already
-                    // covers this prefix because it can rewind to it.
-                    // COST, on the record: moving RS from the >= arm to the == arm makes it WRITE the
-                    // saves a longer sibling used to suppress. A snapshot is indexed at every boundary
-                    // it reaches, so the sibling is any already-saved prompt that agrees with this one
-                    // up to its deepest whole block and runs past it - in practice a branch, a
-                    // regenerate, or a second conversation whose first turns are shorter than an
-                    // existing release snapshot sharing the same preamble. Each such save is a delta
-                    // when --slot-save-incremental finds a strict-prefix parent (normally the
-                    // mid-prefill [0, B_ctx) base) and a whole multi-GB write when it does not.
-                    // slot_save_enforce_limits enumerates the whole --slot-save-path directory and
-                    // evicts by mtime with no fingerprint scoping, so in a SHARED store these writes
-                    // do compete with other models' units. The trade is taken deliberately: the
-                    // suppressed save is the ONLY snapshot an RS model could ever restore at this
-                    // prefix, so suppressing it buys the capacity by guaranteeing zero reuse, which is
-                    // the production miss this branch exists to fix. Give a shared store enough
-                    // --slot-save-max-mb headroom for both identities, or point each model at its own
-                    // directory.
-                    // A snapshot from a different context rung (fp_n_ctx differs) is not a
-                    // substitute for THIS peer's own unit: the current config must publish its
-                    // own so an exact-config peer can restore it. Only a same-rung snapshot
-                    // suppresses the save (same-config re-use stays deterministic and idempotent).
-                    if (c.fp.fp_n_ctx == cur_fp.fp_n_ctx &&
-                        (restore_is_whole_prefix_only() ? (c.n_tokens == toks.size()) : (c.n_tokens >= toks.size()))) {
-                        slot.last_disk_save_time = ggml_time_us();
-                        return; // a usable snapshot for this exact prefix already exists
-                    }
-                }
-            }
-        }
-
-        // INCREMENTAL SAVE: when --slot-save-incremental, write only the KV cells added since the
-        // deepest already-saved snapshot on this branch (a v3 text / v4 media delta node) instead of
-        // re-D2H'ing and re-writing the whole prefix. Find the deepest candidate whose persisted cells
-        // are a STRICT prefix of this prompt under the same fingerprint; the delta .bin then holds
-        // cells [parent_hi, N). The parent-find scans the FULL per-boundary candidate vectors (SIZE_MAX,
-        // not the RESTORE 4-cap): the real parent is the SHORTEST snapshot at the deepest SHARED
-        // boundary (e.g. a pinned base whose bucket also holds N longer divergent siblings), so a 4-cap
-        // hides it and forces a whole (~1.77GB) save instead of a small delta. auto_index_lookup orders
-        // candidates deepest-boundary-first / longest-first, so the FIRST strict-prefix match is the
-        // deepest parent. Flag off (or no parent found) => the EXACT whole-save path below (byte-
-        // identical). Everything after this (nonce temp, logits sidecar, temp+rename publish, index
-        // insert, LRU) is SHARED between both modes.
-        //
-        // TEXT AND MEDIA UNIFY here (decision 1/3): a media prompt now takes exactly the same parent-
-        // find as a text one — the cell-token byte compare, the per-record parent verify and the
-        // media-aware parent hash all reduce to the pre-media text behaviour when `media` is empty. A
-        // text prompt therefore emits a byte-identical v3 delta; a media prompt emits a v4 delta. The
-        // parent may itself be text (v1) OR media (v2/v4): a text base can parent a media delta (an
-        // image added in the new turn) and vice-versa — the media-aware hash keys the exact parent
-        // file for either kind (decision 6).
-        bool     have_parent = false;
-        uint64_t parent_id   = 0;
-        uint32_t parent_hi   = 0;
-        if (params_base.slot_save_incremental) {
-            // `toks`/`media` are this prompt's cell tokens + records; look up against the live prompt.
-            for (const auto_cache_entry & cand : auto_index_lookup(slot.prompt.tokens, /*max_attempts=*/SIZE_MAX)) {
-                model_fp     disk_fp;
-                llama_tokens disk_toks;
-                std::vector<server_media_record> disk_media;
-                if (!slot_meta_read(cand.state_path, cur_fp.fp_mmproj, disk_fp, disk_toks, disk_media)) {
-                    continue; // unreadable meta -> not a usable parent (invariant 4)
-                }
-                // EXACT on purpose - do NOT switch this to restore_compatible(). This is the
-                // incremental-save parent-find. Relaxing it would let an instance parent its
-                // delta on a snapshot taken at a DIFFERENT n_ctx, coupling the chains of two
-                // rungs: the link is unresolvable by name (identity_hash still folds fp_n_ctx,
-                // so rungs keep disjoint filenames) and the delta becomes permanent dead
-                // weight. Chains stay rung-local; that costs nothing and removes the class.
-                if (!(disk_fp == cur_fp)) {
-                    continue; // invariant 3
-                }
-                // STRICT prefix of the CELL tokens (media cells LLAMA_TOKEN_NULL on both sides):
-                // disk_toks == toks[0:disk_toks.size()] AND disk_toks.size() < toks.size() (a delta
-                // must add at least one cell; an equal/longer snapshot is not a parent here). A media
-                // parent's NULL cells never equal a text prompt's real tokens, so a text prompt can
-                // never pick a media parent — the text path is unchanged.
-                if (disk_toks.size() >= toks.size() ||
-                    !std::equal(disk_toks.begin(), disk_toks.end(), toks.begin())) {
-                    continue;
-                }
-                const size_t parent_hi_sz = disk_toks.size();
-                // the delta .bin covers cells [parent_hi, N); the boundary may not split a media chunk
-                // (a chunk's cells + M-RoPE positions must all live in one .bin), so refuse a candidate
-                // whose end cuts one. Always true on the text path (no media chunks in `media`).
-                if (!boundary_is_chunk_safe(toks, media, parent_hi_sz)) {
-                    continue;
-                }
-                // per-record parent verify over the shared prefix [0, parent_hi): every candidate
-                // record starting inside the parent must equal THIS prompt's record at that exact start
-                // index (id, shape, type). Media cells are NULL==NULL so the byte compare above is
-                // identity-blind; this restores the byte backstop a text delta gets for free — without
-                // it a ~2^-64 filename-hash collision between same-text/different-image prefixes could
-                // compose the WRONG parent KV. Reuses the restore-path match block; a no-op for a text
-                // delta (disk_media empty) (decision 5).
-                bool records_ok = true;
-                for (const auto & rec : disk_media) {
-                    if ((size_t) rec.start_idx >= parent_hi_sz) {
-                        break; // this and all later records start outside the shared prefix
-                    }
-                    const auto it = std::lower_bound(media.begin(), media.end(), rec.start_idx,
-                        [](const server_media_record & r, uint32_t s) { return r.start_idx < s; });
-                    const bool match = it != media.end()             &&
-                                       it->start_idx == rec.start_idx &&
-                                       it->id        == rec.id        &&
-                                       it->n_tokens  == rec.n_tokens  &&
-                                       it->n_pos     == rec.n_pos     &&
-                                       it->nx        == rec.nx        &&
-                                       it->ny        == rec.ny        &&
-                                       it->is_audio  == rec.is_audio;
-                    if (!match) {
-                        records_ok = false;
-                        break;
-                    }
-                }
-                if (!records_ok) {
-                    continue;
-                }
-                // parent_id = the parent node's chain_hash = the last whole-block boundary hash of its
-                // cell prefix under the MEDIA-AWARE hash (prefix cells + the records fully inside
-                // [0, parent_hi)). Since disk_toks == toks[0:parent_hi], this reproduces the parent's
-                // own full_hash, so auto_state_filename(parent_id, parent_hi) is exactly the parent's
-                // file (the deterministic link the restore walk resolves). For a text delta prefix_media
-                // is empty and this is bit-identical to the pre-media parent hash. The parent cleared
-                // save_floor >= block, so its prefix has at least one boundary; guard defensively.
-                const llama_tokens prefix(toks.begin(), toks.begin() + parent_hi_sz);
-                std::vector<server_media_record> prefix_media;
-                for (const auto & rec : media) {
-                    if ((size_t) rec.start_idx + rec.n_tokens <= parent_hi_sz) {
-                        prefix_media.push_back(rec);
-                    }
-                }
-                const auto pbhs = auto_block_hashes(prefix, prefix_media, params_base.slot_save_block,
-                                                    cur_fp.fp_model, cur_fp.fp_mmproj);
-                if (pbhs.empty()) {
-                    continue;
-                }
-                parent_hi   = (uint32_t) parent_hi_sz;
-                parent_id   = pbhs.back();
-                have_parent = true;
-                break; // deepest (longest-first) strict-prefix parent
-            }
-        }
-
-        // Publish through the SHARED atomic-publish helper: capacity pre-flight, pid+nonce temp,
-        // three-file temp->rename (meta last) with orphan cleanup, per-boundary index insert + LRU.
-        // Whole root: lo=0, hi=N => byte-identical save_file path. Delta (have_parent): lo=parent_hi>0
-        // => v3 node cells [parent_hi, N). Both index every boundary (kb = bhs.size()-1).
-        // Message count for the msg-meta tail: chat completions carry message spans (one per
-        // rendered message); text completion leaves it 0 so the byte-frozen v1-v4 layout holds.
-        // +1 accounts for the newly generated reply (this is the 0-behind full cache).
-        const uint32_t base_msgs = (uint32_t) eff_msg_count(*wtask);
-        const uint32_t msg_count = base_msgs == 0 ? 0 : base_msgs + 1;
-        auto_publish_snapshot(slot, ctx_tgt, toks,
-                              /*lo=*/ have_parent ? (int32_t) parent_hi : 0,
-                              /*hi=*/ (int32_t) toks.size(),
-                              full_hash, bhs, /*kb=*/ bhs.size() - 1, cur_fp,
-                              /*media=*/ media, /*parent_id=*/ have_parent ? parent_id : 0,
-                              /*allow_compact=*/ true,
-                              msg_count, SLOT_BOUNDARY_GENERATED, why);
-
-        // stamp the flush timer: the slot's KV is now on disk.
-        slot.last_disk_save_time = ggml_time_us();
-    }
-
-    // AUTO-SAVE (shutdown): persist every slot's warm KV on graceful terminate — the third
-    // call site of auto_save_slot_if_useful, symmetric with the idle-flush and
-    // get_available_slot sites. Called exactly once, from server_context::start_loop()
-    // after the queue loop has exited: same (main) thread that owns all slot mutation,
-    // update_slots quiescent, strictly before llama_backend_free() in the caller's
-    // clean_up(). Invariant 1: gate first.
-    //
-    // Processing slots ARE saved (deliberately, unlike invariant 5's release-site caveat): the
-    // queue loop has fully exited, so we sit on an update_slots() boundary where prompt.tokens ==
-    // KV length for both prefill and generation (handle_last_sampled_token pushes the sampled
-    // token and llama_decode writes its KV within one update_slots; the next, unprocessed token
-    // is staged in slot.sampled, outside both prompt.tokens and the KV). A mid-prefill snapshot of
-    // a long prompt is thus coherent AND the highest-value thing to keep — a re-run extends it and
-    // skips the reprefill (both attention and recurrent). auto_save_slot_if_useful's own dedup +
-    // LRU bound the only residual (a recurrent mid-generation snapshot a shorter re-request can't
-    // rewind into — a safe, evictable write).
-    //
-    // No deadline by design: a graceful terminate MUST persist every slot. A full disk does not
-    // abandon the flush - auto_publish_snapshot evicts old snapshots and then halts and retries
-    // forever, so a single Ctrl+C keeps trying until the save lands; the only abort is a second
-    // Ctrl+C, which exit()s the process outright from the signal handler.
-    void auto_save_slots_at_shutdown() {
-        if (!auto_cache_enabled()) {
-            return; // off by default
-        }
-        if (sleeping) {
-            return; // sleep entry destroy()'d ctx_tgt; the warm KV is already gone
-        }
-        SRV_INF("auto-save: flushing %zu slot(s) before shutdown\n", slots.size());
-        for (size_t i = 0; i < slots.size(); i++) {
-            auto_save_slot_if_useful(slots[i], "shutdown");
-        }
-        SRV_INF("%s", "auto-save: shutdown flush complete\n");
-    }
-
-    // AUTO-SAVE (idle-delay): the two other save sites (get_available_slot reclaim, shutdown) only
-    // fire on next-task-arrival or terminate, so a lone request's warm KV stays crash-volatile and
-    // invisible to peer instances until more traffic lands. This closes that window to <=N seconds:
-    // once a slot has been idle for slot_save_idle_seconds it is flushed like any other site (v2 for
-    // media), on the main-loop thread, off the request hot path. Driven by the queue's timed idle
-    // wait (auto_idle_next_deadline bounds the wait; auto_idle_flush runs the due flushes), so there
-    // is no busy poll and it works with sleeping disabled.
-    bool auto_idle_flush_enabled() const {
-        return auto_cache_enabled() && params_base.slot_save_idle_seconds >= 0;
-    }
-
-    // Absolute ggml_time_ms() deadline of the earliest slot due for an idle flush, or -1 if none is
-    // pending. Called by the queue loop to bound its idle wait. A slot with no prior task (never ran)
-    // or already flushed for its current idle period contributes nothing.
-    int64_t auto_idle_next_deadline() {
-        if (!auto_idle_flush_enabled()) {
-            return -1;
-        }
-        const int64_t idle_ms = (int64_t) params_base.slot_save_idle_seconds * 1000;
-        int64_t earliest = -1;
-        for (const auto & slot : slots) {
-            if (slot.is_processing() || slot.auto_idle_flushed || !slot.task_prev || slot.t_last_used < 0) {
-                continue;
-            }
-            const int64_t deadline = slot.t_last_used / 1000 + idle_ms; // t_last_used is microseconds
-            if (earliest < 0 || deadline < earliest) {
-                earliest = deadline;
-            }
-        }
-        return earliest;
-    }
-
-    // Flush ONE idle slot whose idle deadline has passed, then return. Runs on the main-loop thread
-    // from the queue's idle wait (no task in flight, so all slots are quiescent). Flushing a single
-    // slot per wakeup keeps a request that lands mid-flush from stalling behind more than one
-    // (potentially multi-GB) write: the queue loop re-checks for queued tasks between wakeups, and
-    // any remaining due slots are flushed on immediately-following wakeups (their deadline has already
-    // passed, so the wait returns at once). auto_save_slot_if_useful carries every correctness gate
-    // and its dedup makes a repeat flush free.
-    void auto_idle_flush() {
-        if (!auto_idle_flush_enabled()) {
-            return;
-        }
-        const int64_t now_ms  = ggml_time_ms();
-        const int64_t idle_ms = (int64_t) params_base.slot_save_idle_seconds * 1000;
-        for (auto & slot : slots) {
-            if (slot.is_processing() || slot.auto_idle_flushed || !slot.task_prev || slot.t_last_used < 0) {
-                continue;
-            }
-            if (now_ms - slot.t_last_used / 1000 < idle_ms) {
-                continue; // not idle long enough yet
-            }
-            auto_save_slot_if_useful(slot, "idle-flush");
-            slot.auto_idle_flushed = true; // one attempt per idle period; a reclaim/next task re-arms it
-            return;                        // at most one flush per wakeup, then back to service tasks
-        }
-    }
+#include "server-context-disk-cache.inc" // fork: the auto disk cache's members of server_context_impl
 
     void handle_sleeping_state(bool new_state) {
         GGML_ASSERT(sleeping != new_state);
@@ -4714,6 +1089,7 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            aw_def_force_all("sleep"); // the context is freed next
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -4766,7 +1142,9 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
-        params_base.n_outputs_max = server_n_outputs_max(params_base);
+        const auto output_limits = server_output_limits(params_base);
+        params_base.n_outputs_max = output_limits.total;
+        params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -4813,11 +1191,19 @@ private:
             mparams.progress_callback_user_data = &load_progress_mmproj;
         }
 
-        // optionally get the memory usage of mmproj
-        if (has_mmproj && params_base.fit_params) {
+        // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
+        mtmd_memory_usage mmproj_usage = {{}, -1, false};
+        int64_t mmproj_usage_t_us = 0;
+        if (has_mmproj) {
             int64_t t_start = ggml_time_us();
-            auto mmproj_mem = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
-            int64_t t_elapsed = ggml_time_us() - t_start;
+            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
+            mmproj_usage_t_us = ggml_time_us() - t_start;
+        }
+
+        // optionally fit mmproj memory usage
+        if (has_mmproj && params_base.fit_params) {
+            const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
+            const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
                 size_t total = 0;
                 for (auto & [dev, size] : mmproj_mem) {
@@ -4866,6 +1252,13 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        try {
+            decision.init(model_tgt);
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to init decision model: %s\n", e.what());
+            return false;
+        }
+
         n_ctx = llama_n_ctx(ctx_tgt);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
@@ -4912,6 +1305,23 @@ private:
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
             }
 
+            // the image must fit in one ubatch if the model needs non-causal attention on it
+            // a non-causal model also has the text of the prompt in that ubatch, leave half of it to the text
+            {
+                const int n_ubatch = llama_n_ubatch(ctx_tgt);
+                const bool is_mixed = use_mixed_batch();
+                if (is_mixed || mmproj_usage.use_non_causal) {
+                    const int n_max = is_mixed ? n_ubatch / 2 : n_ubatch;
+                    if (mmproj_usage.image_max_tokens > n_max) {
+                        SRV_WRN("cap image_max_tokens (original=%d) to %d (n_ubatch = %d) because %s\n", mmproj_usage.image_max_tokens, n_max, n_ubatch,
+                                is_mixed ? "the model processes the prompt in one ubatch" : "model needs non-causal attention on image");
+                        SRV_WRN("%s\n", "increase n_ubatch (-ub) to increase vision token budget");
+                        mparams.image_max_tokens = n_max;
+                        mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_max);
+                    }
+                }
+            }
+
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
@@ -4919,15 +1329,9 @@ private:
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
-            // projector identity fingerprint (header-only read, ~ms): guards media KV
-            // snapshots against projector swap/requant/dimension changes and is exposed
-            // in /props. Computed whenever an mmproj is loaded — NOT gated on the auto
-            // disk cache — precisely because /props reports it.
-            if (!mmproj_header_fingerprint(mmproj_path, fp_mmproj)) {
-                SRV_ERR("failed to fingerprint multimodal projector, '%s'\n", mmproj_path.c_str());
+            if (!mmproj_fingerprint_load(mmproj_path)) { // fork: auto disk cache
                 return false;
             }
-            SRV_INF("multimodal projector fingerprint: %016" PRIx64 "\n", fp_mmproj);
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -4964,15 +1368,8 @@ private:
             }
         }
 
-        // NOTE: --swa-full only enlarges the SWA cache; it does NOT disable masking.
-        // llama_kv_cache_iswa still constructs kv_swa with hparams.n_swa/swa_type, and
-        // llama_kv_cache::state_write masks on those members unconditionally — so saves stay
-        // WINDOWED even under --swa-full. Zeroing n_swa here would disarm the disk-cache SWA
-        // guards while the engine keeps writing windowed blobs, letting a restore claim a prefix
-        // over a hole (silent wrong attention). Keep the scheduling value for the batch planner,
-        // but keep a model-derived value for every save/restore soundness decision.
-        n_swa      = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
-        n_swa_mem  = llama_model_n_swa(model_tgt);   // what the ENGINE masks with — never 0 for an SWA model
+        n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+        memory_caps_init(); // fork: auto disk cache
 
         // Necessary similarity of prompt for slot selection
         slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -5072,25 +1469,12 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 queue_tasks.pop_deferred_task(id_slot);
+            };
 
-                // Periodic disk flush: at the end of each generated response, if the slot's KV
-                // was last persisted to disk more than --slot-save-flush-interval ago, flush it
-                // now. This is the only auto-save site that fires when no new task arrives to
-                // reassign the slot: without it, a slot that finishes generating and then sits idle
-                // is not persisted until the next request (or shutdown), so a crash in between loses
-                // the entire response. The callee's "already exists" check makes a redundant call
-                // (unchanged content) a cheap no-op, and last_disk_save_time (stamped on every save
-                // and on already-exists hits) bounds the write rate. 0 = flush on every completion.
-                if (auto_cache_enabled() && params_base.slot_save_flush_interval_sec >= 0) {
-                    server_slot * s = get_slot_by_id(id_slot);
-                    if (s) {
-                        const int64_t now = ggml_time_us();
-                        const int64_t interval_us =
-                            (int64_t) params_base.slot_save_flush_interval_sec * 1000000;
-                        if (s->last_disk_save_time < 0 || now - s->last_disk_save_time >= interval_us) {
-                            auto_save_slot_if_useful(*s, "periodic-flush");
-                        }
-                    }
+            slot.callback_on_reset = [this](const server_slot & slot) {
+                // flush the generated token stats before reset()
+                if (slot.stats.n_gen > 0) {
+                    metrics_on_prediction(slot);
                 }
             };
 
@@ -5129,7 +1513,7 @@ private:
         {
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
-            batch.init(std::max(n_batch, params_base.n_parallel), n_embd);
+            batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
         if (params_base.cache_ram_mib != 0) {
@@ -5170,39 +1554,7 @@ private:
         // propagate new defaults back to caller
         params = params_base;
 
-        // AUTO disk prompt/KV cache (invariant 1): compute the model fingerprint and build the
-        // longest-prefix index ONCE, header-only — but ONLY when the feature is enabled. When OFF
-        // this is a single boolean test and nothing else (no fingerprint, no scan, no allocation).
-        // The fingerprint alone is also needed whenever --slot-save-path is set: manual media
-        // snapshots persist it in their v2 .meta sidecar and manual restores verify against it.
-        if (auto_cache_enabled() || !params_base.slot_save_path.empty()) {
-            cur_fp = auto_compute_fingerprint();
-        }
-        if (auto_cache_enabled()) {
-            auto_index_scan();
-            SRV_INF("auto disk prompt cache enabled: indexed %zu prefix boundaries from %s (block=%d)\n",
-                    auto_idx.by_boundary.size(), params_base.slot_save_path.c_str(), params_base.slot_save_block);
-        }
-        // Report the model's rewind class so a whole-prefix-only restore policy is diagnosable from
-        // the normal log. DENSE (PART, no SWA) rewinds per token already; SWA/FULL/RS are
-        // whole-prefix-only today. The --slot-rewind-window / --slot-rewind-rs mechanisms that would
-        // relax this are not yet implemented - this only reports the class and the configured window.
-        {
-            const char * rewind_class = "DENSE";
-            if (n_swa_mem > 0) {
-                rewind_class = "SWA";
-            } else if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
-                rewind_class = "FULL";
-            } else if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
-                rewind_class = "RS";
-            } else if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
-                rewind_class = "NO";
-            }
-            SRV_INF("rewind: model class = %s (seq_rm_type=%d, n_swa=%d); rewind window = %d; rs off-by-one = %s (rewind mechanisms not yet implemented)\n",
-                    rewind_class, (int) ctx_tgt_seq_rm_type, n_swa_mem,
-                    params_base.slot_rewind_window,
-                    params_base.slot_rewind_rs ? "on" : "off");
-        }
+        auto_cache_on_load(); // fork: auto disk cache
 
         if (!is_resume) {
             return init();
@@ -5297,7 +1649,6 @@ private:
             chat_params = {
                 /* use_jinja             */ params_base.use_jinja,
                 /* prefill_assistant     */ params_base.prefill_assistant,
-                /* return_prefill        */ params_base.return_prefill,
                 /* reasoning_format      */ params_base.reasoning_format,
                 /* chat_template_kwargs  */ params_base.default_template_kwargs,
                 /* tmpls                 */ std::move(chat_templates),
@@ -5310,6 +1661,7 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* force_pure_content    */ params_base.force_pure_content_parser
             };
+            preamble_cache_init(); // fork: auto disk cache
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
@@ -5375,6 +1727,11 @@ private:
         if (task.id_slot != -1) {
             ret = get_slot_by_id(task.id_slot);
             if (ret) {
+                // a busy slot is returned untouched, the caller defers the task
+                if (ret->is_processing()) {
+                    return ret;
+                }
+
                 SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
             }
         }
@@ -5456,22 +1813,7 @@ private:
         }
 
         if (ret) {
-            // Persist the slot's KV to disk BEFORE the in-memory prompt_cache potentially evicts it.
-            // get_available_slot just picked `ret` for a new task; `update_cache` signals its prior
-            // KV is about to be overwritten by prompt_save/prompt_load below. We must persist it to
-            // disk first so a prompt_cache eviction (RAM-only, via the --cache-ram limit) never loses
-            // data: every prompt_cache entry is guaranteed to have a disk copy.
-            //
-            // This runs REGARDLESS of cache_idle_slots. With cache_idle_slots=true and -np 1, the
-            // idle-slot-flush path (below) never reaches the single slot (it is already processing
-            // by the time that loop runs), so this is the ONLY site that persists the slot's KV to
-            // disk before it is overwritten. With multiple slots, the idle-slot-flush path handles
-            // the OTHER (still-idle) slots; the "already exists" index check in the callee makes a
-            // redundant call a cheap no-op. Reads `update_cache` BEFORE the `&& prompt_cache`
-            // narrowing so disk save works without --cache-ram.
-            if (auto_cache_enabled() && update_cache) {
-                auto_save_slot_if_useful(*ret, "slot-reassign");
-            }
+            reclaim_save(ret, task); // fork: auto disk cache
 
             update_cache = update_cache && prompt_cache;
 
@@ -5485,9 +1827,12 @@ private:
 
                 ret->prompt_save(*prompt_cache);
 
+                const size_t n_lcp_before = ret->prompt.tokens.get_common_prefix(task.tokens);
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear();
                 }
+                const size_t n_lcp_after = ret->prompt.tokens.get_common_prefix(task.tokens);
+                ret->n_ram_loaded_pending = n_lcp_after > n_lcp_before ? (int32_t) n_lcp_after : 0;
 
                 prompt_cache->update();
 
@@ -5518,17 +1863,6 @@ private:
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
-                // Persist the slot's KV to disk before dropping it from VRAM. Without this a
-                // KV-pressure purge is the one path that silently destroys a resident state with
-                // no disk copy: the slot was idle (not reassigned, so the get_available_slot
-                // save site did not run for it) and may not have reached a periodic/flush interval
-                // yet, so its warm KV exists only in VRAM. auto_save_slot_if_useful is a no-op
-                // when a snapshot already covers this prefix (dedup) or the prefix is below the
-                // save floor, so the common case (already persisted) costs only an index check.
-                if (auto_cache_enabled()) {
-                    auto_save_slot_if_useful(slot, "kv-pressure-purge");
-                }
-
                 slot.prompt_clear();
 
                 res = true;
@@ -5554,286 +1888,8 @@ private:
         return output;
     }
 
-    // Helper: Find a token sequence within another token sequence
-    // Returns the starting index if found, or std::string::npos if not found
-    static size_t find_token_sequence(const llama_tokens & haystack, const llama_tokens & needle) {
-        if (needle.empty() || haystack.size() < needle.size()) {
-            return std::string::npos;
-        }
-        for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-            bool match = true;
-            for (size_t j = 0; j < needle.size(); ++j) {
-                if (haystack[i + j] != needle[j]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                return i;
-            }
-        }
-        return std::string::npos;
-    }
-
-    // Helper: Extract the assistant portion from formatted template output
-    // by subtracting the user portion from the combined output
-    static std::string extract_assistant_template(
-            const std::string & formatted_both,
-            const std::string & formatted_user) {
-        if (formatted_both.find(formatted_user) == 0) {
-            // User portion is at the start, return the remainder
-            return formatted_both.substr(formatted_user.length());
-        }
-        // Fallback: user portion not at start, return whole thing
-        // (shouldn't happen with standard templates)
-        SRV_WRN("Could not subtract user portion from template output, expected prefix: %s\n", formatted_user.c_str());
-        return formatted_both;
-    }
-
-    // FALLBACK HELPER: Inject reasoning placeholder between empty think tags
-    // This handles templates that output <|think_start|><|think_end|> without
-    // a reasoning placeholder when the thinking context is not properly passed.
-    // This is a temporary workaround that can be removed once the root cause
-    // (passing thinking context to templates) is fully resolved.
-    static void fallback_inject_reasoning_placeholder(
-            server_slot & slot,
-            std::string & formatted_with_placeholders,
-            const std::string & reasoning_placeholder) {
-        // Look for empty think tags: think><think (without angle brackets to avoid
-        // issues with special token syntax)
-        const std::string empty_think_start = "<think>";
-        const std::string think_end = "</think>";
-        
-        size_t think_start_pos = formatted_with_placeholders.find(empty_think_start);
-        if (think_start_pos != std::string::npos) {
-            size_t think_end_pos = formatted_with_placeholders.find(think_end, think_start_pos + empty_think_start.length());
-            if (think_end_pos != std::string::npos) {
-                // Found empty think tags, inject reasoning placeholder
-                std::string before = formatted_with_placeholders.substr(0, think_start_pos + empty_think_start.length());
-                std::string after = formatted_with_placeholders.substr(think_end_pos);
-                formatted_with_placeholders = before + reasoning_placeholder + after;
-                
-                SLT_WRN(slot, "%s", "FALLBACK: Injected reasoning placeholder between empty think tags.\n");
-            }
-        }
-    }
-
-    // Build prefill tokens for reasoning/content prefill cases.
-    // This function uses placeholder-based extraction to identify template structure
-    // and construct the correct token sequence for prefill scenarios.
-    //
-    // Prefill cases:
-    //   1: reasoning_content only (content is null/missing) -> open reasoning block
-    //   2: reasoning_content + non-empty content -> closed reasoning, continue message
-    //   3: content only (no reasoning_content) -> regular assistant content prefill
-    //   4: reasoning_content + empty content string -> closed reasoning, generate message
-    //
-    // Returns false if template parsing fails, true on success.
-    bool build_prefill_tokens(
-            server_slot & slot,
-            int32_t prefill_case,
-            bool prefill_with_reasoning,
-            const std::string & prefill_reasoning_content,
-            const std::string & prefill_content) {
-        // Use simple alphanumeric placeholders to avoid tokenization issues
-        // with special characters like %. Use distinct strings that don't overlap.
-        const std::string reasoning_placeholder = "REASONINGBLOCKPLACEHOLDER";
-        const std::string content_placeholder = "MESSAGECONTENTPLACEHOLDER";
-
-        // Create placeholder messages to extract template structure
-        common_chat_msg user_placeholder;
-        user_placeholder.role = "user";
-        user_placeholder.content = "USERPLACEHOLDER";
-
-        common_chat_msg assistant_placeholder;
-        assistant_placeholder.role = "assistant";
-        // For reasoning cases (1, 2, 4), set reasoning_content placeholder
-        if (prefill_with_reasoning) {
-            assistant_placeholder.reasoning_content = reasoning_placeholder;
-            SLT_DBG(slot, "Set reasoning_content placeholder: '%s'\n", reasoning_placeholder.c_str());
-        }
-        // Always set content placeholder: needed by case 1 to extract the closing sequence
-        // (tokens between reasoning and content placeholders), and by cases 2, 3, 4 for normal operation
-        assistant_placeholder.content = content_placeholder;
-        SLT_DBG(slot, "Set content placeholder: '%s'\n", content_placeholder.c_str());
-
-        // Format both messages together, then extract assistant portion
-        common_chat_templates_inputs tmpl_inputs_both;
-        tmpl_inputs_both.messages = {user_placeholder, assistant_placeholder};
-        tmpl_inputs_both.add_generation_prompt = false;
-        tmpl_inputs_both.use_jinja = true;
-        tmpl_inputs_both.enable_thinking = true;  // Enable to get reasoning block structure
-        // For Kimi K2.5 and similar templates, we need to explicitly pass thinking=true
-        // through chat_template_kwargs so the template includes reasoning_content
-        tmpl_inputs_both.chat_template_kwargs["thinking"] = "true";
-        // For prefill case 1 (reasoning_content only), force thinking_forced_open to true
-        // This handles templates that don't properly detect open reasoning blocks
-        if (prefill_case == 1) {
-            tmpl_inputs_both.force_thinking_open = true;
-        }
-
-        auto chat_params_both = common_chat_templates_apply(chat_params.tmpls.get(), tmpl_inputs_both);
-
-        // Format just the user message for subtraction
-        common_chat_templates_inputs tmpl_inputs_user;
-        tmpl_inputs_user.messages = {user_placeholder};
-        tmpl_inputs_user.add_generation_prompt = false;
-        tmpl_inputs_user.use_jinja = true;
-
-        auto chat_params_user = common_chat_templates_apply(chat_params.tmpls.get(), tmpl_inputs_user);
-
-        std::string formatted_with_placeholders = extract_assistant_template(
-            chat_params_both.prompt, chat_params_user.prompt);
-
-        // FALLBACK: Inject reasoning placeholder if template didn't render it
-        // Apply to both the extracted assistant portion AND the full prompt
-        fallback_inject_reasoning_placeholder(slot, formatted_with_placeholders, reasoning_placeholder);
-        fallback_inject_reasoning_placeholder(slot, chat_params_both.prompt, reasoning_placeholder);
-
-        SLT_DBG(slot, "Formatted template with placeholders (assistant only): %s\n",
-                formatted_with_placeholders.c_str());
-        SLT_DBG(slot, "Full prompt with placeholders: %s\n", chat_params_both.prompt.c_str());
-        SLT_DBG(slot, "User-only prompt: %s\n", chat_params_user.prompt.c_str());
-
-        // Tokenize and find placeholder positions
-        llama_tokens placeholder_tokens = common_tokenize(vocab, formatted_with_placeholders, false, true);
-        llama_tokens content_placeholder_tokens = common_tokenize(vocab, content_placeholder, false, true);
-        llama_tokens reasoning_placeholder_tokens = common_tokenize(vocab, reasoning_placeholder, false, true);
-
-        SLT_DBG(slot, "Token counts: placeholder_tokens=%zu, reasoning_placeholder_tokens=%zu, content_placeholder_tokens=%zu\n",
-                placeholder_tokens.size(), reasoning_placeholder_tokens.size(), content_placeholder_tokens.size());
-
-        size_t reasoning_start = std::string::npos;
-        size_t content_start = std::string::npos;
-
-        // Find reasoning placeholder position (for reasoning cases 1, 2, 4)
-        if (prefill_with_reasoning) {
-            reasoning_start = find_token_sequence(placeholder_tokens, reasoning_placeholder_tokens);
-            SLT_DBG(slot, "Looking for reasoning placeholder, found at=%zu, size=%zu, expected='%s'\n",
-                    reasoning_start, reasoning_placeholder_tokens.size(), reasoning_placeholder.c_str());
-            if (reasoning_start == std::string::npos) {
-                LOG_ERR("Failed to find REASONING_PLACEHOLDER in template for reasoning prefill case %d.\n"
-                       "Template output: '%s'\n"
-                       "This template does not preserve reasoning_content as a literal placeholder.\n",
-                       prefill_case, formatted_with_placeholders.c_str());
-                return false;
-            }
-        }
-
-        // Find content placeholder position
-        // For case 1, we also need to find it to extract the closing sequence
-        content_start = find_token_sequence(placeholder_tokens, content_placeholder_tokens);
-        SLT_DBG(slot, "Looking for content placeholder, found at=%zu, size=%zu, expected='%s'\n",
-                content_start, content_placeholder_tokens.size(), content_placeholder.c_str());
-        
-        // For cases 2, 3, 4, content placeholder is required
-        // For case 1, it's optional (used to extract closing sequence if found)
-        if (prefill_case != 1 && content_start == std::string::npos) {
-            LOG_ERR("Failed to find CONTENT_PLACEHOLDER in template for prefill case %d. "
-                   "Template output: '%s'",
-                   prefill_case, formatted_with_placeholders.c_str());
-            return false;
-        }
-
-        // Note: Case 1 now intentionally has CONTENT_PLACEHOLDER to extract closing sequence
-        // The closing sequence is the tokens between REASONING_CONTENT and CONTENT placeholders
-
-        SLT_DBG(slot, "Placeholder positions: reasoning_start=%zu, content_start=%zu, prefill_case=%d, prefill_with_reasoning=%d\n",
-                reasoning_start, content_start, prefill_case, (int)prefill_with_reasoning);
-        
-
-        // Extract token sequences for different template parts
-        llama_tokens opening_tokens;          // Before first placeholder
-        llama_tokens between_tokens;          // Between reasoning and content placeholders
-        llama_tokens content_opening_tokens;  // After content placeholder
-
-        if (prefill_with_reasoning && reasoning_start != std::string::npos) {
-            // Cases 1, 2, 4: opening tokens precede reasoning placeholder
-            opening_tokens.assign(placeholder_tokens.begin(), placeholder_tokens.begin() + reasoning_start);
-
-            if (prefill_case != 1 && content_start != std::string::npos) {
-                // Cases 2, 4: extract tokens between reasoning and content placeholders
-                size_t reasoning_end = reasoning_start + reasoning_placeholder_tokens.size();
-                SLT_DBG(slot, "Case 2/4: reasoning_start=%zu, reasoning_end=%zu, content_start=%zu\n",
-                        reasoning_start, reasoning_end, content_start);
-                // Safety check: if reasoning_end exceeds content_start, something went wrong
-                if (reasoning_end > content_start) {
-                    SLT_ERR(slot, "Invalid token positions: reasoning_end (%zu) > content_start (%zu), adjusting\n",
-                            reasoning_end, content_start);
-                    reasoning_end = content_start;
-                }
-                between_tokens.assign(placeholder_tokens.begin() + reasoning_end,
-                                      placeholder_tokens.begin() + content_start);
-
-                size_t content_end = content_start + content_placeholder_tokens.size();
-                if (content_end < placeholder_tokens.size()) {
-                    content_opening_tokens.assign(placeholder_tokens.begin() + content_end,
-                                                  placeholder_tokens.end());
-                }
-            }
-        } else if (prefill_case == 3 && content_start != std::string::npos) {
-            // Case 3: opening tokens precede content placeholder
-            opening_tokens.assign(placeholder_tokens.begin(), placeholder_tokens.begin() + content_start);
-
-            size_t content_end = content_start + content_placeholder_tokens.size();
-            if (content_end < placeholder_tokens.size()) {
-                content_opening_tokens.assign(placeholder_tokens.begin() + content_end,
-                                              placeholder_tokens.end());
-            }
-        }
-
-        // Tokenize the actual prefill content
-        llama_tokens actual_reasoning_tokens = common_tokenize(vocab, prefill_reasoning_content, false, true);
-        llama_tokens actual_content_tokens = common_tokenize(vocab, prefill_content, false, true);
-
-        // Construct the final prefill token sequence based on case
-        slot.prefill_tokens.clear();
-
-        // Add opening tokens (reasoning block start or content start)
-        slot.prefill_tokens.insert(slot.prefill_tokens.end(), opening_tokens.begin(), opening_tokens.end());
-
-        if (prefill_case != 3) {
-            // Cases 1, 2, 4: Add reasoning content tokens
-            slot.prefill_tokens.insert(slot.prefill_tokens.end(),
-                                       actual_reasoning_tokens.begin(), actual_reasoning_tokens.end());
-
-            // Case 1: no closing tokens (model continues reasoning)
-            // Cases 2, 4: add closing tokens and optionally content
-            if (prefill_case == 2 || prefill_case == 4) {
-                // Add tokens between reasoning and content (closes reasoning, opens message)
-                slot.prefill_tokens.insert(slot.prefill_tokens.end(), between_tokens.begin(), between_tokens.end());
-
-                // Case 2: add content prefill tokens
-                if (prefill_case == 2) {
-                    slot.prefill_tokens.insert(slot.prefill_tokens.end(),
-                                               actual_content_tokens.begin(), actual_content_tokens.end());
-                }
-                // Case 4: no content prefill (model generates from scratch)
-            }
-        } else {
-            // Case 3: content-only prefill
-            slot.prefill_tokens.insert(slot.prefill_tokens.end(),
-                                       actual_content_tokens.begin(), actual_content_tokens.end());
-        }
-
-        slot.has_prefill = !slot.prefill_tokens.empty();
-        slot.prefill_idx = 0;
-
-        SLT_INF(slot, "Prefill tokens constructed: %zu tokens\n", slot.prefill_tokens.size());
-        
-        return true;  // Success
-    }
-
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
-        // A new task is being assigned to this slot: its prompt may differ from whatever produced
-        // the slot's current `logits_last` (even at the same token count). Invalidate the capture so
-        // a SLOT_SAVE issued on the new prompt can never serialize a stale, mismatched distribution.
-        // The stamp is re-established only by a real decode of the new prompt (the capture point).
-        slot.logits_last.clear();
-        slot.logits_last_n_tokens = -1;
-
-        // Parse return_prefill option
-        slot.return_prefill = json_value(task.data, "__return_prefill", false);
+        logits_capture_reset(slot); // fork: auto disk cache
 
         // process per-request lora adapters
         if (!task.params.lora.empty()) {
@@ -5850,66 +1906,6 @@ private:
             }
         } else {
             slot.lora = params_base.lora_adapters;
-        }
-
-        // Handle prefill if present (cases 1-4)
-        if ((task.data.contains("__prefill_case") && task.data["__prefill_case"].get<int>() != 0) ||
-            (task.data.contains("__prefill_has_tool_calls") && task.data["__prefill_has_tool_calls"].get<bool>())) {
-            slot.prefill_case = json_value(task.data, "__prefill_case", 0);
-            bool prefill_with_reasoning = json_value(task.data, "__prefill_has_reasoning", false);
-            slot.prefill_reasoning_content = json_value(task.data, "__prefill_reasoning", std::string());
-            slot.prefill_content = json_value(task.data, "__prefill_content", std::string());
-            slot.prefill_has_tool_calls = json_value(task.data, "__prefill_has_tool_calls", false);
-            slot.prefill_tool_calls_partial = json_value(task.data, "__prefill_tool_calls_partial", false);
-            slot.prefill_tool_calls_raw = json_value(task.data, "__prefill_tool_calls_raw", std::string());
-            slot.prefill_assistant_prefix = json_value(task.data, "__prefill_assistant_prefix", std::string());
-            if (task.data.contains("__prefill_tool_calls_structured")) {
-                const auto & jtcs = task.data.at("__prefill_tool_calls_structured");
-                for (const auto & jtc : jtcs) {
-                    common_chat_tool_call tc;
-                    tc.id = jtc.value("id", std::string());
-                    const auto & fn = jtc.at("function");
-                    tc.name = fn.at("name");
-                    const auto & args = fn.at("arguments");
-                    tc.arguments = args.is_string() ? args.get<std::string>() : args.dump();
-                    slot.prefill_tool_calls_structured.push_back(tc);
-                }
-            }
-
-            SLT_INF(slot, "Setting up prefill, case=%d, prefill_with_reasoning=%d, has_tool_calls=%d\n",
-                    slot.prefill_case, (int)prefill_with_reasoning, (int)slot.prefill_has_tool_calls);
-
-            if (chat_params.tmpls) {
-                bool success = build_prefill_tokens(slot, slot.prefill_case, prefill_with_reasoning,
-                                    slot.prefill_reasoning_content, slot.prefill_content);
-                if (!success) {
-                    SRV_ERR("Failed to build prefill tokens, case=%d\n", slot.prefill_case);
-                    slot.has_prefill = false;
-                    slot.prefill_case = 0;
-                    slot.prefill_has_tool_calls = false;
-                    slot.prefill_tool_calls_partial = false;
-                    slot.prefill_tool_calls_raw.clear();
-                    slot.prefill_assistant_prefix.clear();
-                }
-                // Append raw tool-call tokens at the end of the prefill sequence.
-                if (success && slot.prefill_has_tool_calls && !slot.prefill_tool_calls_raw.empty()) {
-                    // For tool-call-only prefill (no reasoning/content case), build_prefill_tokens
-                    // leaves prefill_tokens empty.  We must prepend the assistant prefix so the
-                    // model sees a complete assistant turn.
-                    if (slot.prefill_tokens.empty() && !slot.prefill_assistant_prefix.empty()) {
-                        auto prefix_tokens = common_tokenize(vocab, slot.prefill_assistant_prefix, false, true);
-                        slot.prefill_tokens.insert(slot.prefill_tokens.end(),
-                                                   prefix_tokens.begin(), prefix_tokens.end());
-                    }
-                    auto tool_call_tokens = common_tokenize(vocab, slot.prefill_tool_calls_raw, false, true);
-                    slot.prefill_tokens.insert(slot.prefill_tokens.end(),
-                                               tool_call_tokens.begin(), tool_call_tokens.end());
-                    slot.has_prefill = true;
-                    SLT_DBG(slot, "Appended %zu tool-call prefill tokens\n", tool_call_tokens.size());
-                }
-            } else {
-                SRV_WRN("Chat templates not available for reasoning prefill, case=%d\n", slot.prefill_case);
-            }
         }
 
         // if using alora, make sure it's only a single one requested and active
@@ -5979,18 +1975,13 @@ private:
 
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
-            bool backend_sampling = true;
-
-            backend_sampling &= task.params.sampling.backend_sampling;
-
-            // TODO: speculative decoding requires multiple samples per batch - not supported yet
-            backend_sampling &= !(slot.can_speculate());
+            bool use_backend_sampling = task.params.sampling.backend_sampling;
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
-            backend_sampling &= !need_pre_sample_logits;
+            use_backend_sampling &= !need_pre_sample_logits;
 
             // TODO: tmp until backend sampling is fully implemented
-            if (backend_sampling) {
+            if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
@@ -6009,21 +2000,7 @@ private:
             slot.smpl.reset();
         }
 
-        // stash the first-user-message boundary B for the [0,B) shared-context checkpoint onto the
-        // persistent prompt, computed once here at task launch. The save site also runs at idle-flush
-        // and shutdown, when the transient task may be gone, so it must never read the task for this —
-        // it reads slot.prompt.ctx_boundary instead. -1 (no user span) makes the checkpoint no-op.
-        slot.prompt.ctx_boundary = task.params.message_spans.first_user_message_pos();
-
-        // Append prefill tokens to the task tokens BEFORE creating the task
-        // This ensures slot.prompt.n_tokens() and task.n_tokens() match
-        if (slot.has_prefill && !slot.prefill_tokens.empty()) {
-            for (auto& tok : slot.prefill_tokens) {
-                task.tokens.push_back(tok);
-            }
-            SLT_INF(slot, "Appended %zu prefill tokens to task, total task tokens: %zu\n", slot.prefill_tokens.size(), task.tokens.size());
-        }
-
+        ctx_boundary_stash(slot, task); // fork: auto disk cache
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
@@ -6045,28 +2022,26 @@ private:
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
 
-        slot.generated_text += token_str;
+        slot.generated.append(token_str, result.tok);
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
         }
         slot.has_next_token = true;
 
         // check if there is incomplete UTF-8 character at the end
-        bool incomplete = validate_utf8(slot.generated_text) < slot.generated_text.size();
+        bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
 
         // search stop word and delete it
         if (!incomplete) {
-            size_t pos = std::min(slot.n_sent_text, slot.generated_text.size());
+            size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
 
-            const std::string str_test = slot.generated_text.substr(pos);
+            const std::string str_test = slot.generated.text.substr(pos);
             bool send_text = true;
 
             size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
             if (stop_pos != std::string::npos) {
-                slot.generated_text.erase(
-                    slot.generated_text.begin() + pos + stop_pos,
-                    slot.generated_text.end());
-                pos = std::min(slot.n_sent_text, slot.generated_text.size());
+                slot.generated.truncate(pos + stop_pos);
+                pos = std::min(slot.n_sent_text, slot.generated.text.size());
             } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
                 stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
                 send_text = stop_pos == std::string::npos;
@@ -6075,7 +2050,7 @@ private:
             // check if there is any token to predict
             if (send_text) {
                 // no send the stop word in the response
-                result.text_to_send = slot.generated_text.substr(pos, std::string::npos);
+                result.text_to_send = slot.generated.text.substr(pos, std::string::npos);
                 slot.n_sent_text += result.text_to_send.size();
                 // add the token to slot queue and cache
             } else {
@@ -6098,16 +2073,16 @@ private:
             slot.stop           = STOP_TYPE_LIMIT;
             slot.has_next_token = false;
 
-            SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_decoded = %d, n_ctx = %d\n",
-                    slot.prompt.n_tokens(), slot.task->n_tokens(), slot.n_decoded, slot.n_ctx);
+            SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
+                    slot.prompt.n_tokens(), slot.task->n_tokens(), (int) slot.stats.n_gen, slot.n_ctx);
         }
 
         // check the limits
-        if (slot.n_decoded > 0 && slot.has_next_token && !slot.has_budget(params_base)) {
+        if (slot.stats.n_gen > 0 && slot.has_next_token && !slot.has_budget()) {
             slot.stop           = STOP_TYPE_LIMIT;
             slot.has_next_token = false;
 
-            SLT_DBG(slot, "stopped by limit, n_decoded = %d, n_predict = %d\n", slot.n_decoded, slot.task->params.n_predict);
+            SLT_DBG(slot, "stopped by limit, n_gen = %d, n_predict = %d\n", (int) slot.stats.n_gen, slot.task->params.n_predict);
         }
 
         if (slot.has_new_line) {
@@ -6119,25 +2094,25 @@ private:
                     size_t pos = slot.last_nl_pos;
 
                     int n_indent = 0;
-                    while (pos < slot.generated_text.size() && (slot.generated_text[pos] == ' ' || slot.generated_text[pos] == '\t')) {
+                    while (pos < slot.generated.text.size() && (slot.generated.text[pos] == ' ' || slot.generated.text[pos] == '\t')) {
                         n_indent++;
                         pos++;
                     }
 
-                    if (pos < slot.generated_text.size() && n_indent < slot.task->params.n_indent) {
+                    if (pos < slot.generated.text.size() && n_indent < slot.task->params.n_indent) {
                         slot.stop           = STOP_TYPE_LIMIT;
                         slot.has_next_token = false;
 
                         // cut the last line
-                        slot.generated_text.erase(pos, std::string::npos);
+                        slot.generated.truncate(pos);
 
-                        SLT_DBG(slot, "stopped by indentation limit, n_decoded = %d, n_indent = %d\n", slot.n_decoded, n_indent);
+                        SLT_DBG(slot, "stopped by indentation limit, n_gen = %d, n_indent = %d\n", (int) slot.stats.n_gen, n_indent);
                     }
                 }
 
                 // find the next new line
                 {
-                    const size_t pos = slot.generated_text.find('\n', slot.last_nl_pos);
+                    const size_t pos = slot.generated.text.find('\n', slot.last_nl_pos);
 
                     if (pos != std::string::npos) {
                         slot.last_nl_pos = pos + 1;
@@ -6151,11 +2126,11 @@ private:
             slot.has_new_line = true;
 
             // if we have seen a new line, we stop after a certain time limit, but only upon another new line
-            if (slot.task->params.t_max_predict_ms > 0 && (ggml_time_us() - slot.t_start_generation > 1000.0f*slot.task->params.t_max_predict_ms)) {
+            if (slot.task->params.t_max_predict_ms > 0 && slot.stats.t_gen_ms() > slot.task->params.t_max_predict_ms) {
                 slot.stop           = STOP_TYPE_LIMIT;
                 slot.has_next_token = false;
 
-                SLT_DBG(slot, "stopped by time limit, n_decoded = %d, t_max_predict_ms = %d ms\n", slot.n_decoded, (int) slot.task->params.t_max_predict_ms);
+                SLT_DBG(slot, "stopped by time limit, n_gen = %d, t_max_predict_ms = %d ms\n", (int) slot.stats.n_gen, (int) slot.task->params.t_max_predict_ms);
             }
         }
 
@@ -6166,12 +2141,13 @@ private:
             SLT_DBG(slot, "%s", "stopped by EOS\n");
         }
 
-        SLT_DBG(slot, "n_decoded = %d, n_remaining = %d, next token: %5d '%s'\n", slot.n_decoded, slot.n_remaining, result.tok, token_str.c_str());
+        SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
 
         return slot.has_next_token; // continue
     }
 
-    void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx) const {
+    void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx,
+                              const float * logits = nullptr) const {
         const size_t n_probs_request = slot.task->params.sampling.n_probs;
 
         if (post_sampling) {
@@ -6203,7 +2179,10 @@ private:
                 });
             }
         } else {
-            std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
+            // `logits`: a full-vocab row held outside the context (the restore-continue path's saved logits)
+            std::vector<llama_token_data> cur = logits
+                ? get_token_probabilities_from_logits(logits, llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)), n_probs_request)
+                : get_token_probabilities(ctx_tgt, idx, n_probs_request);
             const size_t max_probs = cur.size();
             const size_t n_probs = std::min(max_probs, n_probs_request);
 
@@ -6262,33 +2241,21 @@ private:
         if (is_progress) {
             res->is_progress        = true;
             res->progress.total     = slot.task->n_tokens();
-            res->progress.cache     = slot.n_prompt_tokens_cache;
+            res->progress.cache     = slot.stats.n_prompt_cached;
             res->progress.processed = slot.prompt.tokens.size();
-            res->progress.time_ms   = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
+            res->progress.time_ms   = slot.stats.t_elapsed_us() / 1000;
         }
         if (is_begin) {
             res->is_begin = true;
         } else {
-            res->content = tkn.text_to_send;
+            res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
             res->tokens.assign(1, tkn.tok);
         }
 
-        res->n_decoded             = slot.n_decoded;
+        res->n_decoded             = slot.stats.n_gen;
         res->n_prompt_tokens       = slot.task->n_tokens();
-        res->n_prompt_tokens_cache = slot.n_prompt_tokens_cache;
+        res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
-
-        // Pass prefill state for reasoning content handling
-        res->prefill_case = slot.prefill_case;
-        res->prefill_reasoning_content = slot.prefill_reasoning_content;
-        res->prefill_content = slot.prefill_content;
-        res->return_prefill = slot.return_prefill;
-
-        // Pass prefill state for tool-call handling
-        res->prefill_has_tool_calls = slot.prefill_has_tool_calls;
-        res->prefill_tool_calls_partial = slot.prefill_tool_calls_partial;
-        res->prefill_tool_calls_raw = slot.prefill_tool_calls_raw;
-        res->prefill_tool_calls_structured = slot.prefill_tool_calls_structured;
 
         res->verbose           = slot.task->params.verbose;
         res->res_type          = slot.task->params.res_type;
@@ -6302,7 +2269,7 @@ private:
 
         // populate timings if this is final response or timings_per_token is enabled
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
-            res->timings = slot.get_timings();
+            res->stats = slot.stats;
         }
 
         queue_results.send(std::move(res));
@@ -6318,31 +2285,25 @@ private:
 
         // keep copy of last generated text for debugging purposes
         if (slots_debug) {
-            slot.debug_generated_text = slot.generated_text;
+            slot.debug_generated_text = slot.generated.text;
         }
-
-        // Response content is just the generated text
-        // If return_prefill is true, the prefill content will be prepended in update()
-        // when building the OAI compatible response
-        std::string response_content = slot.generated_text;
 
         // in stream mode, content and tokens are already in last partial chunk
         if (slot.task->params.stream) {
-            res->content     = "";
+            res->content     = {};
             res->tokens      = llama_tokens{};
         } else {
-            res->content     = std::move(response_content);
+            res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
         }
-
-        res->timings         = slot.get_timings();
+        res->stats           = slot.stats;
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
         res->truncated             = slot.truncated;
-        res->n_decoded             = slot.n_decoded;
+        res->n_decoded             = slot.stats.n_gen;
         res->n_prompt_tokens       = slot.task->n_tokens();
-        res->n_prompt_tokens_cache = slot.n_prompt_tokens_cache;
+        res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
         res->n_tokens_cached       = slot.prompt.n_tokens();
         res->has_new_line          = slot.has_new_line;
         res->stopping_word         = slot.stopping_word;
@@ -6374,22 +2335,10 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
-        // Pass prefill state for reasoning content handling
-        res->prefill_case = slot.prefill_case;
-        res->prefill_reasoning_content = slot.prefill_reasoning_content;
-        res->prefill_content = slot.prefill_content;
-        res->return_prefill = slot.return_prefill;
-
-        // Pass prefill state for tool-call handling
-        res->prefill_has_tool_calls = slot.prefill_has_tool_calls;
-        res->prefill_tool_calls_partial = slot.prefill_tool_calls_partial;
-        res->prefill_tool_calls_raw = slot.prefill_tool_calls_raw;
-        res->prefill_tool_calls_structured = slot.prefill_tool_calls_structured;
-
         queue_results.send(std::move(res));
     }
 
-    void send_embedding(const server_slot & slot, const llama_batch & batch) {
+    void send_embedding(const server_slot & slot, const common_batch & batch) {
         auto res = std::make_unique<server_task_result_embd>();
         res->id        = slot.task->id;
         res->index     = slot.task->index;
@@ -6400,8 +2349,8 @@ private:
 
         std::vector<float> embd_res(n_embd_out, 0.0f);
 
-        for (int i = 0; i < batch.n_tokens; ++i) {
-            if (!batch.logits[i] || batch.seq_id[i][0] != slot.id) {
+        for (int i = 0; i < batch.size(); ++i) {
+            if (!batch.tokens[i].output || batch.tokens[i].seq_id != slot.id) {
                 continue;
             }
 
@@ -6409,11 +2358,11 @@ private:
             if (llama_pooling_type(slot.ctx_tgt) == LLAMA_POOLING_TYPE_NONE) {
                 embd = llama_get_embeddings_ith(slot.ctx_tgt, i);
             } else {
-                embd = llama_get_embeddings_seq(slot.ctx_tgt, batch.seq_id[i][0]);
+                embd = llama_get_embeddings_seq(slot.ctx_tgt, batch.tokens[i].seq_id);
             }
 
             if (embd == nullptr) {
-                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.token[i], batch.seq_id[i][0]);
+                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.tokens[i].id, batch.tokens[i].seq_id);
 
                 res->embedding.push_back(std::vector<float>(n_embd_out, 0.0f));
                 continue;
@@ -6434,24 +2383,105 @@ private:
         queue_results.send(std::move(res));
     }
 
-    void send_rerank(const server_slot & slot, const llama_batch & batch) {
+    void send_decision(const server_slot & slot, const common_batch & batch, int32_t i_batch) {
+        auto res = std::make_unique<server_task_result_decision>();
+        res->id       = slot.task->id;
+        res->index    = slot.task->index;
+        res->n_tokens = slot.task->n_tokens();
+
+        const auto & decision = slot.task->decision;
+
+        if (!decision.labels.empty()) {
+            const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_batch);
+            if (logits == nullptr) {
+                send_error(slot, "failed to get logits", ERROR_TYPE_SERVER);
+                return;
+            }
+            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+            for (const llama_token label : decision.labels) {
+                GGML_ASSERT(label >= 0 && label < n_vocab);
+                res->scores.push_back(logits[label]);
+            }
+            if (!decision.label_groups.empty()) {
+                std::vector<float> scores;
+                size_t i = 0;
+                for (const int32_t n : decision.label_groups) {
+                    GGML_ASSERT(n > 0 && i + n <= res->scores.size());
+                    scores.push_back(*std::max_element(res->scores.begin() + i, res->scores.begin() + i + n));
+                    i += n;
+                }
+                res->scores = std::move(scores);
+            }
+        } else {
+            // the outputs of this slot in this batch are the last tokens of the prompt
+            std::vector<int32_t> idx;
+            for (int i = 0; i < batch.size(); ++i) {
+                if (batch.tokens[i].output && batch.tokens[i].seq_id == slot.id) {
+                    idx.push_back(i);
+                }
+            }
+            const int32_t pos_first = slot.prompt.n_tokens() - (int32_t) idx.size();
+            auto get_embd = [&](int32_t pos) -> const float * {
+                const int32_t i = pos - pos_first;
+                return i >= 0 && i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
+            };
+
+            // joint head (decision model): the scores are the first rows
+            for (int32_t i = 0; i < decision.n_scores; i++) {
+                const float * embd = i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
+                if (embd == nullptr) {
+                    send_error(slot, "failed to get embeddings", ERROR_TYPE_SERVER);
+                    return;
+                }
+                res->scores.push_back(embd[0]);
+            }
+
+            const int32_t n_embd_out = llama_model_n_embd_out(model_tgt);
+            const int32_t n_pointer  = n_embd_out / 2;
+            const float * embd_q = decision.pointer >= 0 ? get_embd(decision.pointer) : nullptr;
+            GGML_ASSERT(decision.column >= 0 && decision.column < n_embd_out);
+
+            for (const int32_t marker : decision.markers) {
+                const float * embd = get_embd(marker);
+                if (embd == nullptr || (decision.pointer >= 0 && embd_q == nullptr)) {
+                    send_error(slot, "failed to get embeddings, the question and its options must fit in one batch", ERROR_TYPE_SERVER);
+                    return;
+                }
+                if (decision.pointer < 0) {
+                    res->scores.push_back(embd[decision.column]);
+                    continue;
+                }
+                float dot = 0.0f;
+                for (int32_t i = 0; i < n_pointer; i++) {
+                    dot += embd_q[i] * embd[n_pointer + i];
+                }
+                res->scores.push_back(dot / sqrtf((float) n_pointer));
+            }
+        }
+
+        SLT_DBG(slot, "%s", "sending decision result\n");
+
+        queue_results.send(std::move(res));
+    }
+
+    void send_rerank(const server_slot & slot, const common_batch & batch) {
         auto res = std::make_unique<server_task_result_rerank>();
         res->id       = slot.task->id;
         res->index    = slot.task->index;
         res->n_tokens = slot.task->n_tokens();
 
-        for (int i = 0; i < batch.n_tokens; ++i) {
-            if (!batch.logits[i] || batch.seq_id[i][0] != slot.id) {
+        for (int i = 0; i < batch.size(); ++i) {
+            if (!batch.tokens[i].output || batch.tokens[i].seq_id != slot.id) {
                 continue;
             }
 
-            const float * embd = llama_get_embeddings_seq(ctx_tgt, batch.seq_id[i][0]);
+            const float * embd = llama_get_embeddings_seq(ctx_tgt, batch.tokens[i].seq_id);
             if (embd == NULL) {
                 embd = llama_get_embeddings_ith(ctx_tgt, i);
             }
 
             if (embd == NULL) {
-                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.token[i], batch.seq_id[i][0]);
+                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.tokens[i].id, batch.tokens[i].seq_id);
 
                 res->score = -1e6;
                 continue;
@@ -6622,6 +2652,137 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
+    // checkpoints are appended to the slot save file, after the llama state payload
+    // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
+    static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
+    static constexpr uint32_t SLOT_CKPT_VERSION = 1;
+
+    static bool ckpt_read(std::ifstream & ifs, void * dst, size_t size, size_t & n_read) {
+        if (!ifs.read((char *) dst, size)) {
+            return false;
+        }
+        n_read += size;
+        return true;
+    }
+
+    static bool ckpt_read_buf(std::ifstream & ifs, std::vector<uint8_t> & buf, size_t n_avail, size_t & n_read) {
+        uint64_t n = 0;
+        // check the size against the bytes left in the file before allocating, the size field may be corrupted
+        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
+            return false;
+        }
+        buf.resize(n);
+        return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
+    }
+
+    static void ckpt_write(std::ofstream & ofs, const void * src, size_t size, size_t & n_written) {
+        ofs.write((const char *) src, size);
+        n_written += size;
+    }
+
+    static void ckpt_write_buf(std::ofstream & ofs, const std::vector<uint8_t> & buf, size_t & n_written) {
+        const uint64_t n = buf.size();
+        ckpt_write(ofs, &n, sizeof(n), n_written);
+        if (n > 0) {
+            ckpt_write(ofs, buf.data(), n, n_written);
+        }
+    }
+
+    // returns false if the appendix could not be written completely
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        n_written = 0;
+        if (slot.prompt.checkpoints.empty()) {
+            return true;
+        }
+        std::ofstream ofs(std::filesystem::u8path(filepath), std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic   = SLOT_CKPT_MAGIC;
+        const uint32_t version = SLOT_CKPT_VERSION;
+        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write(ofs, &count,   sizeof(count),   n_written);
+        for (const auto & cur : slot.prompt.checkpoints) {
+            ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+            ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+            ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
+            ckpt_write_buf(ofs, cur.data_dft,  n_written);
+            ckpt_write_buf(ofs, cur.data_spec, n_written);
+        }
+        ofs.flush();
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
+            return false;
+        }
+        SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
+                count, (float) n_written / 1024 / 1024, filepath.c_str());
+        return true;
+    }
+
+    // returns the number of bytes consumed, 0 if there is no usable appendix
+    size_t load_slot_checkpoints(const std::string & filepath, size_t offset, server_slot & slot) const {
+        std::ifstream ifs(std::filesystem::u8path(filepath), std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
+            return 0;
+        }
+        const size_t n_avail = file_size - offset; // bytes after the llama state payload
+        size_t n_read = 0;
+        uint32_t magic   = 0;
+        uint32_t version = 0;
+        uint32_t count   = 0;
+        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_CKPT_MAGIC) {
+            return 0;
+        }
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_CKPT_VERSION ||
+            !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
+            SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+            return 0;
+        }
+        std::list<common_prompt_checkpoint> checkpoints;
+        for (uint32_t i = 0; i < count; ++i) {
+            common_prompt_checkpoint cur;
+            cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
+            if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
+                !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
+                !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
+                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
+                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
+                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
+                SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
+            if (cur.data_tgt.empty()) {
+                SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            checkpoints.push_back(std::move(cur));
+            if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
+                checkpoints.pop_front();
+            }
+        }
+        // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
+        if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back().data_dft.empty()) {
+            const bool ok = checkpoints.back().load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+            if (!ok) {
+                SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", filepath.c_str());
+                for (auto & cur : checkpoints) {
+                    cur.clear_dft();
+                }
+            }
+        }
+        slot.prompt.checkpoints = std::move(checkpoints);
+        SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filepath.c_str());
+        return n_read;
+    }
+
+    // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
@@ -6634,6 +2795,7 @@ private:
             case SERVER_TASK_TYPE_INFILL:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_DECISION:
                 {
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
@@ -6686,13 +2848,7 @@ private:
                     if (params_base.cache_idle_slots) {
                         for (auto & slot : slots) {
                             if (!slot.is_processing()) {
-                                // Auto-save (write path): persist this idle slot's KV to disk before
-                                // the in-memory cache drops it. Gated so the whole call frame is elided
-                                // when the feature is OFF; the callee re-checks all correctness guards
-                                // (fingerprint, need_sampling, LoRA, media identity, >=1 block).
-                                if (auto_cache_enabled()) {
-                                    auto_save_slot_if_useful(slot, "idle-slot-ram-evict");
-                                }
+                                idle_slot_save(slot); // fork: auto disk cache
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
                                 if (slot.prompt_save(*prompt_cache)) {
@@ -6771,6 +2927,7 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+                    metrics_result_fill(res.get()); // fork: auto disk cache
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -6819,103 +2976,44 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    // per-slot media handling (a server-wide check_no_mtmd used to 501 every manual
-                    // save under --mmproj, even for text-only slots): a text slot persists its
-                    // plain token-id list, byte-identical to the pre-media format; a media slot
-                    // persists its cell-aligned list (media cells LLAMA_TOKEN_NULL) plus a v2
-                    // .meta sidecar carrying the per-chunk identity records — the same identity
-                    // layer the auto disk cache uses.
-                    const bool slot_has_media = slot->prompt.tokens.has_media();
-                    std::vector<server_media_record> media;
-                    if (slot_has_media) {
-                        try {
-                            media = slot->prompt.tokens.extract_media_records();
-                        } catch (const std::exception & e) {
-                            // identity-less chunk (e.g. a placeholder bitmap): it could never be
-                            // re-verified or rehydrated, so the snapshot must not be persisted
-                            send_error(task, std::string("cannot save slot: ") + e.what(), ERROR_TYPE_INVALID_REQUEST);
-                            break;
-                        }
-                    }
-                    const llama_tokens tokens = slot_has_media ? slot->prompt.tokens.get_cell_tokens()
-                                                               : slot->prompt.tokens.get_text_tokens();
-                    const size_t token_count = tokens.size();
-                    const size_t nwrite = llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), token_count);
-
-                    // persist this slot's last-token logits as a sidecar (FULL/recurrent
-                    // only). Best-effort — a missing/failed sidecar simply disables the regenerate
-                    // fast-path for this snapshot. NOT folded into res->n_bytes (that contract stays
-                    // "state-file bytes only").
-                    //
-                    // CRITICAL consistency guard: only write the sidecar when the captured logits
-                    // provably belong to the EXACT state being saved, i.e. logits_last_n_tokens ==
-                    // token_count. This blocks every stale-logits path (restore-then-save with no
-                    // intervening decode; a spec-decode step that skipped the capture; a distribution
-                    // left over from a prior task on this slot object) from persisting a sidecar that
-                    // does not match the saved state — which would otherwise emit a wrong first token
-                    // on a later regenerate with nothing to catch it.
-                    if (nwrite > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
-                        if (slot->logits_last_n_tokens == (int32_t) token_count && !slot->logits_last.empty()) {
-                            const int nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-                            const size_t nwrite_logits =
-                                slot_logits_write(filepath, slot->logits_last, nv, (uint32_t) token_count);
-                            if (nwrite_logits == 0) {
-                                SLT_WRN(*slot, "%s", "failed to write logits sidecar; regenerate fast-path disabled for this snapshot\n");
-                            }
-                        } else {
-                            SLT_DBG(*slot, "no matching captured logits for this state (stamp=%d, token_count=%zu); sidecar omitted\n",
-                                    slot->logits_last_n_tokens, token_count);
-                        }
+                    if (manual_save_refused(task, filename)) { // fork: auto disk cache
+                        break;
                     }
 
-                    // Publish a .meta sidecar for EVERY manual save (text and media) so the snapshot
-                    // is auto-restorable: the auto disk cache scan indexes any .bin with a .meta, so a
-                    // manually saved snapshot is discovered and longest-prefix-restored like an auto
-                    // one (restore authority is the byte-compared tokens in the .meta). A media
-                    // snapshot carries its per-chunk identity records (v2 .meta); a text snapshot
-                    // carries an empty media list (v1). chain_hash is 0: manual units carry
-                    // user-chosen filenames and are never delta-parented. A media state file without
-                    // its sidecar is unrestorable, so a failed media .meta write withdraws the whole
-                    // unit and errors the save; a failed text .meta is a warning (the .bin is still
-                    // usable for a manual /slots restore, just not auto-restorable).
-                    if (nwrite > 0) {
-                        // message count for the msg-meta tail (chat only; text completion stays 0 /
-                        // byte-frozen v1-v2). +1 accounts for the generated reply (a manual save is a
-                        // 0-behind full cache), so trailing compaction can place it in the chain.
-                        const auto & mtask = slot->task ? slot->task : slot->task_prev;
-                        const uint32_t base_msgs = mtask ? (uint32_t) eff_msg_count(*mtask) : 0;
-                        const uint32_t msg_count = base_msgs == 0 ? 0 : base_msgs + 1;
-                        if (!slot_meta_write(filepath, cur_fp, tokens, 0, media,
-                                             /*is_node=*/false, /*parent_id=*/0, /*range_lo=*/0, /*range_hi=*/0,
-                                             msg_count, SLOT_BOUNDARY_GENERATED)) {
-                            if (slot_has_media) {
-                                std::error_code ec;
-                                std::filesystem::remove(filepath, ec);
-                                std::filesystem::remove(slot_logits_sidecar_path(filepath), ec);
-                                send_error(task, "failed to write the .meta sidecar for a media slot snapshot", ERROR_TYPE_SERVER);
-                                break;
-                            }
-                            SLT_WRN(*slot, "%s", "failed to write .meta sidecar for manual save (auto-restore disabled for this snapshot)\n");
-                        }
+                    std::vector<char> packed;
+                    try {
+                        packed = slot->prompt.tokens.serialize();
+                    } catch (const std::exception & err) {
+                        send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
+                        break;
                     }
 
-                    // enforce the bounded slot-save store (LRU by mtime). If this single
-                    // snapshot exceeds the byte cap, reject the save instead of evicting everything.
-                    // Eviction is opt-in: it runs ONLY when --slot-save-auto owns this directory as a
-                    // server-managed cache. A plain manual --slot-save-path save never deletes files.
-                    if (nwrite > 0 && auto_cache_enabled() &&
-                        (params_base.slot_save_max_count > 0 || params_base.slot_save_max_bytes > 0)) {
-                        bool oversized = false;
-                        slot_save_enforce_limits(params_base.slot_save_path,
-                                                 params_base.slot_save_max_count,
-                                                 params_base.slot_save_max_bytes,
-                                                 filepath, oversized);
-                        if (oversized) {
-                            send_error(task,
-                                       "slot snapshot exceeds --slot-save-max-mb; save rejected",
-                                       ERROR_TYPE_INVALID_REQUEST);
-                            break;
-                        }
+                    // fork: written to a per-writer temp name and renamed over the target, so a save that
+                    // fails at any point (refused, or the write itself) leaves the previous file and its
+                    // sidecars as they were. Only once the new file is complete are the old sidecars
+                    // removed: a fork-format save under the same name may have left a .meta, and the
+                    // restore dispatches on .meta, so none may outlive the file it described.
+                    GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+                    const std::string tmp = filepath + "." + std::to_string((long) getpid()) + ".manual.tmp";
+                    const size_t nwrite = llama_state_seq_save_file(
+                        ctx_tgt, tmp.c_str(), slot->id,
+                        reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+                    if (nwrite == 0) {
+                        std::error_code ec;
+                        std::filesystem::remove(tmp, ec);
+                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    // fork: appended to the temp file, so the published file is complete or absent
+                    size_t nwrite_ckpt = 0;
+                    if (!save_slot_checkpoints(tmp, *slot, nwrite_ckpt)) {
+                        std::error_code ec;
+                        std::filesystem::remove(tmp, ec);
+                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    if (!manual_save_publish(task, slot, filepath, tmp, nwrite)) { // fork: auto disk cache
+                        break;
                     }
 
                     const int64_t t_end = ggml_time_us();
@@ -6926,8 +3024,8 @@ private:
                     res->id_slot  = id_slot;
                     res->filename = filename;
                     res->is_save  = true;
-                    res->n_tokens = token_count;
-                    res->n_bytes  = nwrite;
+                    res->n_tokens = slot->prompt.tokens.size();
+                    res->n_bytes  = nwrite + nwrite_ckpt;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -6951,81 +3049,47 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    // Compose the restore chain (U9 / decision 2). Manual SAVE only ever writes a
-                    // self-contained WHOLE unit (a v1/v2 snapshot, parent 0) — the guaranteed floor —
-                    // so a unit this endpoint produced restores as a single clearing load exactly as
-                    // before. But the same directory may hold an auto-cache v3/v4 DELTA tip whose .bin
-                    // carries only cells [parent_hi, N); pointing a manual restore at one MUST NOT be
-                    // refused (decision 2). Read its node tail and, when it is a delta, walk parent
-                    // links via the SHARED auto_build_restore_chain so base + deltas compose to the
-                    // full cell set before loading — the identical path the auto restore uses, so a v4
-                    // media delta tip restores correctly here too. A missing .meta / whole snapshot
-                    // (parent 0) keeps the single-file chain; only a genuinely broken delta chain
-                    // (a parent file gone or corrupt) errors, the same way a corrupt whole unit would.
-                    std::vector<std::string> restore_chain = { filepath };
-                    {
-                        model_fp     tip_fp;
-                        llama_tokens tip_toks;
-                        std::vector<server_media_record> tip_media;
-                        uint64_t tip_parent_id = 0;
-                        uint32_t tip_range_lo  = 0;
-                        uint32_t tip_range_hi  = 0;
-                        if (slot_meta_read(filepath, cur_fp.fp_mmproj, tip_fp, tip_toks, tip_media,
-                                           &tip_parent_id, &tip_range_lo, &tip_range_hi) &&
-                            (tip_parent_id != 0 || tip_range_lo != 0)) {
-                            if (!auto_build_restore_chain(filepath, tip_toks, tip_parent_id, tip_range_lo,
-                                                          restore_chain)) {
-                                send_error(task, "Unable to restore slot: the delta snapshot's parent "
-                                                 "chain is missing or inconsistent", ERROR_TYPE_INVALID_REQUEST);
-                                break;
-                            }
-                        }
-                    }
-
-                    // Flush the slot's current KV to disk before do_slot_restore clears it to load
-                    // the chosen snapshot: the cache must never be purged without a disk copy first
-                    // (the operator may later return to this conversation or extend it). Dedup makes
-                    // this a no-op when the state was already persisted.
-                    if (auto_cache_enabled()) {
-                        auto_save_slot_if_useful(*slot, "pre-restore");
-                    }
-
-                    // Shared restore body (also used by the transparent auto-restore path): loads the
-                    // composed chain into seq slot->id, sets just_restored + restored_logits, rebuilds
-                    // the FULL-model checkpoint. On a load failure the slot seq is cleared and we error.
-                    size_t token_count = 0;
-                    size_t nread = 0;
-                    if (!do_slot_restore(*slot, restore_chain, &token_count, &nread)) {
-                        send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
+                    if (manual_restore_meta(task, slot, id_slot, filename, filepath, t_start)) { // fork: auto disk cache
                         break;
                     }
 
-                    // media snapshots: rebuild the prompt's media chunks as stubs from the v2
-                    // .meta sidecar — without them the restored NULL cells are untraversable.
-                    // Any rehydration failure drops the loaded state entirely (a half-rehydrated
-                    // slot must never survive to serve requests) and errors with the reason.
-                    {
-                        std::string err;
-                        if (!manual_restore_rehydrate_media(*slot, filepath, err)) {
-                            auto_restore_drop(*slot);
-                            send_error(task, "cannot restore media snapshot: " + err, ERROR_TYPE_INVALID_REQUEST);
-                            break;
+                    size_t nread = 0;
+                    try {
+                        size_t n_packed = 0;
+                        llama_tokens packed;
+                        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
+                        if (nread != 0) {
+                            packed.resize(std::max<size_t>(1, n_packed));
+                            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
                         }
+                        if (nread == 0) {
+                            throw std::runtime_error("No available space in KV cache or invalid slot save file");
+                        }
+                        packed.resize(n_packed);
+
+                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+
+                        manual_restore_check_fp(filepath, restored); // fork: auto disk cache
+
+                        if (restored.size() > (size_t) slot->n_ctx) {
+                            throw std::runtime_error("Restored prompt does not fit in the slot context");
+                        }
+
+                        if (!restored.validate(ctx_tgt)) {
+                            throw std::runtime_error("Invalid tokens in slot save file");
+                        }
+
+                        slot->prompt.clear();
+                        slot->prompt.tokens = std::move(restored);
+                    } catch (const std::exception & err) {
+                        slot->prompt_clear();
+                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                        break;
                     }
 
-                    // SWA models (PART seq_rm, n_swa > 0): reconstruct a checkpoint at the restored
-                    // position, mirroring auto_restore_into_slot — the downstream checkpoint search
-                    // finds none in a fresh process and would force a full re-process on the next
-                    // request, silently discarding the restore. (FULL models get theirs inside
-                    // do_slot_restore; non-SWA attention models skip the checkpoint machinery.)
-                    if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa_mem > 0) {
-                        const auto ckpt_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
-                        const auto ckpt_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id);
-                        if (ckpt_pos_min >= 0) {
-                            slot->prompt.checkpoints.clear();
-                            create_checkpoint(*slot, 0, ckpt_pos_min, ckpt_pos_max);
-                        }
-                    }
+                    // nread is the end offset of the llama state payload within the file
+                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                    manual_restore_finish(slot, filepath, nread_ckpt > 0); // fork: auto disk cache
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -7035,8 +3099,8 @@ private:
                     res->id_slot  = id_slot;
                     res->filename = filename;
                     res->is_save  = false;
-                    res->n_tokens = token_count;
-                    res->n_bytes  = nread;
+                    res->n_tokens = slot->prompt.tokens.size();
+                    res->n_bytes  = nread + nread_ckpt;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -7055,8 +3119,7 @@ private:
                         break;
                     }
 
-                    // Erase token cache (a media slot erases exactly like a text one: the cell list
-                    // and its media records are dropped together)
+                    // Erase token cache
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
@@ -7175,6 +3238,7 @@ private:
 #endif
 
     void update_slots() {
+        aw_def_trickle(); // an overdue deferred copy advances a slice per iteration
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -7201,6 +3265,9 @@ private:
 
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
+
+                metrics_flush_idle();
+
                 return; // skip further processing
 
             } else {
@@ -7215,10 +3282,12 @@ private:
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
-            batch.render();
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
+
+            // the batch is half-built and not rendered, skip now to avoid UB
+            return;
         }
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
@@ -7242,7 +3311,6 @@ private:
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
 
-        llama_batch batch_view;
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
@@ -7251,8 +3319,8 @@ private:
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
-                batch_view = batch.get_view(off, n_tokens);
-                bool ok = decode(n_batch, off, batch_view);
+                batch.render(off, n_tokens);
+                bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -7275,7 +3343,7 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
-                post_decode(n_tokens, off, batch_view);
+                post_decode(n_tokens, off);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -7283,34 +3351,7 @@ private:
             }
         }
 
-        // ===== MID-PREFILL SHARED-CONTEXT BASE whole-save (Option A) =====================
-        // Runs AFTER the decode loop, so every batch chunk has been llama_decode'd and the KV
-        // cells for the tokens added in pre_decode() actually exist. A slot armed at B_ctx and now
-        // resident at EXACTLY [0, B_ctx) (clamped by the prefill loop, still SLOT_STATE_PROCESSING_
-        // PROMPT because B_ctx < N is a strict prefix) holds the true whole state at B_ctx: whole-
-        // save it ONCE, then disarm so the slot prefills [B_ctx, N) normally. post_decode() is NOT a
-        // viable hook — a still-prefilling slot has i_batch == -1 and is skipped by its
-        // is_inside_view() early-return. Cost when nothing is armed: one cheap slot scan.
-        for (auto & slot : slots) {
-            if (slot.state == SLOT_STATE_PROCESSING_PROMPT &&
-                slot.ctx_save_pos > 0 &&
-                slot.prompt.n_tokens() == slot.ctx_save_pos) {
-                auto_save_context_base(slot);
-                slot.ctx_save_pos = -1; // one-shot: neither re-clamp nor re-save this task
-            }
-            if (slot.state == SLOT_STATE_PROCESSING_PROMPT &&
-                slot.media_save_pos > 0 &&
-                slot.prompt.n_tokens() == slot.media_save_pos) {
-                auto_save_media_boundary(slot);
-                slot.media_save_pos = -1; // one-shot: neither re-clamp nor re-save this task
-            }
-            if (slot.state == SLOT_STATE_PROCESSING_PROMPT &&
-                !slot.trailing_saves.empty() &&
-                slot.prompt.n_tokens() == slot.trailing_saves.front().pos) {
-                auto_save_trailing_point(slot); // pops the fired point; the prefill then continues to the next
-            }
-        }
-        // ===== end MID-PREFILL BASE =====================================================
+        prefill_nodes_save(); // fork: auto disk cache
     }
 
     void pre_decode() {
@@ -7354,15 +3395,6 @@ private:
                 n_discard = std::clamp(n_discard, 0, std::max(0, n_left - 1));
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
-
-                // Flush the full pre-shift state to disk before the seq_rm below discards
-                // [n_keep, n_keep + n_discard): the cache must never be shifted/purged/truncated
-                // without a disk copy first (a later return to the un-shifted prompt, a context
-                // extension, or another branch may need it). Dedup makes this a no-op when the
-                // state was already persisted.
-                if (auto_cache_enabled()) {
-                    auto_save_slot_if_useful(slot, "pre-context-shift");
-                }
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
@@ -7422,6 +3454,9 @@ private:
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
 
+                    // stale candidates: a replay never reads them, a new draft refills them
+                    slot.spec_draft_q.clear();
+
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
                         if (use_ckpt_tgt) {
@@ -7441,6 +3476,8 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
+                        const bool spec_reject = slot.use_spec_rejection();
+
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_max,
@@ -7448,6 +3485,9 @@ private:
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
+                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .temp     = */ slot.task->params.sampling.temp,
+                            /* .seed     = */ slot.task->params.sampling.seed,
                         };
 
                         drafting.push_back(&slot);
@@ -7457,8 +3497,10 @@ private:
         });
 
         // generate the actual drafts (if any)
-        {
-            common_speculative_draft(spec.get());
+        if (!drafting.empty()) {
+            queue_tasks.yield_to_queue([&]() {
+                common_speculative_draft(spec.get());
+            });
         }
 
         // make checkpoints if needed
@@ -7466,14 +3508,14 @@ private:
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
-            slot.n_draft_total += draft.size();
+            slot.stats.n_draft_tokens += draft.size();
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
             if (ctx_dft) {
                 if (use_ckpt_dft) {
-                    ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
@@ -7524,6 +3566,7 @@ private:
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
+            int  n_aw_deferred = 0; // new tasks waiting for a queued prefix to be published
 
             iterate(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
@@ -7553,9 +3596,11 @@ private:
                     const auto n_tokens_prev = batch.size();
 
                     // TODO: maybe move branch to outside of this loop in the future
+                    if (slot.state == SLOT_STATE_STARTED && auto_pending_defer(slot, input_tokens)) {
+                        n_aw_deferred++;
+                        return; // stays STARTED: re-checked next iteration, the other slots keep running
+                    }
                     if (slot.state == SLOT_STATE_STARTED) {
-                        slot.t_start_process_prompt = ggml_time_us();
-                        slot.t_start_generation = 0;
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -7592,7 +3637,7 @@ private:
 
                         // TODO: support memory-less logits computation
                         if (slot.task->need_logits() && !llama_get_memory(ctx_tgt)) {
-                            send_error(slot, "the current context does not logits computation. skipping", ERROR_TYPE_SERVER);
+                            send_error(slot, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
                             slot.release();
                             return;
                         }
@@ -7630,185 +3675,37 @@ private:
                                 return;
                             }
 
-                            if (slot.task->params.cache_prompt) {
+                            // the outputs of a decision are read from one batch
+                            const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+                            if (n_decision_first >= 0 && slot.task->n_tokens() - n_decision_first > n_batch) {
+                                send_error(slot,
+                                           string_format("the question and its options (%d tokens) are too large to process. "
+                                                         "increase the batch size (current batch size: %d)",
+                                                         slot.task->n_tokens() - n_decision_first, n_batch),
+                                           ERROR_TYPE_INVALID_REQUEST);
+                                slot.release();
+                                return;
+                            }
+
+                            const bool is_stateless_task = slot.task->type == SERVER_TASK_TYPE_EMBEDDING || slot.task->type == SERVER_TASK_TYPE_RERANK;
+
+                            shared_prefix_note(slot); // fork: auto disk cache
+
+                            if (slot.task->params.cache_prompt && !is_stateless_task) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
-                                // Flush the slot's full current state to disk BEFORE anything below can
-                                // destroy it: the auto-restore may CLEAR the slot to load a disk
-                                // snapshot, and keep_first(n_past) + the seq_rm after it truncate the
-                                // divergent tail [n_past, old_end). When the incoming prompt does not
-                                // match the resident cache (n_past < size) that tail would otherwise be
-                                // lost - the get_available_slot save only fires for f_keep < 0.5 or an
-                                // LRU pick, so a [0.5, 1.0) branch point is never saved there. A pure
-                                // extension (n_past == size) has no tail, so this is a no-op; the
-                                // callee's dedup makes it cheap whenever the state was already persisted.
-                                // A just-restored state is itself already on disk (auto or manual
-                                // snapshot), so re-saving it here would only duplicate a multi-GB file.
-                                if (auto_cache_enabled() && !slot.just_restored && n_past < (int) slot.prompt.tokens.size()) {
-                                    auto_save_slot_if_useful(slot, "pre-truncation");
+                                auto_restore_lookup(slot, input_tokens, n_past); // fork: auto disk cache
+
+                                // the children start from the shared prefix, do not go past it
+                                if (slot.task->n_tokens_shared > 0) {
+                                    n_past = std::min(n_past, slot.task->n_tokens_shared);
                                 }
 
-                                // A just-restored state whose continuation must roll the resident
-                                // sequence back past the memory's limit is unusable HERE: do_slot_restore
-                                // cleared its context checkpoints, so the checkpoint search below cannot
-                                // salvage the over-limit rollback (the seq_rm would abort, see the
-                                // do_reset guard). Clear it so the auto-restore below treats the slot as
-                                // empty and loads the longest on-disk snapshot that IS a legal restore
-                                // (whole-prefix for FULL/RS, block-clamped for PART) instead of falling
-                                // through to a cold prefill. The resident state is itself a disk
-                                // snapshot, so clearing it loses nothing.
-                                if (slot.just_restored) {
-                                    const llama_pos resident_rollback = slot.prompt.tokens.pos_next() - n_past;
-                                    const bool resident_rollback_too_far =
-                                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
-                                         resident_rollback > (llama_pos) llama_n_rs_seq(ctx_tgt));
-                                    if (resident_rollback_too_far) {
-                                        SLT_INF(slot, "resident restored state needs a %d-token rollback beyond the memory's limit; clearing it so auto-restore can load a usable snapshot\n", resident_rollback);
-                                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
-                                        slot.prompt.tokens.clear();
-                                        slot.prompt.checkpoints.clear();
-                                        slot.just_restored = false;
-                                        n_past = 0;
-                                    }
+                                // the outputs of a decision are read from the batch, so its first position must be evaluated
+                                if (n_decision_first >= 0) {
+                                    n_past = std::min(n_past, n_decision_first);
                                 }
-
-                                // ===== AUTO-RESTORE: cold/cross-process KV reuse from disk (opt-in) ==========
-                                // If the in-memory match (n_past) is POOR and the disk index holds a snapshot
-                                // whose persisted tokens are a verified, fingerprint-matching, longer prefix of
-                                // this request, restore it INTO the slot and RECOMPUTE n_past so all downstream
-                                // machinery runs unchanged — agnostic to HOW the tokens arrived. Media requests
-                                // look up exactly like text ones: the chain hashes fold each chunk's identity
-                                // record, and auto_restore_into_slot byte-verifies the cells PLUS every media
-                                // record (id/shape/type) before any multi-GB load, falling back to a normal
-                                // prefill on any mismatch/failure (invariants 2/3/4). (An earlier revision
-                                // gated this block on !slot.prompt.tokens.has_media() — which tested the
-                                // slot's STALE PREVIOUS prompt, not the request; no request property replaces
-                                // it, media requests are simply first-class now.)
-                                if (auto_cache_enabled()
-                                        && slot.task->need_sampling()        // generative only (not embed/rerank)
-                                        && slot.alora_invocation_start <= 0      // aLoRA caching bound (mirror below)
-                                        && are_lora_equal(slot.lora, params_base.lora_adapters)) { // fp captures global LoRA (invariant 3)
-                                    // Try candidates best-first (longest usable snapshot first). Each
-                                    // rejected candidate costs only a small .meta read + byte-compare; the
-                                    // multi-GB state loads only once a candidate passes its gates. This
-                                    // fall-through is what stops a longer superset snapshot (unusable by a
-                                    // FULL model, which needs a whole-prefix match) from shadowing a shorter
-                                    // usable one at the same boundary. Media requests look up first-class:
-                                    // auto_index_lookup folds each chunk's identity into the boundary hashes.
-                                    auto_log_trailing_state(slot, "pre-restore");
-                                    // Fetch ALL indexed prefix candidates for the log (SIZE_MAX), so every
-                                    // usable cache is visible, not just the 4 the restore is capped at. The
-                                    // restore loop below is still limited to AUTO_MAX_RESTORE_ATTEMPTS.
-                                    const auto cands = auto_index_lookup(input_tokens, /*max_attempts=*/SIZE_MAX);
-                                    int restored = 0;
-                                    // INFO log: the in-memory cache the candidates are compared against, and
-                                    // each candidate's tail, so the extra-token divergence is directly visible.
-                                    {
-                                        const auto mem_cells = slot.prompt.tokens.get_cell_tokens();
-                                        const size_t mem_n = mem_cells.size();
-                                        const llama_token mem_t1 = mem_n >= 2 ? mem_cells[mem_n - 2] : -1;
-                                        const llama_token mem_t0 = mem_n >= 1 ? mem_cells[mem_n - 1] : -1;
-                                        SLT_INF(slot, "auto-restore: in-memory cache %zu tokens (last2=%d,%d), request %zu tokens; %zu candidate(s)\n",
-                                                mem_n, (int) mem_t1, (int) mem_t0, input_tokens.size(), cands.size());
-                                    }
-                                    // per-candidate result for the restore log (one per line). usable means the
-                                    // candidate is a complete verified prefix (passed the divergence, fingerprint
-                                    // and block-alignment gates) and was skipped only at the margin or restore
-                                    // floor because the in-memory cache is already at least as good - it is a real,
-                                    // restorable cache, just not a better one. The divergence/fingerprint/etc.
-                                    // rejections are unusable (not a valid prefix). Every indexed candidate is
-                                    // VERIFIED (cheap .meta read + byte-compare only) so the reported prefix is
-                                    // real - there is no "not attempted" placeholder that never actually checked
-                                    // the candidate.
-                                    struct cand_result {
-                                        std::string fname;
-                                        std::string reason;
-                                        int         n_keep = 0;   // verified prefix length (0 = not a valid prefix)
-                                        bool        usable = false;
-                                    };
-                                    std::vector<cand_result> cand_results;
-                                    // Phase 1: verify every candidate cheaply. No state file is opened, no slot
-                                    // is touched, so this pass is side-effect free and every candidate gets a
-                                    // real verified-prefix stat. The candidate list is already best-first
-                                    // (longest verified boundary first), so the first candidate that verifies
-                                    // to a strictly longer prefix than the in-memory match is the one to load.
-                                    for (const auto & cand : cands) {
-                                        const std::string fname = std::filesystem::path(cand.state_path).filename().string();
-                                        std::string rej_reason;
-                                        const int n_keep_disk = auto_verify_candidate(cand, input_tokens, (int) n_past, &rej_reason);
-                                        const bool usable = n_keep_disk > 0 &&
-                                                            (rej_reason.rfind("in-memory match", 0) == 0 ||
-                                                             rej_reason.rfind("verified match", 0) == 0 ||
-                                                             rej_reason.empty());
-                                        // usable: it IS a valid prefix of the request (it verified to >0), even if
-                                        // the margin/floor skipped it because in-memory was already as good.
-                                        cand_results.push_back({fname, rej_reason.empty() ? "verified prefix" : rej_reason,
-                                                                n_keep_disk, usable});
-                                    }
-                                    // Phase 2: restore the best verified candidate. The list is best-first, so
-                                    // the first candidate that verified to a strictly longer prefix than the
-                                    // in-memory match is the one that beats the resident cache. Restoring it is
-                                    // the only place a multi-GB state file is opened. auto_restore_into_slot may
-                                    // CLEAR the slot and then fail (corrupt/short .bin, KV-capacity exceeded,
-                                    // racing eviction); after any attempt n_past is recomputed unconditionally
-                                    // so a cleared-but-failed restore falls back to a clean cold prefill.
-                                    for (const auto & cand : cands) {
-                                        const std::string fname = std::filesystem::path(cand.state_path).filename().string();
-                                        std::string rej_reason;
-                                        const int n_keep_disk = auto_verify_candidate(cand, input_tokens, (int) n_past, &rej_reason);
-                                        // only a candidate that is a verified prefix AND beats the in-memory
-                                        // match (reason empty) is worth paying a multi-GB load for. A
-                                        // margin/floor-gated one would be refused inside auto_restore_into_slot
-                                        // anyway, and a later, shorter candidate cannot beat it.
-                                        if (n_keep_disk <= 0 || !rej_reason.empty()) {
-                                            continue;
-                                        }
-                                        restored = auto_restore_into_slot(slot, cand, input_tokens, (int) n_past, &rej_reason);
-                                        n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
-                                        if (restored > 0) {
-                                            // mark this candidate as the restored one in the stats
-                                            for (auto & r : cand_results) {
-                                                if (r.fname == fname) {
-                                                    r.reason = "restored";
-                                                    r.usable = true;
-                                                    r.n_keep = n_keep_disk;
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    // Per-request restore stats at INFO level (visible without --verbose):
-                                    // EVERY indexed prefix candidate is listed (one per line) with its REAL
-                                    // verified-prefix value and outcome - restored / verified prefix (usable but
-                                    // not loaded) / rejected - so the full set of usable caches is visible, not
-                                    // just the ones the capped restore tried.
-                                    const size_t n_usable = (size_t) std::count_if(cand_results.begin(), cand_results.end(),
-                                                                                   [](const cand_result & r) { return r.usable; });
-                                    const size_t n_suffix = input_tokens.size() - (size_t) std::max(n_past, 0);
-                                    const bool have_mem = n_past > 0;
-                                    if (cands.empty()) {
-                                        SLT_INF(slot, "auto-restore: no indexed disk-snapshot candidates for this %zu-token request; %s\n",
-                                                input_tokens.size(),
-                                                have_mem ? "reusing the in-memory cache" : "full prefill (no in-memory cache either)");
-                                    } else {
-                                        if (restored == 0) {
-                                            SLT_INF(slot, "auto-restore: %zu candidate(s) for this %zu-token request, %zu usable; %s (%d tokens), prefilling the %zu-token suffix\n",
-                                                    cands.size(), input_tokens.size(), n_usable,
-                                                    have_mem ? "reusing the in-memory cache" : "full prefill (no in-memory cache either)",
-                                                    have_mem ? n_past : 0, n_suffix);
-                                        } else {
-                                            SLT_INF(slot, "auto-restore: %zu candidate(s) for this %zu-token request; restored %d tokens from disk\n",
-                                                    cands.size(), input_tokens.size(), restored);
-                                        }
-                                        for (const auto & r : cand_results) {
-                                            SLT_INF(slot, "auto-restore:   [%s] %s (verified prefix %d): %s\n",
-                                                    r.usable ? "usable  " : "unusable", r.fname.c_str(), r.n_keep, r.reason.c_str());
-                                        }
-                                    }
-                                }
-                                // ===== end AUTO-RESTORE =====================================================
 
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {
@@ -7896,144 +3793,9 @@ private:
                                                          ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
                             const auto pos_min_thold = std::max(0, pos_next - (pos_min_is_tail ? 0 : n_swa) - (has_new_tokens ? 0 : 1));
 
-                            // ===== restore-continue (regenerate fast-path) ==============================
-                            // A just-restored FULL/recurrent slot receiving the EXACT restored tokens (no
-                            // suffix) cannot rewind its memory: the normal path would re-decode into the
-                            // already-occupied sequence and crash (the pure-recurrent gate at the relaxed
-                            // checkpoint predicate below is FALSE for this case, so just_restored would never
-                            // be consumed and [TAG_PROMPT_LOGITS] would decrement n_past and re-decode into
-                            // the occupied sequence). Detect that case here, BEFORE the n_past>0 guard, and:
-                            //   - if we have the saved next-token logits: emit the first token with NO decode,
-                            //     keeping the full restored state, then continue normal autoregression;
-                            //   - otherwise: fall back to a SAFE clear-then-reprefill (never crash).
-                            // Gated so it is unreachable for non-recurrent models, with-suffix requests
-                            // and non-generative slots. Media prompts DO reach it: the auto path never
-                            // had a server-wide mtmd gate (and the manual /slots endpoints now gate
-                            // per-slot), so a byte-identical media resend on a FULL-seq_rm model
-                            // restores its whole snapshot and lands exactly here.
-                            // The body is media-safe by construction:
-                            // init_sampler skips LLAMA_TOKEN_NULL cells, and the speculative begin feeds
-                            // get_text_tokens() (the media-safe accessor), never get_tokens(). With-suffix
-                            // restore reuse is left entirely to the unchanged relaxed-predicate path below.
-                            // NOTE: cache_prompt==false sets n_past=0 above, so this gate (which
-                            // requires n_past == task->n_tokens()) is naturally not entered for a
-                            // no-cache request; that case safely takes the normal full-clear +
-                            // reprefill path (common_context_seq_rm at [p0,-1) empties the restored
-                            // sequence first), so regenerate degrades to a cold reprefill, never a crash.
-                            // No `n_past < n_ctx` clause: the fast path emits with NO decode so it
-                            // needs no free context slot; a full-n_ctx no-suffix restore is handled
-                            // here rather than falling through to a zero-token-added crash window.
-                            if (slot.just_restored &&
-                                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
-                                slot.task->need_sampling() &&
-                                slot.alora_invocation_start <= 0 &&
-                                n_past == slot.task->n_tokens() &&
-                                n_past == (int) slot.prompt.n_tokens()) {
-
-                                slot.just_restored = false; // one-shot consume (this path owns it)
-
-                                if (!slot.restored_logits.empty()) {
-                                    // --- fast path: emit first token from saved logits, no decode ---
-                                    // the stats clock must be running before the accounting below;
-                                    // it normally starts at the STARTED transition, but start it here
-                                    // if this pass reached the fast path without it
-                                    if (!slot.stats.is_set()) {
-                                        slot.stats.update_prompt_start();
-                                    }
-                                    slot.stats.n_prompt_cached    = n_past; // entire prompt "reused"
-                                    slot.stats.n_prompt_processed = 0;      // prompt_n = 0 => observable reuse signal
-
-                                    // prime the sampler over the full restored prompt (penalties/grammar
-                                    // history), exactly as the normal DONE_PROMPT transition (init_sampler) would.
-                                    slot.stats.n_gen = 0;
-                                    slot.init_sampler();
-
-                                    slot.state   = SLOT_STATE_GENERATING;
-                                    slot.i_batch = -1;
-
-                                    // rebuild the (cold, unsaved) draft context for the restored prompt,
-                                    // mirroring the normal prompt-done transition.
-                                    if (slot.can_speculate()) {
-                                        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
-                                    }
-
-                                    const int nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-                                    const llama_token id = common_sampler_sample_from_logits(
-                                            slot.smpl.get(), slot.restored_logits.data(), nv, /*grammar_first=*/false);
-                                    slot.restored_logits.clear(); // consumed
-
-                                    common_sampler_accept(slot.smpl.get(), id, true);
-
-                                    // mirror the generation accounting from the normal sample path
-                                    // (upstream: stats.n_gen, then update_prompt_last() on the first
-                                    // token, then update_gen_last()). No prompt metrics are queued:
-                                    // this path processes zero prompt tokens by construction.
-                                    const int64_t t_current = ggml_time_us();
-                                    slot.stats.n_gen += 1;
-                                    if (slot.stats.n_gen == 1) {
-                                        slot.stats.update_prompt_last();
-                                        slot.t_print_last = t_current;
-                                        slot.n_gen_last   = 0;
-                                    }
-                                    slot.stats.update_gen_last();
-
-                                    if (slot.task->params.stream) {
-                                        // mirror the normal prompt-start streaming signal exactly so a
-                                        // return_progress client still gets its initial 0% progress event
-                                        if (slot.task->params.return_progress) {
-                                            send_partial_response(slot, {}, true);
-                                        } else {
-                                            // signal HTTP to send the headers (200 status)
-                                            send_partial_response(slot, {}, false, true);
-                                        }
-                                    }
-
-                                    completion_token_output result;
-                                    result.tok  = id;
-                                    // inline of the accept_special_token lambda (defined later in this method,
-                                    // out of scope here): keep special tokens iff the server allows specials
-                                    // or the request explicitly preserves this token.
-                                    const bool keep_special =
-                                        params_base.special ||
-                                        slot.task->params.sampling.preserved_tokens.find(result.tok) !=
-                                            slot.task->params.sampling.preserved_tokens.end();
-                                    result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, keep_special);
-                                    result.prob         = 1.0f;
-
-                                    // First-token logprobs (n_probs>0): the post-sampling variant reads the
-                                    // candidate set (cur_p), which common_sampler_sample_from_logits leaves
-                                    // populated — so we can serve it exactly as the normal path does. The
-                                    // pre-sampling variant reads raw ctx logits at a decode index we bypass
-                                    // here; idx=-1 is passed but populate_token_probs() only uses idx in that
-                                    // branch, so we restrict the call to post_sampling to stay correct.
-                                    if (slot.task->params.sampling.n_probs > 0 && slot.task->params.post_sampling_probs) {
-                                        populate_token_probs(slot, result, /*post_sampling=*/true, params_base.special, /*idx=*/-1);
-                                    }
-
-                                    if (!process_token(result, slot)) {
-                                        slot.print_timings();
-                                        send_final_response(slot);
-                                        metrics_on_prediction(slot);
-                                        slot.release();
-                                    }
-
-                                    SLT_INF(slot, "%s", "restore-continue: emitted first token from saved logits (prompt_n=0)\n");
-                                    return; // skip the rest of prompt-batch building for this slot; iterate() proceeds to the next
-                                }
-
-                                // --- safe fallback: no valid sidecar -> clear restored seq, then reprefill ---
-                                // FULL models support full-sequence removal; clearing first guarantees the
-                                // subsequent reprefill writes into an EMPTY sequence instead of re-decoding
-                                // into the already-occupied restored state (which is the crash being fixed).
-                                SLT_WRN(slot, "%s", "restore-continue: no saved logits; clearing restored state and re-prefilling\n");
-                                llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
-                                slot.prompt.tokens.clear();
-                                slot.prompt.checkpoints.clear();
-                                n_past   = 0;
-                                pos_next = 0; // mirror the do_reset path; keep the stale full-length value from leaking into the checkpoint-erase loop below
-                                // fall through to the normal guard below with an empty sequence (safe)
+                            if (restore_continue(slot, n_past, pos_next)) { // fork: auto disk cache
+                                return;
                             }
-                            // ===== end restore-continue =================================================
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -8085,68 +3847,7 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                // Consume just_restored UNCONDITIONALLY, before the gate: the tail-aware threshold
-                                // makes the gate false for the restore-plus-suffix case, so a consume inside the
-                                // gate would leave the flag set. It is also cleared in server_slot::reset(), which
-                                // bounds an unconsumed flag to the task that owns it: this consume sits inside the
-                                // `n_past > 0 && n_past <= prompt.n_tokens()` block, which a fully divergent or
-                                // cache_prompt == false task never enters.
-                                const bool slot_was_restored = slot.just_restored; slot.just_restored = false;
-
-                                // A just-restored WINDOW memory (PART, in practice SWA) that is being
-                                // strictly EXTENDED needs no rewind at all, so skip the search below
-                                // entirely. Every position the model can attend to from n_past is
-                                // present: llama_kv_cache::state_write persists exactly the unmasked
-                                // window [n_past - n_swa, n_past). This is NOT the same cell set a live
-                                // slot holds, and the difference is the whole reason the gate misfires
-                                // here: find_slot only marks an SWA-masked cell REUSABLE, it does not
-                                // erase it, and the SWA sub-cache is sized PAD(min(size_base, n_swa *
-                                // (unified ? n_seq_max : 1) + n_ubatch), 256) — normally > n_swa, though
-                                // NOT when size_base < n_swa (a tiny --ctx-size), where the min clamps it.
-                                // In the normal case a live slot still physically holds older positions
-                                // and reports a pos_min strictly BELOW pos_min_thold, which keeps the gate
-                                // shut for it. A restored slot reports pos_min == n_past - n_swa ==
-                                // pos_min_thold, so the gate opens.
-                                // The search can only do harm here: the ONLY checkpoint such a slot has is the one
-                                // synthesised from the LIVE window after the restore (do_slot_restore
-                                // clears the list for every class, then auto_restore_into_slot and the
-                                // manual SWA branch each create one — or NONE under --ctx-checkpoints 0,
-                                // where create_checkpoint now returns early), whose pos_min IS the window
-                                // start L - n_swa, the same expression as pos_min_thold when
-                                // has_new_tokens. The acceptance test is
-                                // `cur.pos_min == 0 || cur.pos_min < pos_min_thold`, and the second
-                                // disjunct is then false, so do_reset fires and the SWA disk restore is
-                                // loaded and thrown away. NOT universal, and the first disjunct is why:
-                                // when L <= n_swa_mem nothing was masked at save time, pos_min == 0, and
-                                // the checkpoint IS accepted (losing one position rather than everything).
-                                // That regime is narrow — the save floor is
-                                // max(slot_save_block, slot_save_min_tokens), so on gemma-26b-a4b
-                                // (n_swa 1024, floor 1024) it needs L == 1024 exactly — and it widens only
-                                // for n_swa > 1024 or a lowered --slot-save-min-tokens. The measured
-                                // production case (13,611 tokens, n_swa 1024) is the regime above.
-                                // The four terms, exactly: (1) the slot carries a restore no earlier task
-                                // consumed, i.e. an auto-restore performed for THIS task or a manual
-                                // /slots restore with no task since (server_slot::reset() clears the flag,
-                                // which bounds it to one task); (2) the
-                                // request strictly extends it, so no rewind is needed; (3) pos_min is a
-                                // real window start, NOT a tail, so FULL and RS keep the unchanged path,
-                                // because for them the search is what keeps the NOTE's GGML_ABORT
-                                // unreachable; (4) the restored KV ends exactly at n_past, so nothing
-                                // above it needs removing (a diverging manual /slots restore has
-                                // n_past < prompt.n_tokens() and still takes the search).
-                                // Inert for PART with n_swa == 0 (no checkpoints are ever created for it,
-                                // and pos_min == 0 keeps the gate closed) and under --swa-full (n_swa == 0
-                                // makes pos_min_thold == pos_next, gate closed).
-                                // KNOWN GAP, deliberately not covered: the SWA EXACT-resend case
-                                // (has_new_tokens false) keeps today's behaviour, checkpoint rejected by
-                                // one position, cold reprefill. Covering it would need either an
-                                // off-by-one relaxation of the acceptance test or widening this skip to a
-                                // path a warm slot does not take, which is the class of change that
-                                // produced this file's incident history. Extension is the case with
-                                // production evidence.
-                                const bool restored_extend_only = slot_was_restored && has_new_tokens &&
-                                                                  !pos_min_is_tail &&
-                                                                  n_past == slot.prompt.n_tokens();
+                                const bool restored_extend_only = restored_extend_only_get(slot, has_new_tokens, pos_min_is_tail, n_past); // fork: auto disk cache
 
                                 if (pos_min >= pos_min_thold && !restored_extend_only) {
                                     // search for a context checkpoint
@@ -8172,8 +3873,18 @@ private:
 
                                     if (!do_reset) {
                                         // restore the context checkpoint
-                                        it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                        it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        if (!it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                            !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                            if (it->id_task != -1) {
+                                                GGML_ABORT("failed to restore context checkpoint\n");
+                                            }
+                                            // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
+                                            SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                                            do_reset = true;
+                                        }
+                                    }
+
+                                    if (!do_reset) {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, it->data_spec);
 
@@ -8183,36 +3894,10 @@ private:
                                     }
 
                                     if (do_reset) {
-                                        // A disk-restored state whose continuation must roll the resident
-                                        // sequence back past the memory's limit cannot keep n_past: the
-                                        // seq_rm after keep_first below would ggml_abort (FULL cannot roll
-                                        // back at all; RS is bounded by n_rs_seq). A manual load that does
-                                        // not match the request must never crash, so fall back to a cold
-                                        // re-processing of the whole prompt instead of keeping n_past.
-                                        const llama_pos rollback = slot.prompt.tokens.pos_next() - n_past;
-                                        const bool rollback_too_far =
-                                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
-                                             rollback > (llama_pos) llama_n_rs_seq(ctx_tgt));
-
-                                        if (slot_was_restored && !rollback_too_far) {
-                                            // After an auto-restore the KV already holds the restored
-                                            // prefix and checkpoints were cleared, so do_reset (no
-                                            // checkpoint found) must NOT discard it — keep n_past so
-                                            // only the suffix is processed. Resetting to 0 here would
-                                            // wipe the restored KV and reprocess the entire prompt,
-                                            // defeating the restore.
-                                            SLT_INF(slot, "no checkpoint found but slot was disk-restored, keeping n_past = %d\n", n_past);
-                                        } else {
-                                            if (slot_was_restored) {
-                                                SLT_WRN(slot, "disk-restored state needs a %d-token rollback, beyond the memory's rollback limit - forcing full prompt re-processing\n", rollback);
-                                            } else {
-                                                SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
-                                                        "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
-                                            }
-                                            pos_next = 0;
-                                            n_past = 0;
-                                        }
+                                        SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                                "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                        pos_next = 0;
+                                        n_past = 0;
                                     }
                                 }
                             }
@@ -8246,142 +3931,20 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
-                        slot.n_prompt_tokens_cache = n_past;
-                        slot.n_prompt_tokens_processed = 0;
+                        // for the periodic checkpoints: did this task restore from disk, and how much did the slot hold
+                        const bool    restored_now  = slot.n_auto_restored_pending > 0;
+                        const int32_t n_resident    = (int32_t) slot.prompt.n_tokens();
+                        const int32_t restored_unit = restored_now ? (int32_t) slot.disk_unit_pending : -1;
+
+                        slot.stats.n_prompt_cached    = n_past;
+                        slot.stats.n_prompt_processed = 0;
+                        auto_restore_account(slot, n_past);
+
+                        metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
 
-                        // ===== ARM the mid-prefill shared-context base save (Option A) ==============
-                        // Reset here first (STARTED runs exactly once per task) so a target left over
-                        // from a released/aborted task never leaks into slot reuse. Then arm iff this is
-                        // a COLD prefill of a text-only generative request that has a block-aligned
-                        // first-user boundary B_ctx clearing the floor and strictly inside the prompt.
-                        // The prefill loop clamps the batch at B_ctx; the post-decode hook whole-saves
-                        // [0, B_ctx) when the slot is resident at exactly B_ctx. Because the resident
-                        // sequence IS the true whole state at B_ctx, the whole-save is sound for dense,
-                        // SWA AND recurrent/hybrid — there is NO model-class gate (unlike the old
-                        // idle-flush [0,B) sub-range checkpoint this replaces).
-                        slot.ctx_save_pos = -1;
-                        if (auto_cache_enabled() &&
-                            slot.task->need_sampling() &&               // generative only (not embed/rerank; keeps the can_split path)
-                            slot.alora_invocation_start <= 0 &&         // aLoRA caching bound (mirror the auto-restore gate)
-                            are_lora_equal(slot.lora, params_base.lora_adapters) && // fp captures the global LoRA set (invariant 3)
-                            !input_tokens.has_media()) {                // text-only keeps the block-hash array dense
-                            const int     B        = params_base.slot_save_block;
-                            const int     floor    = std::max(B, params_base.slot_save_context_min_tokens);
-                            const int32_t boundary = slot.prompt.ctx_boundary; // first_user_message_pos, stashed at task launch
-                            // block-align DOWN: base stays within the shared preamble
-                            int32_t B_ctx = boundary > 0 ? boundary - (boundary % B) : -1;
-                            // SWA FALLBACK: on an SWA model a release-time snapshot (prompt + generated
-                            // tail) is restorable ONLY by a request that STRICTLY EXTENDS it - its state
-                            // file carries just the window [L - n_swa, L), so it can never be rewound to
-                            // a shorter prefix (see restore_is_whole_prefix_only() and the whole-prefix
-                            // gate it drives in auto_restore_into_slot). A repeat /
-                            // regenerate of the SAME prompt therefore gets ZERO reuse unless the store
-                            // also holds a whole-state root STRICTLY INSIDE the prompt.
-                            // CORRECTION (2026-08-19): this comment used to add "and, on a reasoning
-                            // model, EVERY follow-up turn, since the generated thinking tokens are not
-                            // replayed". That is NOT a property of reasoning models, it is a property of
-                            // the individual chat template, and it is false for current ones. Measured
-                            // via /apply-template with reasoning_content set on a history message:
-                            // Qwen3.6 family DROPS historical reasoning (a follow-up turn is then not an
-                            // extension of the release snapshot), Qwen3.8 RENDERS it as a full <think>
-                            // block (a follow-up turn CAN extend). Normal chat replays thinking; the
-                            // server even logs that a template supports it and suggests
-                            // --reasoning-preserve. Do not reason about reuse from "is it a reasoning
-                            // model", check what the deployed template actually renders.
-                            // When the shared-context boundary does not arm one (absent, or
-                            // below the floor - the common single-user-message case), anchor it at the
-                            // deepest block boundary below the prompt end instead. The mid-prefill
-                            // whole-save is sound for SWA precisely because the resident sequence IS the
-                            // true whole state at B_ctx, so its persisted window is anchored at B_ctx.
-                            // Only when this request got essentially no reuse (n_past < floor), so a warm
-                            // or restored slot arms nothing and pays nothing (the arm below additionally
-                            // requires n_past < B_ctx).
-                            // ==== THE F4 NOTE (referred to from the fp_kv_full and whole-save sites) ====
-                            // `n_swa_mem > 0` here is a COST gate, NOT a soundness gate. Do not read the
-                            // sentence it replaced ("untouched by construction") as an argument that
-                            // FULL/RS are unsound here: they are not, the whole-save is sound for dense,
-                            // SWA and recurrent/hybrid alike, for the same reason the outer arm above
-                            // states, because the resident sequence IS the true whole state at B_ctx.
-                            // What FULL and RS would pay is one extra whole-state write per COLD prefill
-                            // that got no reuse (multi-GB at f16 KV on a deep prompt) against an
-                            // LRU-bounded store, which is a measured perf/capacity decision, not a
-                            // correctness one.
-                            // The excuse that used to be offered for excluding FULL, "the regenerate
-                            // fast-path covers it", does NOT hold: that path (see the restore-continue
-                            // gate) requires n_past == task->n_tokens() AND n_past == prompt.n_tokens(),
-                            // i.e. a snapshot of EXACTLY the request's length, so it serves an exact
-                            // resend of prompt+generation, never a regenerate of the prompt alone. No
-                            // auto-save site routinely produces such a snapshot (release/idle/shutdown
-                            // save prompt+generated; the mid-prefill base is a strict prefix). Under RS
-                            // neither mechanism exists at all: that gate is FULL-only and the logits
-                            // sidecar is not even written under RS. After the whole-prefix restore rule,
-                            // the RS miss degrades to a correct cold reprefill, so this is a reuse-rate
-                            // question to revisit with measurements taken AFTER that rule lands (it
-                            // changes the very reuse distribution the decision depends on), not a defect
-                            // to widen blind.
-                            if (n_swa_mem > 0 && n_past < floor &&
-                                !(B_ctx >= floor && B_ctx < slot.task->n_tokens())) {
-                                const int32_t e = slot.task->n_tokens() - 1; // -1 keeps B_ctx a STRICT prefix
-                                B_ctx = e > 0 ? e - (e % B) : -1;
-                            }
-                            // COLD only: n_past < B_ctx means the [0, B_ctx) region was NOT reused/
-                            // restored, so there is genuinely-new state to persist. A warm/restored
-                            // slot (n_past >= B_ctx) arms nothing (zero change to normal prefill).
-                            if (B_ctx >= floor && B_ctx < slot.task->n_tokens() && n_past < B_ctx) {
-                                slot.ctx_save_pos = B_ctx;
-                            }
-                        }
-                        // ===== end ARM =============================================================
-
-                        // ===== ARM the first-image-boundary checkpoint (--slot-save-image-boundary) ====
-                        // A COLD-prefilling MEDIA prompt on a whole-prefix-only model: persist an extra
-                        // whole snapshot of the pre-image text prefix, so a resend carrying a DIFFERENT
-                        // image can restore that shared prefix (the whole-prefix rule forbids rewinding
-                        // the longer prompt-boundary tip to it). The prefix is text-only (dense hashes).
-                        slot.media_save_pos = -1;
-                        if (auto_cache_enabled() &&
-                            params_base.slot_save_image_boundary &&
-                            restore_is_whole_prefix_only() &&
-                            slot.task->need_sampling() &&
-                            slot.alora_invocation_start <= 0 &&
-                            are_lora_equal(slot.lora, params_base.lora_adapters) &&
-                            input_tokens.has_media()) {
-                            try {
-                                const auto recs = input_tokens.extract_media_records();
-                                if (!recs.empty()) {
-                                    const int B = params_base.slot_save_block;
-                                    const int floor = std::max(B, params_base.slot_save_min_tokens);
-                                    // block-align DOWN to stay strictly before the first media chunk
-                                    const int32_t s1 = recs.front().start_idx;
-                                    const int32_t B_img = s1 > 0 ? s1 - (s1 % B) : -1;
-                                    // COLD only: n_past < B_img means the prefix was NOT reused/restored
-                                    if (B_img >= floor && B_img < slot.task->n_tokens() && n_past < B_img) {
-                                        slot.media_save_pos = B_img;
-                                    }
-                                }
-                            } catch (const std::exception &) {
-                                // identity-less chunk: not arm-able (invariant 4)
-                            }
-                        }
-                        // ===== end ARM =============================================================
-
-                        // ===== ARM the trailing-chain reconstruction (multi-message prefill) =========
-                        // A large continued chat submitted in one request never persisted the turn-by-
-                        // turn trailing snapshots; rebuild the chain mid-prefill so the trailing
-                        // compaction keeps offsets as if built turn-by-turn. COLD only (points past
-                        // n_past are skipped inside), text-only, dedup per-point at the save hook.
-                        slot.n_past_at_launch = n_past; // reused prefix length, for the behind-1 cold gate
-                        slot.trailing_saves.clear();
-                        if (auto_cache_enabled() && params_base.slot_save_trailing >= 1) {
-                            slot.trailing_saves = compute_trailing_save_points(slot, n_past);
-                            if (!slot.trailing_saves.empty()) {
-                                SLT_INF(slot, "trailing reconstruction: armed %zu save points (first pos=%d)\n",
-                                        slot.trailing_saves.size(), slot.trailing_saves.front().pos);
-                            }
-                        }
-                        // ===== end ARM =============================================================
+                        prefill_nodes_arm(slot, input_tokens, n_past, restored_now, n_resident, restored_unit); // fork: auto disk cache
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -8402,8 +3965,8 @@ private:
                         }
                     }
 
-                    const int64_t t_now = ggml_time_us();
-                    slot.t_prompt_processing = (t_now - slot.t_start_process_prompt) / 1e3;
+                    // note: the prompt timing is advanced in post_decode(), so it does not cover
+                    //       the tokens added to the batch below
                     slot.print_timings_pp();
 
                     // truncate any tokens that are beyond n_past for this slot
@@ -8412,6 +3975,24 @@ private:
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                     slot.mem.seq_rm(slot.id, p0, -1);
+
+                    // shared prompt prefix: once it is processed, the children continue from it with their own prompt
+                    bool wait_shared = false;
+                    if (slot.task->n_tokens_shared > 0) {
+                        const bool is_shared_done = slot.prompt.n_tokens() == slot.task->n_tokens_shared;
+                        for (auto & other : slots) {
+                            if (other.state != SLOT_STATE_WAIT_OTHER || other.task->id_parent != slot.task->id) {
+                                continue;
+                            }
+                            if (is_shared_done) {
+                                SLT_TRC(slot, " - copying shared prompt (%d tokens) to child %d\n", slot.prompt.n_tokens(), other.id);
+                                slot.copy_prompt_to(other);
+                                other.state = SLOT_STATE_STARTED;
+                            } else {
+                                wait_shared = true;
+                            }
+                        }
+                    }
 
                     // If using an alora, there may be uncached tokens that come
                     // before the invocation sequence. When this happens, the
@@ -8442,9 +4023,16 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    // TODO: do the same for all models, then remove process_mtmd_chunk()
+                    if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                        if (!add_prompt_mixed(slot)) {
+                            return;
+                        }
+                    }
+
                     bool has_mtmd = false;
 
-                    // check if we should process the image
+                    // check if we should process the mtmd chunk
                     while (true) {
                         auto cur_token_idx = slot.prompt.n_tokens();
                         if (
@@ -8454,19 +4042,30 @@ private:
                             break;
                         }
 
-                        // process the image
+                        // process the mtmd chunk
+                        // note: it submits its own decode, potentially be async
+                        //       so the timing is queued and flushed on the next sync
+                        metrics_pre_decode();
+
+                        // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
-                        int32_t res = slot.process_mtmd_chunk(cur_token_idx, n_tokens_out);
+                        int32_t res = 0;
+                        queue_tasks.yield_to_queue([&]() {
+                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                        });
+
                         if (res != 0) {
-                            SLT_ERR(slot, "failed to process image, res = %d\n", res);
-                            send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
+                            SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
+                            send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                             slot.release();
-                            continue;
+                            return; // the slot is done, skip it entirely
                         }
 
-                        slot.n_prompt_tokens_processed += n_tokens_out;
+                        metrics_queue_prompt(n_tokens_out);
+                        slot.stats.n_prompt_processed += n_tokens_out;
+                        slot.stats.update_prompt_last();
 
-                        // add the image chunk to cache
+                        // add the mtmd chunk to cache
                         {
                             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
                             // the chunk is already in the KV cache at this point, so we don't need to keep its data around
@@ -8479,12 +4078,24 @@ private:
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
+                    const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
                             break; // end of text chunk
+                        }
+
+                        // stop at the end of the shared prefix, the children are started from this state
+                        if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
+                            break;
+                        }
+
+                        // the outputs of a decision are read from one batch, do not split them
+                        if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
+                            break;
                         }
 
                         // if this is an alora request with pre-invocation
@@ -8500,34 +4111,15 @@ private:
                         // streaming hook can mirror t_h_nextn into ctx_dft.
                         add_ok &= batch.add(slot.id,
                             cur_tok,
-                            slot.prompt.tokens.pos_next(),
-                            slot.need_embd(),
-                            true);
+                            /* pos       = */ slot.prompt.tokens.pos_next(),
+                            /* output    = */ slot.need_embd(),
+                            /* is_prompt = */ true);
+                        if (!slot.task->decision.order.empty()) {
+                            batch.set_decision_order(batch.size() - 1, slot.task->decision.order[slot.prompt.n_tokens()]);
+                        }
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        slot.stats.n_prompt_processed++;
-                        slot.n_prompt_tokens_processed++;
-
-                        // mid-prefill shared-context base (Option A): stop this batch EXACTLY at the
-                        // block-aligned first-user boundary B_ctx, never crossing it, so that once this
-                        // batch is decoded the slot's resident sequence is precisely [0, B_ctx) — the
-                        // true whole state there for the post-decode whole-save. One-shot: the hook
-                        // disarms ctx_save_pos, after which the slot prefills [B_ctx, N) unclamped. If
-                        // B_ctx exceeds n_batch the loop's own batch.size() < n_batch cap stops it first
-                        // and a later update_slots() iteration re-enters here to reach B_ctx.
-                        if (slot.ctx_save_pos > 0 && slot.prompt.n_tokens() == slot.ctx_save_pos) {
-                            break;
-                        }
-
-                        // first-image-boundary checkpoint (--slot-save-image-boundary): stop this batch
-                        // EXACTLY at the pre-image boundary, the same mechanism as the ctx_save_pos clamp.
-                        if (slot.media_save_pos > 0 && slot.prompt.n_tokens() == slot.media_save_pos) {
-                            break;
-                        }
-
-                        // trailing-chain reconstruction: stop this batch EXACTLY at the next armed
-                        // trailing boundary, the same mechanism as the ctx_save_pos clamp.
-                        if (!slot.trailing_saves.empty() && slot.prompt.n_tokens() == slot.trailing_saves.front().pos) {
+                        if (prefill_nodes_stop(slot)) { // fork: auto disk cache
                             break;
                         }
 
@@ -8576,14 +4168,15 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        slot.cold_prefill_open = false; // the prompt this prefill was for is complete
 
                         GGML_ASSERT(batch.size() > 0);
 
                         // extract the logits only for the last token
                         batch.set_output(batch.size() - 1, true);
 
-                        slot.n_decoded = 0;
-                        slot.i_batch   = batch.size() - 1;
+                        slot.stats.n_gen = 0;
+                        slot.i_batch     = batch.size() - 1;
 
                         slot.init_sampler();
                     } else {
@@ -8624,13 +4217,75 @@ private:
                     slot_batched = &slot;
                 }
             });
+
+            aw_pending_wait(n_aw_deferred); // fork: auto disk cache
         }
+    }
+
+    // see https://github.com/ggml-org/llama.cpp/pull/29969
+    // TODO @ngxson : maybe remove this once we use "mixed" batch everywhere
+    bool use_mixed_batch() const {
+        return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
+    }
+
+    // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
+    // the caller makes sure that it fits in the batch
+    // returns false on error, the slot is then released
+    bool add_prompt_mixed(server_slot & slot) {
+        const auto & input_tokens = slot.task->tokens;
+        const auto n_tokens_prev = batch.size();
+
+        while (slot.prompt.n_tokens() < slot.task->n_tokens()) {
+            const auto cur_token_idx = slot.prompt.n_tokens();
+            const llama_token cur_tok = input_tokens[cur_token_idx];
+
+            if (cur_tok != LLAMA_TOKEN_NULL) {
+                const bool add_ok = batch.add(slot.id,
+                    cur_tok,
+                    /* pos       = */ slot.prompt.tokens.pos_next(),
+                    /* output    = */ slot.need_embd(),
+                    /* is_prompt = */ true);
+                GGML_ASSERT(add_ok);
+                if (!slot.task->decision.order.empty()) {
+                    batch.set_decision_order(batch.size() - 1, slot.task->decision.order[cur_token_idx]);
+                }
+                slot.prompt.tokens.push_back(cur_tok);
+                continue;
+            }
+
+            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+
+            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+            if (!embd) {
+                // encode on the worker thread, so we can still handle metrics tasks
+                int32_t res = 0;
+                queue_tasks.yield_to_queue([&]() {
+                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                });
+                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+            }
+
+            if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
+                SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
+                // the batch must not keep the entries of a released slot
+                batch.truncate(n_tokens_prev);
+                send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                slot.release();
+                return false;
+            }
+
+            slot.prompt.tokens.push_back_placeholder(chunk.get());
+        }
+
+        return true;
     }
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off, llama_batch & batch_view) {
+    bool decode(int32_t & n_batch, int32_t off) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
+
+        metrics_pre_decode();
 
         if (batch.size() == 0) {
             SRV_WRN("%s", "no tokens to decode\n");
@@ -8646,22 +4301,27 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd) {
+        if (spec && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
             }
         }
 
-        const int ret = llama_decode(ctx_tgt, batch_view);
-
-        metrics.n_decode++;
-        for (const auto & slot : slots) {
-            if (slot.is_processing()) {
-                metrics.n_busy_slots++;
-            }
-            metrics.n_tokens_max = std::max(metrics.n_tokens_max, (uint64_t) slot.prompt.n_tokens());
+        bool has_output = false;
+        for (int i = off; i < off + batch.view.size(); ++i) {
+            has_output |= batch.tokens[i].output;
         }
+
+        // yield to the queue, so we can still handle metrics tasks while decoding
+        // note: the sync is done here too, so that the wait is also covered by the yield
+        int ret = 0;
+        queue_tasks.yield_to_queue([&]() {
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (ret == 0 && has_output) {
+                llama_synchronize(ctx_tgt);
+            }
+        });
 
         if (ret != 0) {
             {
@@ -8711,16 +4371,26 @@ private:
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
 
             return false; // retry with the updated n_batch
+        } else {
+            // success, apply batch metrics
+            metrics_post_decode(off, batch.view.size(), has_output);
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (!common_speculative_process(spec.get(), batch_view)) {
-            SRV_ERR("%s", "failed to process speculative batch\n");
+        if (spec) {
+            bool ok = true;
+            queue_tasks.yield_to_queue([&]() {
+                ok = common_speculative_process(spec.get(), batch.view);
+            });
 
-            // TODO: handle error
-            throw std::runtime_error("failed to process speculative batch");
+            if (!ok) {
+                SRV_ERR("%s", "failed to process speculative batch\n");
+
+                // TODO: handle error
+                throw std::runtime_error("failed to process speculative batch");
+            }
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
@@ -8739,6 +4409,8 @@ private:
                     SLT_TRC(slot, " - copying state to child %d\n", child->id);
 
                     GGML_ASSERT(child->state == SLOT_STATE_WAIT_OTHER);
+                    // children with their own prompt are started at the end of the shared prefix
+                    GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
@@ -8749,8 +4421,8 @@ private:
         return true;
     }
 
-    void post_decode(int32_t n_batch_tokens, int32_t off, llama_batch & batch_view) {
-        // for checking if a given batch index is inside batch_view
+    void post_decode(int32_t n_batch_tokens, int32_t off) {
+        // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
         };
@@ -8786,14 +4458,21 @@ private:
             if (slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
-                    send_embedding(slot, batch_view);
+                    send_embedding(slot, batch.view);
                     slot.release();
                     slot.i_batch = -1;
                     return;
                 }
 
                 if (slot.task->type == SERVER_TASK_TYPE_RERANK) {
-                    send_rerank(slot, batch_view);
+                    send_rerank(slot, batch.view);
+                    slot.release();
+                    slot.i_batch = -1;
+                    return;
+                }
+
+                if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
+                    send_decision(slot, batch.view, slot.i_batch - off);
                     slot.release();
                     slot.i_batch = -1;
                     return;
@@ -8801,9 +4480,7 @@ private:
 
                 GGML_ASSERT(slot.task->need_sampling());
 
-                // prompt evaluated for next-token prediction: the slot is resident at exactly the full
-                // prompt with KV decoded - persist the "1 message behind" prompt-boundary snapshot.
-                auto_save_prompt_boundary(slot);
+                // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
@@ -8826,32 +4503,7 @@ private:
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
-            // Feature A: capture this slot's last-token full-vocab logits for a possible disk
-            // save. Cost: one ~n_vocab*4-byte copy per decoded token, incurred ONLY on FULL models
-            // AND only when slot saving is enabled (--slot-save-path set); RS/recurrent contexts are
-            // excluded by the predicate below (see the F4 note at the ARM fallback), and attention
-            // models and servers without slot-save pay nothing at all. The copy is
-            // unavoidable for correctness: ctx logits are overwritten by the next slot's decode,
-            // so a lazy read at SLOT_SAVE would be wrong under --parallel>1. Captured per-slot
-            // from this slot's own tok_idx so it is correct for any N/interleave (never read
-            // from the shared ctx at save time). common_sampler_sample already synchronized the
-            // context above, so llama_get_logits_ith is valid here.
-            if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL && !params_base.slot_save_path.empty()) {
-                const float * lg = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
-                if (lg) {
-                    const int nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-                    slot.logits_last.assign(lg, lg + nv);
-                    // Stamp the capture with the token count of the state it corresponds to.
-                    // At this point process_token() has NOT yet appended the just-sampled token,
-                    // so prompt.tokens.size() is exactly the length whose final token produced
-                    // these logits — i.e. it matches the token_count a SLOT_SAVE would record.
-                    slot.logits_last_n_tokens = (int32_t) slot.prompt.tokens.size();
-                } else {
-                    // capture failed -> invalidate so a later save never serializes stale logits
-                    slot.logits_last.clear();
-                    slot.logits_last_n_tokens = -1;
-                }
-            }
+            logits_capture(slot, tok_idx); // fork: auto disk cache
 
             slot.i_batch = -1;
 
@@ -8860,19 +4512,15 @@ private:
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
 
-            slot.n_decoded += 1;
+            slot.stats.n_gen += 1;
 
-            if (slot.n_decoded == 1) {
-                slot.t_start_generation = t_now;
+            if (slot.stats.n_gen == 1) {
+                slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
-                slot.n_decoded_last = 0;
-                slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
-                // prompt processing is done once the first generated token is sampled
-                metrics.add_prompt(slot.n_prompt_tokens_processed, slot.t_prompt_processing * 1e3);
-                metrics.n_tokens_max = std::max(metrics.n_tokens_max, (uint64_t) slot.prompt.n_tokens());
+                slot.n_gen_last = 0;
             }
 
-            slot.t_token_generation = std::max<int64_t>(1, t_now - slot.t_start_generation) / 1e3;
+            slot.stats.update_gen_last();
 
             completion_token_output result;
             result.tok          = id;
@@ -8887,8 +4535,9 @@ private:
                 // release slot because of stop condition
                 slot.print_timings();
                 send_final_response(slot);
-                metrics_on_prediction(slot);
+                const bool save = auto_save_after_response_wanted(slot);
                 slot.release();
+                response_node_save(slot, save); // fork: auto disk cache
 
                 return;
             }
@@ -8898,7 +4547,8 @@ private:
 
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_draft.empty()) {
+            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
                 return;
             }
 
@@ -8909,19 +4559,34 @@ private:
 
             // verify and try to accept the draft
             {
-                // save the sampler sampler state in case we need to restore it
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
+                GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
-                auto accepted = synth_probs.empty()
-                    ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft)
-                    : server_sample_and_accept_synth(
+
+                // drafters that fill no distribution fall back here
+                const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+
+                std::vector<llama_token> accepted;
+                if (!synth_probs.empty()) {
+                    // synthetic acceptance replaces verification entirely, so it comes first
+                    accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                slot.spec_i_batch.clear();
-
+                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                } else if (use_rejection) {
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                } else {
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                }
                 GGML_ASSERT(accepted.size() >= 1);
+
+                // the row the last accepted token was sampled from, for the logits capture below
+                const int32_t i_row_last = accepted.size() <= slot.spec_i_batch.size() ?
+                    slot.spec_i_batch[accepted.size() - 1] : -1;
+                slot.spec_i_batch.clear();
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
@@ -8944,16 +4609,16 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {
-                            ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        slot.smpl = std::move(smpl_save);
+                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
                         return;
                     }
@@ -8965,10 +4630,10 @@ private:
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
+                logits_capture_spec(slot, i_row_last, n_draft, accepted); // fork: auto disk cache
+
                 slot.spec_draft = std::move(accepted);
             }
-
-            const int64_t t_now = ggml_time_us();
 
             const auto ids = std::move(slot.spec_draft);
 
@@ -8978,19 +4643,18 @@ private:
             }
             slot.spec_is_replay = false;
 
-            slot.t_token_generation = std::max<int64_t>(1, t_now - slot.t_start_generation) / 1e3;
+            slot.stats.update_gen_last();
 
             // update how many tokens out of those tested were accepted
-            slot.n_draft_accepted += n_accepted;
-            slot.n_draft_verif_steps += 1;
+            slot.stats.n_draft_accepted += n_accepted;
+            slot.stats.n_draft_verif_steps += 1;
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
                 n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
-
             }
-            for (size_t i = 0; i < n_accepted && i < slot.n_accepted_per_pos.size(); ++i) {
-                slot.n_accepted_per_pos[i]++;
+            for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                n_accepted_per_pos[i]++;
             }
 
             // add accepted tokens to the prompt
@@ -9011,13 +4675,14 @@ private:
 
                 // TODO: set result.probs
 
-                slot.n_decoded += 1;
+                slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
                     slot.print_timings();
                     send_final_response(slot);
-                    metrics_on_prediction(slot);
+                    const bool save = auto_save_after_response_wanted(slot);
                     slot.release();
+                    response_node_save(slot, save); // fork: auto disk cache
 
                     return;
                 }
@@ -9042,6 +4707,117 @@ private:
 
     server_response_reader get_response_reader() {
         return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+    }
+
+    //
+    // metrics helpers
+    //
+
+    // call before submitting a decode, so that the queued prompt stats can be timed
+    void metrics_pre_decode() {
+        t_decode_start = ggml_time_us();
+    }
+
+    // the batch is submitted, but its compute may not be done yet
+    void metrics_queue_prompt(uint64_t n_tokens) {
+        if (n_tokens == 0) {
+            return;
+        }
+        if (n_prompt_queued == 0) {
+            t_prompt_start = t_decode_start;
+        }
+        n_prompt_queued += n_tokens;
+    }
+
+    // call only after the context is synchronized, otherwise the time is meaningless
+    void metrics_flush_prompt() {
+        if (n_prompt_queued == 0) {
+            return;
+        }
+        metrics.add_prompt(n_prompt_queued, ggml_time_us() - t_prompt_start);
+        n_prompt_queued = 0;
+    }
+
+    // has_output is computed by the caller, which also already synchronized the context if it is set
+    void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
+        metrics.n_decode++;
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                metrics.n_busy_slots++;
+            }
+            metrics.n_tokens_max = std::max(metrics.n_tokens_max, (uint64_t) slot.prompt.n_tokens());
+        }
+
+        // apply enqueued prompt tokens stats
+        // note: a slot can be released before we get here, which clears its stats
+        //       the tokens were still computed, counted in the global metrics, not in slot
+        uint64_t n_prompt_tokens = 0;
+
+        for (int i = off; i < off + n_tokens; ++i) {
+            const auto & t = batch.tokens[i];
+
+            if (!t.is_prompt) {
+                continue; // generated tokens are handled after sampling
+            }
+
+            n_prompt_tokens++;
+
+            auto & slot = slots[t.id_slot];
+            if (slot.stats.is_set()) {
+                slot.stats.n_prompt_processed++;
+            }
+        }
+
+        metrics_queue_prompt(n_prompt_tokens);
+
+        if (has_output) {
+            // the context is already synchronized, so the timings are correct
+            metrics_flush_prompt();
+        }
+
+        // advance the prompt timing of the slots that had tokens in this batch
+        // note: a second pass, it must run after the sync to reflect the compute
+        const int64_t t_now = ggml_time_us();
+        for (int i = off; i < off + n_tokens; ++i) {
+            const auto & t = batch.tokens[i];
+            auto & slot = slots[t.id_slot];
+            if (t.is_prompt && slot.stats.is_set()) {
+                slot.stats.set_prompt_last(t_now);
+            }
+        }
+    }
+
+    // flush any queued prompt metrics if all slots are now idle
+    void metrics_flush_idle() {
+        if (n_prompt_queued == 0) {
+            return;
+        }
+
+        llama_synchronize(ctx_tgt);
+        metrics_flush_prompt();
+    }
+
+    void metrics_on_prediction(const server_slot & slot) {
+        const uint64_t t_us    = slot.stats.t_gen_us();
+        const uint64_t n       = slot.stats.n_gen;
+        const uint64_t n_steps = slot.stats.n_gen_steps();
+
+        metrics.predict       .add(n, n_steps, t_us);
+        metrics.predict_bucket.add(n, n_steps, t_us);
+
+        metrics.n_draft_tokens      += slot.stats.n_draft_tokens;
+        metrics.n_draft_accepted    += slot.stats.n_draft_accepted;
+        metrics.n_draft_verif_steps += slot.stats.n_draft_verif_steps;
+
+        auto & dst = metrics.n_accepted_per_pos;
+        const auto & src = slot.n_accepted_per_pos;
+
+        if (dst.size() < src.size()) {
+            dst.resize(src.size(), 0);
+        }
+        for (size_t i = 0; i < src.size(); i++) {
+            dst[i] += src[i];
+        }
     }
 };
 
@@ -9086,42 +4862,49 @@ server_context_meta server_context::get_meta() const {
     const char * ftype_name = llama_ftype_name(llama_model_ftype(impl->model_tgt));
 
     return server_context_meta {
-        /* build_info             */ std::string(llama_build_info()),
-        /* model_name             */ impl->model_name,
-        /* model_aliases          */ impl->model_aliases,
-        /* model_tags             */ impl->model_tags,
-        /* model_path             */ impl->params_base.model.path,
-        /* has_mtmd               */ impl->mctx != nullptr,
-        /* fp_mmproj              */ impl->fp_mmproj,
-        /* has_inp_image          */ impl->chat_params.allow_image,
-        /* has_inp_audio          */ impl->chat_params.allow_audio,
-        /* has_inp_video          */ impl->chat_params.allow_video,
-        /* json_ui_settings       */ impl->json_ui_settings,
-        /* slot_n_ctx             */ impl->n_ctx_slot(),
-        /* pooling_type           */ llama_pooling_type(impl->ctx_tgt),
+        /* build_info              */ std::string(llama_build_info()),
+        /* model_name              */ impl->model_name,
+        /* model_aliases           */ impl->model_aliases,
+        /* model_tags              */ impl->model_tags,
+        /* model_path              */ impl->params_base.model.path,
+        /* model_output_modalities */ server_model_output_modalities(common_get_decision_type(impl->model_tgt)),
+        /* has_mtmd                */ impl->mctx != nullptr,
+        /* has_inp_image           */ impl->chat_params.allow_image,
+        /* has_inp_audio           */ impl->chat_params.allow_audio,
+        /* has_inp_video           */ impl->chat_params.allow_video,
+        /* json_ui_settings        */ impl->json_ui_settings,
+        /* slot_n_ctx              */ impl->n_ctx_slot(),
+        /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
-        /* chat_params            */ impl->chat_params,
-        /* chat_template_caps     */ common_chat_templates_get_caps(impl->chat_params.tmpls.get()),
+        /* chat_params             */ impl->chat_params,
+        /* chat_template_caps      */ common_chat_templates_get_caps(impl->chat_params.tmpls.get()),
 
-        /* bos_token_str          */ bos_token_str,
-        /* eos_token_str          */ eos_token_str,
-        /* fim_pre_token          */ llama_vocab_fim_pre(impl->vocab),
-        /* fim_sub_token          */ llama_vocab_fim_suf(impl->vocab),
-        /* fim_mid_token          */ llama_vocab_fim_mid(impl->vocab),
-        /* fim_pad_token          */ llama_vocab_fim_pad(impl->vocab),
-        /* fim_rep_token          */ llama_vocab_fim_rep(impl->vocab),
-        /* fim_sep_token          */ llama_vocab_fim_sep(impl->vocab),
+        /* bos_token_str           */ bos_token_str,
+        /* eos_token_str           */ eos_token_str,
+        /* fim_pre_token           */ llama_vocab_fim_pre(impl->vocab),
+        /* fim_sub_token           */ llama_vocab_fim_suf(impl->vocab),
+        /* fim_mid_token           */ llama_vocab_fim_mid(impl->vocab),
+        /* fim_pad_token           */ llama_vocab_fim_pad(impl->vocab),
+        /* fim_rep_token           */ llama_vocab_fim_rep(impl->vocab),
+        /* fim_sep_token           */ llama_vocab_fim_sep(impl->vocab),
 
-        /* logit_bias_eog         */ impl->params_base.sampling.logit_bias_eog,
+        /* logit_bias_eog          */ impl->params_base.sampling.logit_bias_eog,
 
-        /* model_vocab_type       */ llama_vocab_type(impl->vocab),
-        /* model_vocab_n_tokens   */ llama_vocab_n_tokens(impl->vocab),
-        /* model_n_ctx_train      */ llama_model_n_ctx_train(impl->model_tgt),
-        /* model_n_embd_inp       */ llama_model_n_embd(impl->model_tgt),
-        /* model_n_params         */ llama_model_n_params(impl->model_tgt),
-        /* model_size             */ llama_model_size(impl->model_tgt),
-        /* model_ftype            */ ftype_name,
+        /* model_vocab_type        */ llama_vocab_type(impl->vocab),
+        /* model_vocab_n_tokens    */ llama_vocab_n_tokens(impl->vocab),
+        /* model_n_ctx_train       */ llama_model_n_ctx_train(impl->model_tgt),
+        /* model_n_embd_inp        */ llama_model_n_embd(impl->model_tgt),
+        /* model_n_params          */ llama_model_n_params(impl->model_tgt),
+        /* model_size              */ llama_model_size(impl->model_tgt),
+        /* model_ftype             */ ftype_name,
     };
+}
+
+// fork: auto disk cache
+server_context_meta server_context::get_meta_disk_cache() const {
+    server_context_meta meta = get_meta();
+    impl->meta_fill(meta);
+    return meta;
 }
 
 // generator-like API for HTTP response generation
@@ -9159,7 +4942,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type) {
+            task_response_type res_type,
+            const common_chat_session & chat_session) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -9201,11 +4985,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
-        // message delimiters for checkpointing
-        json delims = json_value(data, "message_delimiters", json::array());
-        auto delimiters = common_chat_msg_delimiters_parse(delims);
-        delimiters.tokenize(ctx_server.vocab);
-
         for (size_t i = 0; i < inputs.size(); i++) {
             server_task task = server_task(type);
 
@@ -9218,14 +4997,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->logit_bias_eog,
                     data);
 
-            task.params.message_spans = task.tokens.find_message_spans(delimiters);
-            task.params.msg_count = json_value(data, "message_count", 0);
+            task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
-
-            // Copy prefill data from the JSON request to task.data
-            task.data = data;
+            server_task_message_delimiters(task, ctx_server.vocab, data, chat_session.has_template()); // fork: auto disk cache
+            server_task_preamble_end(task, *meta, ctx_server.vocab, data, prompt, inputs.size()); // fork: auto disk cache
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -9243,7 +5020,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             tasks.push_back(std::move(task));
         }
 
-        rd.post_tasks(std::move(tasks));
+        rd.post_tasks(std::move(tasks), chat_session);
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
@@ -9452,6 +5229,11 @@ static json get_res_model_info(const server_context_meta & meta) {
         {"aliases",  meta.model_aliases},
         {"tags",     meta.model_tags},
         {"object",   "model"},
+        {"architecture", server_model_architecture_json(
+            meta.has_inp_image,
+            meta.has_inp_audio,
+            meta.has_inp_video,
+            meta.model_output_modalities)},
         {"created",  std::time(0)},
         {"owned_by", "llamacpp"},
         {"meta",     {
@@ -9544,13 +5326,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         }
     }
 
-    if (meta.has_mtmd && meta.fp_mmproj != 0) {
-        // projector identity fingerprint (hex, matches the startup log line) so
-        // operators can tell which mmproj a KV snapshot store belongs to.
-        char fp_hex[17];
-        snprintf(fp_hex, sizeof(fp_hex), "%016" PRIx64, meta.fp_mmproj);
-        props["fp_mmproj"] = fp_hex;
-    }
+    server_props_disk_cache(meta, props); // fork: auto disk cache
 
     return props;
 }
@@ -9676,7 +5452,7 @@ void server_routes::init_routes() {
             }
         }
 
-        res->ok(res_task->slots_data);
+        res->ok(res_task->to_json());
         return res;
     };
 
@@ -9722,6 +5498,8 @@ void server_routes::init_routes() {
         } else {
             res->ok(get_res_props(*meta, params, false));
         }
+        // note: fp_mmproj is injected inside get_res_props() so that it also reaches cached_props
+        //       and therefore survives the sleeping branch above
         return res;
     };
 
@@ -9843,16 +5621,20 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
+            ctx_server.vocab,
             body,
             meta->chat_params,
-            files);
+            files,
+            session);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_CHAT);
+            TASK_RESPONSE_TYPE_OAI_CHAT,
+            session);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -9902,16 +5684,20 @@ void server_routes::init_routes() {
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
+            ctx_server.vocab,
             body,
             meta->chat_params,
-            files);
+            files,
+            session);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_RESP);
+            TASK_RESPONSE_TYPE_OAI_RESP,
+            session);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
@@ -9934,16 +5720,20 @@ void server_routes::init_routes() {
             files);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
+            ctx_server.vocab,
             body,
             meta->chat_params,
-            files);
+            files,
+            session);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_ASR);
+            TASK_RESPONSE_TYPE_OAI_ASR,
+            session);
     };
 
     this->post_anthropic_messages = [this](const server_http_req & req) {
@@ -9952,16 +5742,20 @@ void server_routes::init_routes() {
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
+            ctx_server.vocab,
             body,
             meta->chat_params,
-            files);
+            files,
+            session);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_ANTHROPIC);
+            TASK_RESPONSE_TYPE_ANTHROPIC,
+            session);
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
@@ -9972,11 +5766,14 @@ void server_routes::init_routes() {
     this->post_apply_template = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files; // dummy, unused
+        common_chat_session session;   // dummy, unused
         json body = json::parse(req.body);
         json data = oaicompat_chat_params_parse(
+            ctx_server.vocab,
             body,
             meta->chat_params,
-            files);
+            files,
+            session);
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
     };
@@ -10133,6 +5930,92 @@ void server_routes::init_routes() {
             top_n);
 
         res->ok(root);
+        return res;
+    };
+
+    this->post_systemone = [this](const server_http_req & req) {
+        auto res = create_response();
+        const auto & decision = ctx_server.decision;
+        if (decision.type == COMMON_DECISION_TYPE_NONE) {
+            res->error(format_error_response("This model is not a decision model", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+
+        const json body = json::parse(req.body);
+        const auto questions = decision.parse_questions(body);
+
+        std::vector<raw_buffer> files;
+        const json state = decision.parse_state(body, files);
+        if (!files.empty() && (!decision.can_use_images() || !meta->has_inp_image)) {
+            res->error(format_error_response("This server does not support image input for decisions. For a model that supports it, start it with `--mmproj`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+
+        // one task per variant of each question, or one task for all the questions
+        auto & rd = res->rd;
+        {
+            std::vector<server_task> tasks;
+            if (decision.is_joint()) {
+                server_task task = server_task(SERVER_TASK_TYPE_DECISION);
+                task.id = rd.get_new_id();
+                decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
+                tasks.push_back(std::move(task));
+            } else {
+                for (const auto & question : questions) {
+                    for (size_t variant = 0; variant < decision.n_variants(question); variant++) {
+                        server_task task = server_task(SERVER_TASK_TYPE_DECISION);
+                        task.id = rd.get_new_id();
+                        decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        tasks.push_back(std::move(task));
+                    }
+                }
+            }
+            if (decision.can_share_prompt()) {
+                tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
+            }
+            rd.post_tasks(std::move(tasks));
+        }
+
+        auto all_results = rd.wait_for_all(req.should_stop);
+
+        if (all_results.is_terminated) {
+            return res; // connection is closed
+        } else if (all_results.error) {
+            res->error(all_results.error->to_json());
+            return res;
+        }
+
+        json answers = json::object();
+        int32_t n_tokens = 0;
+        size_t i_result = 0;
+        size_t i_score  = 0;
+        for (const auto & question : questions) {
+            std::vector<std::vector<float>> scores;
+            if (decision.is_joint()) {
+                // one result with the scores of all the questions, in order
+                auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[0].get());
+                GGML_ASSERT(result != nullptr && i_score + question.options.size() <= result->scores.size());
+                scores.emplace_back(result->scores.begin() + i_score, result->scores.begin() + i_score + question.options.size());
+                i_score += question.options.size();
+                n_tokens = result->n_tokens;
+            }
+            for (size_t variant = 0; !decision.is_joint() && variant < decision.n_variants(question); variant++) {
+                auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[i_result++].get());
+                GGML_ASSERT(result != nullptr);
+                scores.push_back(result->scores);
+                n_tokens += result->n_tokens;
+            }
+            answers[question.id] = decision.format_answer(question, scores, !files.empty());
+        }
+
+        res->ok(json{
+            {"model",   meta->model_name},
+            {"answers", answers},
+            {"usage",   {
+                {"input_tokens",  n_tokens},
+                {"output_tokens", 0},
+            }},
+        });
         return res;
     };
 
@@ -10336,7 +6219,27 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+    // same shapes as tokenize_input_prompts(), plus OAI content: { "content": [ { "type": "text"|"image_url"|"input_audio"|"input_video", ... } ] }
+    auto tokenize_entry = [&](const json & p) {
+        if (p.is_object() && p.contains("content")) {
+            return tokenize_oai_content_array(ctx_server.vocab, ctx_server.mctx, meta->chat_params, p.at("content"), true, true, ctx_server.init_opt);
+        }
+        return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, p, true, true, ctx_server.init_opt);
+    };
+
+    std::vector<server_tokens> tokenized_prompts;
+    if (prompt.is_array() && !json_is_array_and_contains_numbers(prompt)) {
+        for (const auto & p : prompt) {
+            tokenized_prompts.push_back(tokenize_entry(p));
+        }
+    } else {
+        tokenized_prompts.push_back(tokenize_entry(prompt));
+    }
+    if (tokenized_prompts.empty()) {
+        res->error(format_error_response("\"input\" must not be empty", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
     for (const auto & tokens : tokenized_prompts) {
         // this check is necessary for models that do not add BOS token to the input
         if (tokens.empty()) {
@@ -10422,10 +6325,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             return res;
     }
 
+    common_chat_session session; // dummy, unused
     json body_parsed = oaicompat_chat_params_parse(
+            ctx_server.vocab,
             body,
             meta->chat_params,
-            files);
+            files,
+            session);
     json prompt = body_parsed.at("prompt");
     // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 

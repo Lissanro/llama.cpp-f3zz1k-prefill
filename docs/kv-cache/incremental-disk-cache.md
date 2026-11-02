@@ -108,6 +108,12 @@ feature dispatch is already funnelled through the two helpers above (not scatter
 and reader), that migration is a contained change to those helpers plus one new reader loop — it is
 structured for now and does not need to be built until the third tail exists.
 
+**This version map is the fork's `.meta` sidecar only.** The `.bin` next to it is libllama's own
+format, versioned independently by upstream through `LLAMA_STATE_SEQ_VERSION`, and the two never move
+together: a `.meta` can stay v1 while the `.bin` it names becomes unreadable. That happened at the
+2026-08-29 upstream merge (`LLAMA_STATE_SEQ_VERSION` 2 -> 3); see
+[`README.md`](README.md#engine-state-file-format-bin-and-upstream-version-bumps).
+
 ### Filename scheme is the tree
 
 Auto snapshots are named deterministically:
@@ -200,9 +206,52 @@ Two C API additions in `include/llama.h` back the scheme (backend-general; no ne
   (a full wipe); with it, the wipe is skipped so a delta appends into an existing sequence and
   base + deltas compose when loaded in position order.
 
+### Which memory classes honour a range (and what happens when they do not)
+
+`state_write_range` is declared on `llama_memory_i` with a **whole-sequence default**: a class that
+does not override it silently writes `[0, N)` and ignores `[p0, p1)`. That is safe by construction,
+because composing a root `[0, lo)` with a node that actually contains `[0, N)` under `NO_CLEAR` would
+duplicate cells, and the server never gets that far: the one-shot probe (`delta_capable`, first
+delta write only) writes both the range and the whole sequence and compares byte counts, latching
+`delta_cap::no` when they are equal. **Fails closed: no override means whole roots only.**
+
+Every memory class llama.cpp builds today honours a range, except pure recurrent memory:
+
+| Class | Architectures (examples) | What a delta node holds |
+|---|---|---|
+| `llama_kv_cache` | dense attention (llama, qwen3, ...) | cells `[p0, p1)` |
+| `llama_kv_cache_iswa` | gemma2/3, iSWA models | base cells `[p0, p1)` + the whole sliding window |
+| `llama_memory_hybrid`, `llama_memory_hybrid_iswa` | qwen35 (GDN), jamba, falcon-h | attention cells `[p0, p1)` + the whole recurrent state |
+| `llama_memory_hybrid_idx` | qwen4exp (QSA), glm5-next | as hybrid, plus the indexer keys `[p0, p1)` |
+| `llama_kv_cache_dsa` | glm-dsa, deepseek32, hy_v4 | MLA cells and lightning-indexer keys `[p0, p1)` |
+| `llama_kv_cache_dsa_iswa` | dots3note | DSA cells `[p0, p1)` + the whole sliding window |
+| `llama_kv_cache_msa` | minimax-m3 | base cells and indexer keys `[p0, p1)` |
+| `llama_kv_cache_dsv4` | deepseek4 | raw-cache delta (window whole), compressed K rows completed at or after `p0` (section version 3), compressor states whole |
+| `llama_memory_recurrent` | mamba, mamba2, rwkv | nothing narrower exists: the state is a fixed-size fold of the whole prefix, so every save is a whole root |
+
+`llama_memory_hybrid_idx` used to ignore the range whenever an indexer was present, because
+`llama_kv_cache::state_read_meta` refused a mirrored `sinfo_in` layout under `NO_CLEAR`. That
+refusal rested on a wrong premise: `sinfo_in` is the layout the attention cache was given for the
+current read, i.e. the cells it just allocated for the appended delta, not the cells the sequence
+already held. Both caches carry the same occupancy cell for cell, so those cells are free in the
+indexer cache too; the per-cell free check that follows still fails the restore if they are not.
+
+The composition of every class above is checked against an uncached run by test 10 (`delta`) of
+`tests/test-save-load-state.cpp` over all generate-models dummies: a class that ignores the range is
+reported as `WHOL` instead of being composed. As of 2026-10-03 only `mamba-dense` and `mamba2-dense`
+report `WHOL`. The server-level path (probe YES, v3 nodes, chain composed by a fresh instance) is
+covered for the indexer and compressed classes by `tools/server/tests/unit/test_slot_save_nodelta.py`.
+
+A save that falls back to a whole root because the probe said NO is counted in
+`llamacpp:auto_cache_save_whole_fallback_total` and logged once per instance.
+
 ## Correctness invariants
 
-* Whole-snapshot (v1 root) bytes are byte-identical with the flag on vs off (golden lock).
+* Whole-snapshot (v1 root) bytes are byte-identical with the flag on vs off (golden lock). The lock
+  is against *our* changes only: an upstream `LLAMA_STATE_SEQ_VERSION` bump moves the `.bin` under it
+  and the frozen fixture must be recaptured.
+* A memory class that does not honour `state_write_range` never produces a delta at all: the probe
+  latches `delta_cap::no` and only whole roots are published (fail-closed).
 * Any missing / corrupt / non-contiguous node on the restore walk → cold prefill, never a partial or
   wrong-KV restore.
 * A base with a live delta child is never evicted; orphan deltas are reaped early.

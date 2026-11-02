@@ -28,6 +28,7 @@ add_library(mtmd
             clip-model.h
             clip-graph.h
             models/models.h
+            models/inkling.cpp # fork: Inkling
             models/cogvlm.cpp
             models/conformer.cpp
             models/deepseek4v.cpp
@@ -103,6 +104,7 @@ endif()
 
 set(MTMD_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/mtmd.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/mtmd-stub.h # fork
     ${CMAKE_CURRENT_SOURCE_DIR}/mtmd-helper.h
     )
 
@@ -124,6 +126,13 @@ endif()
 if (ANDROID)
     # miniaudio.h defines ma_android_sdk_version() without a prior prototype
     target_compile_options(mtmd PRIVATE -Wno-missing-prototypes)
+endif()
+
+# MSVC defines _M_X64 for ARM64EC, so miniaudio.h takes its x64 path.
+# ARM64EC does not support AVX types.
+string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}" MTMD_GENERATOR_PLATFORM_LWR)
+if (MSVC AND MTMD_GENERATOR_PLATFORM_LWR STREQUAL "arm64ec")
+    target_compile_definitions(mtmd PRIVATE MA_NO_AVX2)
 endif()
 
 if (TARGET BUILD_INFO)

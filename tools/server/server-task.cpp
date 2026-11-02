@@ -73,10 +73,10 @@ json task_params::to_json(bool only_metrics) const {
             {"stream",                    stream},
             {"n_probs",                   sampling.n_probs},
             {"min_keep",                  sampling.min_keep},
-            {"chat_format",               common_chat_format_name(chat_parser_params.format)},
-            {"reasoning_format",          common_reasoning_format_name(chat_parser_params.reasoning_format)},
-            {"reasoning_in_content",      chat_parser_params.reasoning_in_content},
-            {"generation_prompt",         chat_parser_params.generation_prompt},
+            {"chat_format",               common_chat_format_name(chat_format)},
+            {"reasoning_format",          common_reasoning_format_name(reasoning_format)},
+            {"reasoning_in_content",      stream && reasoning_format == COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY},
+            {"generation_prompt",         sampling.generation_prompt},
             {"samplers",                  samplers},
             {"speculative.types",         common_speculative_type_name_str(speculative.types)},
             {"timings_per_token",         timings_per_token},
@@ -132,10 +132,10 @@ json task_params::to_json(bool only_metrics) const {
         {"grammar_lazy",              sampling.grammar_lazy},
         {"grammar_triggers",          grammar_triggers},
         {"preserved_tokens",          sampling.preserved_tokens},
-        {"chat_format",               common_chat_format_name(chat_parser_params.format)},
-        {"reasoning_format",          common_reasoning_format_name(chat_parser_params.reasoning_format)},
-        {"reasoning_in_content",      chat_parser_params.reasoning_in_content},
-        {"generation_prompt",         chat_parser_params.generation_prompt},
+        {"chat_format",               common_chat_format_name(chat_format)},
+        {"reasoning_format",          common_reasoning_format_name(reasoning_format)},
+        {"reasoning_in_content",      stream && reasoning_format == COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY},
+        {"generation_prompt",         sampling.generation_prompt},
         {"samplers",                  samplers},
         {"speculative.types",         common_speculative_type_name_str(speculative.types)},
         {"timings_per_token",         timings_per_token},
@@ -148,38 +148,21 @@ json task_params::to_json(bool only_metrics) const {
 //
 // task_result_state
 //
-task_result_state::task_result_state(const common_chat_parser_params & chat_parser_params)
-    : chat_parser_params(chat_parser_params)
+task_result_state::task_result_state(common_chat_session session)
+    : chat_session(std::move(session))
+    , chat_msg(chat_session.msg())
     , oai_resp_id("resp_" + random_string())
     , oai_resp_reasoning_id("rs_" + random_string())
     , oai_resp_message_id("msg_" + random_string()) {
-    if (chat_parser_params.is_continuation && !chat_parser_params.echo) {
-        // initialize chat_msg to avoid emitting a delta containing the assistant prefill
-        chat_msg = common_chat_parse("", true, chat_parser_params);
-        prefill_tool_calls_count = chat_msg.tool_calls.size();
-    }
 }
 
 common_chat_msg task_result_state::update_chat_msg(
-        const std::string & text_added,
+        const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
-    generated_text += text_added;
     auto msg_prv_copy = chat_msg;
-
-    // For all cases (including prefill cases 1-4), use common_chat_parse.
-    // For prefill cases, chat_parser_params.generation_prompt is set to the prefill
-    // text (constructed in oaicompat_chat_params_parse), so common_chat_parse sees
-    // prefill_text + generated_text and correctly parses reasoning, content, AND
-    // tool calls.  This fixes the bug where tool calls were emitted as raw text
-    // instead of structured tool_calls when return_prefill was used.
-    SRV_DBG("Parsing chat message (prefill_case=%d): %s\n", prefill_case, generated_text.c_str());
-    common_chat_msg new_msg = common_chat_parse(
-        generated_text,
-        is_partial,
-        chat_parser_params);
-    
+    auto new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
     if (!new_msg.empty()) {
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
         chat_msg = new_msg;
@@ -199,7 +182,6 @@ common_chat_msg task_result_state::update_chat_msg(
                         header.tool_call_index      = i;
                         header.tool_call_delta.id   = chat_msg.tool_calls[i].id;
                         header.tool_call_delta.name = chat_msg.tool_calls[i].name;
-                        header.tool_call_delta.raw  = chat_msg.tool_calls[i].raw;
                         diffs.push_back(std::move(header));
                         sent_tool_call_names.insert(i);
                     }
@@ -236,7 +218,6 @@ common_chat_msg task_result_state::update_chat_msg(
                         header.tool_call_index      = i;
                         header.tool_call_delta.id   = chat_msg.tool_calls[i].id;
                         header.tool_call_delta.name = chat_msg.tool_calls[i].name;
-                        header.tool_call_delta.raw  = chat_msg.tool_calls[i].raw;
                         diffs.push_back(std::move(header));
                         sent_tool_call_names.insert(i);
                     }
@@ -245,34 +226,6 @@ common_chat_msg task_result_state::update_chat_msg(
         }
     }
     return chat_msg;
-}
-
-//
-
-// result_timings
-//
-
-json result_timings::to_json() const {
-    json base = {
-        {"cache_n",                cache_n},
-
-        {"prompt_n",               prompt_n},
-        {"prompt_ms",              prompt_ms},
-        {"prompt_per_token_ms",    prompt_per_token_ms},
-        {"prompt_per_second",      prompt_per_second},
-
-        {"predicted_n",            predicted_n},
-        {"predicted_ms",           predicted_ms},
-        {"predicted_per_token_ms", predicted_per_token_ms},
-        {"predicted_per_second",   predicted_per_second},
-    };
-
-    if (draft_n > 0) {
-        base["draft_n"] = draft_n;
-        base["draft_n_accepted"] = draft_n_accepted;
-    }
-
-    return base;
 }
 
 //
@@ -379,7 +332,7 @@ json server_task_result_cmpl_final::to_json() {
 json server_task_result_cmpl_final::to_json_non_oaicompat() {
     json res = json {
         {"index",               index},
-        {"content",             content},
+        {"content",             content.text},
         {"tokens",              tokens},
         {"id_slot",             id_slot},
         {"stop",                true},
@@ -393,7 +346,7 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"stop_type",           stop_type_to_str(stop)},
         {"stopping_word",       stopping_word},
         {"tokens_cached",       n_tokens_cached},
-        {"timings",             timings.to_json()},
+        {"timings",             stats.to_json()},
     };
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
@@ -425,7 +378,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     json res = json {
         {"choices",            json::array({
             json{
-                {"text",          content},
+                {"text",          content.text},
                 {"index",         index},
                 {"logprobs",      logprobs},
                 {"finish_reason", finish_reason},
@@ -443,8 +396,8 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
-        res["timings"] = timings.to_json();
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
     }
 
     return res;
@@ -457,12 +410,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         msg = oaicompat_msg;
     } else {
         msg.role = "assistant";
-        msg.content = content;
+        msg.content = content.text;
     }
-    
-    // Note: prefill handling is done in update() — when return_prefill is false the
-    // prefill is stripped from oaicompat_msg there; when true it is already included
-    // because is_continuation=true makes common_chat_parse process prefill+generated.
     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
@@ -495,8 +444,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
-        res["timings"] = timings.to_json();
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
     }
 
     return res;
@@ -556,8 +505,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
         });
     }
 
-    if (timings.prompt_n >= 0) {
-        deltas.back()["timings"] = timings.to_json();
+    if (stats.is_set()) {
+        deltas.back()["timings"] = stats.to_json();
     }
 
     // extra fields for debugging purposes
@@ -574,7 +523,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
         msg = oaicompat_msg;
     } else {
         msg.role = "assistant";
-        msg.content = content;
+        msg.content = content.text;
     }
 
     std::vector<json> output;
@@ -749,8 +698,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         }}
     });
 
-    if (timings.prompt_n >= 0) {
-        server_sent_events.back().at("data")["timings"] = timings.to_json();
+    if (stats.is_set()) {
+        server_sent_events.back().at("data")["timings"] = stats.to_json();
     }
 
     return server_sent_events;
@@ -784,7 +733,7 @@ json server_task_result_cmpl_final::to_json_anthropic() {
         msg = oaicompat_msg;
     } else {
         msg.role = "assistant";
-        msg.content = content;
+        msg.content = content.text;
     }
 
     // thinking block comes first (Anthropic extended thinking format)
@@ -1030,43 +979,10 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 //
 void server_task_result_cmpl_partial::update(task_result_state & state) {
     is_updated = true;
-    // Pass prefill state to the state object before parsing
-    copy_prefill_state_to_result(state, prefill_case, prefill_reasoning_content, prefill_content, return_prefill,
-                                 prefill_has_tool_calls, prefill_tool_calls_partial, prefill_tool_calls_raw, prefill_tool_calls_structured);
     if (is_begin) {
         return; // begin marker only flushes headers, skip parsing
     }
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
-
-    // With is_continuation=true (set for prefill cases), the initial chat_msg includes
-    // the parsed prefill, so diffs naturally exclude the prefill.  When return_prefill
-    // is true we must emit the prefill as a synthetic first delta so the streaming
-    // client receives it.
-    if (return_prefill && n_decoded == 1 && (prefill_case > 0 || prefill_has_tool_calls)) {
-        std::vector<common_chat_msg_diff> prefill_diffs;
-        if (!prefill_reasoning_content.empty()) {
-            common_chat_msg_diff d;
-            d.reasoning_content_delta = prefill_reasoning_content;
-            prefill_diffs.push_back(std::move(d));
-        }
-        if (!prefill_content.empty()) {
-            common_chat_msg_diff d;
-            d.content_delta = prefill_content;
-            prefill_diffs.push_back(std::move(d));
-        }
-        if (prefill_has_tool_calls && !prefill_tool_calls_structured.empty()) {
-            for (size_t i = 0; i < prefill_tool_calls_structured.size(); ++i) {
-                common_chat_msg_diff d;
-                d.tool_call_index = i;
-                d.tool_call_delta = prefill_tool_calls_structured[i];
-                prefill_diffs.push_back(std::move(d));
-            }
-        }
-        if (!prefill_diffs.empty()) {
-            oaicompat_msg_diffs.insert(oaicompat_msg_diffs.begin(),
-                                       prefill_diffs.begin(), prefill_diffs.end());
-        }
-    }
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
     thinking_block_started = state.thinking_block_started;
@@ -1126,7 +1042,7 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
     // non-OAI-compat JSON
     json res = json {
         {"index",            index},
-        {"content",          content},
+        {"content",          content.text},
         {"tokens",           tokens},
         {"stop",             false},
         {"id_slot",          id_slot},
@@ -1134,8 +1050,8 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
         {"tokens_evaluated", n_prompt_tokens},
     };
     // populate the timings object when needed (usually for the last response or with timings_per_token enabled)
-    if (timings.prompt_n > 0) {
-        res["timings"] = timings.to_json();
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
     }
     if (is_progress) {
         res["prompt_progress"] = progress.to_json();
@@ -1157,7 +1073,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
     json res = json {
         {"choices",            json::array({
             json{
-                {"text",          content},
+                {"text",          content.text},
                 {"index",         index},
                 {"logprobs",      logprobs},
                 {"finish_reason", nullptr},
@@ -1174,8 +1090,8 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
-    if (timings.prompt_n >= 0) {
-        res["timings"] = timings.to_json();
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
     }
     if (is_progress) {
         res["prompt_progress"] = progress.to_json();
@@ -1228,8 +1144,8 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
             };
         }
 
-        if (timings.prompt_n >= 0) {
-            last_json["timings"] = timings.to_json();
+        if (stats.is_set()) {
+            last_json["timings"] = stats.to_json();
         }
         if (is_progress) {
             last_json["prompt_progress"] = progress.to_json();
@@ -1378,8 +1294,8 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
 
     if (!events.empty()) {
         json & data = events.back().at("data");
-        if (timings.prompt_n >= 0) {
-            data["timings"] = timings.to_json();
+        if (stats.is_set()) {
+            data["timings"] = stats.to_json();
         }
         if (is_progress) {
             data["prompt_progress"] = progress.to_json();
@@ -1392,7 +1308,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
 json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
     json event = json {
         {"type", "transcript.text.delta"},
-        {"delta", content},
+        {"delta", content.text},
     };
     return event;
 }
@@ -1572,6 +1488,17 @@ json server_task_result_rerank::to_json() {
 }
 
 //
+// server_task_result_decision
+//
+json server_task_result_decision::to_json() {
+    return json {
+        {"index",            index},
+        {"scores",           scores},
+        {"tokens_evaluated", n_tokens},
+    };
+}
+
+//
 // server_task_result_error
 //
 json server_task_result_error::to_json() {
@@ -1676,7 +1603,10 @@ std::string server_task_result_metrics::to_metrics() {
     };
 
     add_items("counter", counters);
+    server_metrics_disk_cache_counters(prometheus, metrics); // fork: auto disk cache
     add_items("gauge",   gauges);
+    server_metrics_disk_cache_gauges  (prometheus, metrics); // fork: auto disk cache
+    server_metrics_disk_cache_labelled(prometheus, metrics); // fork: auto disk cache
 
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {
@@ -1785,15 +1715,6 @@ size_t server_prompt_cache::n_tokens() const {
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    // Every entry inserted here comes from a server_slot::prompt_save call that is preceded by
-    // auto_save_slot_if_useful (at both call sites in server-context.cpp), so a disk snapshot +
-    // index entry already exist for it. The evictions below (obsolete-contained erasure, oldest-
-    // pop for size, bad_alloc shrink) therefore only drop the RAM copy; the durable disk copy
-    // persists and stays indexed. The sole exceptions are sub-floor prefixes (below
-    // --slot-save-min-tokens) that auto_save deliberately skips as not worth a multi-GB write.
-    // Any new prompt_save call site must preserve this ordering (auto_save first) to keep RAM
-    // eviction lossless.
-
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);

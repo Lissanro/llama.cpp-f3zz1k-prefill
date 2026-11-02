@@ -16,6 +16,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_COMPLETION,
     SERVER_TASK_TYPE_EMBEDDING,
     SERVER_TASK_TYPE_RERANK,
+    SERVER_TASK_TYPE_DECISION,
     SERVER_TASK_TYPE_INFILL,
     SERVER_TASK_TYPE_CANCEL,
     SERVER_TASK_TYPE_CONTROL,
@@ -88,15 +89,16 @@ struct task_params {
     std::string        control_action;
     std::string        control_cmpl_id;
 
-    // per-request parameters for chat parsing
-    common_chat_parser_params chat_parser_params;
+    // reported in generation_settings, parsing itself is owned by the chat session
+    common_chat_format      chat_format      = COMMON_CHAT_FORMAT_CONTENT_ONLY;
+    common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_NONE;
 
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
-    // number of chat messages in the request (0 for a text completion); the trailing compaction
-    // uses it to compute how many messages behind each auto-cache snapshot is. Robust (the
-    // request message count), unlike the delimiter-based message_spans which can come up empty.
-    int32_t msg_count = 0;
+
+    // end of the leading system preamble in prompt tokens (server_preamble_cache), the disk cache's
+    // system-node position; -1 when unknown (no chat template render, media, probe failure)
+    int32_t preamble_end = -1;
 
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
@@ -109,9 +111,8 @@ struct task_params {
 struct task_result_state {
     // tracking diffs for partial tool calls
     std::vector<common_chat_msg_diff> diffs;
-    common_chat_parser_params chat_parser_params;
+    common_chat_session chat_session; // owns all parsing for this generation
     common_chat_msg chat_msg;
-    std::string generated_text; // append new chunks of generated text here
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
 
@@ -127,51 +128,15 @@ struct task_result_state {
     const std::string oai_resp_message_id;
     std::string oai_resp_fc_id; // function call ID for current args delta
 
-    // Prefill state for reasoning/content handling
-    int32_t prefill_case = 0;  // 0 = no prefill, 1-4 = prefill cases
-    std::string prefill_reasoning_content;
-    std::string prefill_content;
-    bool return_prefill = false;
-
-    // Prefill state for tool-call handling
-    bool prefill_has_tool_calls = false;
-    bool prefill_tool_calls_partial = false;
-    std::string prefill_tool_calls_raw;
-    std::vector<common_chat_tool_call> prefill_tool_calls_structured;
-    size_t prefill_tool_calls_count = 0;  // number of tool calls in the initial prefill parse
-
-    task_result_state(const common_chat_parser_params & chat_parser_params);
+    task_result_state(common_chat_session session = {});
 
     // parse partial tool calls and update the internal state
     common_chat_msg update_chat_msg(
-        const std::string & text_added,
+        const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls = false);
 };
-
-// Helper to copy prefill state from result to state
-// Used by both final and partial result update() methods
-inline void copy_prefill_state_to_result(
-        task_result_state & state,
-        int32_t prefill_case,
-        const std::string & prefill_reasoning_content,
-        const std::string & prefill_content,
-        bool return_prefill,
-        bool prefill_has_tool_calls = false,
-        bool prefill_tool_calls_partial = false,
-        const std::string & prefill_tool_calls_raw = "",
-        const std::vector<common_chat_tool_call> & prefill_tool_calls_structured = {}) {
-    state.prefill_case = prefill_case;
-    state.prefill_reasoning_content = prefill_reasoning_content;
-    state.prefill_content = prefill_content;
-    state.return_prefill = return_prefill;
-    state.prefill_has_tool_calls = prefill_has_tool_calls;
-    state.prefill_tool_calls_partial = prefill_tool_calls_partial;
-    state.prefill_tool_calls_raw = prefill_tool_calls_raw;
-    state.prefill_tool_calls_structured = prefill_tool_calls_structured;
-    // prefill_tool_calls_count is set in task_result_state constructor from the initial parse
-}
 
 struct server_task {
     int id = -1; // to be filled by server_queue
@@ -183,18 +148,20 @@ struct server_task {
     int id_target = -1;
     int id_slot   = -1;
 
+    // fork: the request's chat session, for --slot-save-node-tool to parse the finished response
+    common_chat_session chat_session_node_tool;
+
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;
     // temporary store of child tasks for scheduling
     // note: accessing to elements is invalid after the task is moved to server_slot
     std::vector<server_task> child_tasks;
+    // if set on a parent, the children have their own prompt and only share its first n_tokens_shared tokens
+    int32_t n_tokens_shared = 0;
 
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
-
-    // additional data for prefill and other features
-    json data;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
@@ -215,6 +182,37 @@ struct server_task {
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;
 
+    // used by SERVER_TASK_TYPE_DECISION
+    // where to read the model output of each option, exactly one of the two lists is used
+    struct decision {
+        std::vector<llama_token> labels;       // logits of these tokens, at the last prompt token
+        std::vector<int32_t>     label_groups; // if set, number of labels per output, the output is their max
+        std::vector<int32_t>     markers;      // embeddings[column] at these prompt positions
+        int32_t                  column = 0;
+        // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
+        int32_t                  pointer = -1;
+
+        // first prompt position that is read, -1 if none
+        int32_t pos_first() const {
+            int32_t pos = pointer;
+            for (const int32_t marker : markers) {
+                pos = pos < 0 ? marker : std::min(pos, marker);
+            }
+            for (size_t i = 0; i < order.size(); i++) {
+                if (order[i] != 0) {
+                    return pos < 0 ? (int32_t) i : std::min(pos, (int32_t) i);
+                }
+            }
+            return pos;
+        }
+
+        // for a joint head: one value per prompt token, see llama_batch_ext_set_decision_order()
+        // the scores are the first n_scores rows of the embeddings
+        std::vector<int32_t> order;
+        int32_t              n_scores = 0;
+    };
+    decision decision;
+
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
 
@@ -231,6 +229,8 @@ struct server_task {
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
                 return true;
+            case SERVER_TASK_TYPE_DECISION:
+                return !decision.markers.empty() || !decision.order.empty();
             default:
                 return false;
         }
@@ -241,6 +241,8 @@ struct server_task {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
                 return true;
+            case SERVER_TASK_TYPE_DECISION:
+                return !decision.labels.empty();
             default:
                 return false;
         }
@@ -268,6 +270,18 @@ struct server_task {
         return ids;
     }
 
+    void apply_chat_session(const common_chat_session & session) {
+        if (!session.has_template()) {
+            return;
+        }
+
+        chat_session_node_tool = session; // fork: auto disk cache
+        session.apply_sampling(params.sampling);
+        params.chat_format = session.format();
+        params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
+        params.message_spans = tokens.find_message_spans(session.message_delimiters());
+    }
+
     void add_child(int id_parent, int id_child) {
         server_task copy;
 
@@ -276,7 +290,6 @@ struct server_task {
         copy.params    = params;
         copy.type      = type;
         copy.tokens    = tokens.clone();
-        copy.data      = data;
         copy.id_slot   = -1; // child tasks cannot specify slot
 
         // use different sampling seed for each child
@@ -288,12 +301,6 @@ struct server_task {
         child_tasks.push_back(std::move(copy));
     }
 
-    // the task will be moved into queue, then onto slots
-    // however, the state must be kept by caller (e.g., HTTP thread)
-    task_result_state create_state() const {
-        return task_result_state(params.chat_parser_params);
-    }
-
     bool is_parent() const {
         return child_tasks.size() > 0;
     }
@@ -301,26 +308,6 @@ struct server_task {
     bool is_child() const {
         return id_parent != -1;
     }
-};
-
-struct result_timings {
-    int32_t cache_n = -1;
-
-    int32_t prompt_n = -1;
-    double prompt_ms = 0.0;
-    double prompt_per_token_ms = 0.0;
-    double prompt_per_second = 0.0;
-
-    int32_t predicted_n = -1;
-    double predicted_ms = 0.0;
-    double predicted_per_token_ms = 0.0;
-    double predicted_per_second = 0.0;
-
-    // Optional speculative metrics - only included when > 0
-    int32_t draft_n = 0;
-    int32_t draft_n_accepted = 0;
-
-    json to_json() const;
 };
 
 struct result_prompt_progress {
@@ -382,12 +369,12 @@ struct completion_token_output {
 };
 
 struct server_task_result_cmpl_final : server_task_result {
-    std::string content;
+    common_chat_input content;
     llama_tokens tokens;
 
     bool stream;
     bool include_usage;
-    result_timings timings;
+    server_slot_stats stats;
     std::string prompt;
 
     bool truncated;
@@ -420,18 +407,6 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
 
-    // Prefill state for reasoning content handling (passed from slot)
-    int prefill_case = 0;
-    std::string prefill_reasoning_content;
-    std::string prefill_content;
-    bool return_prefill = false;
-
-    // Prefill state for tool-call handling (passed from slot)
-    bool prefill_has_tool_calls = false;
-    bool prefill_tool_calls_partial = false;
-    std::string prefill_tool_calls_raw;
-    std::vector<common_chat_tool_call> prefill_tool_calls_structured;
-
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
     }
@@ -440,40 +415,7 @@ struct server_task_result_cmpl_final : server_task_result {
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
-        // Pass prefill state to the state object before parsing
-        copy_prefill_state_to_result(state, prefill_case, prefill_reasoning_content, prefill_content, return_prefill,
-                                     prefill_has_tool_calls, prefill_tool_calls_partial, prefill_tool_calls_raw, prefill_tool_calls_structured);
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
-
-        // With is_continuation=true (set for prefill cases), common_chat_parse processes
-        // prefill_text + generated_text, so oaicompat_msg already includes the prefilled
-        // reasoning/content.  When return_prefill is false we must strip the prefill so
-        // the client only sees the newly generated text.
-        if (!return_prefill && (prefill_case > 0 || prefill_has_tool_calls)) {
-            if (!prefill_reasoning_content.empty()
-                && oaicompat_msg.reasoning_content.find(prefill_reasoning_content) == 0) {
-                oaicompat_msg.reasoning_content.erase(0, prefill_reasoning_content.size());
-            }
-            if (!prefill_content.empty()
-                && oaicompat_msg.content.find(prefill_content) == 0) {
-                oaicompat_msg.content.erase(0, prefill_content.size());
-            }
-            if (prefill_has_tool_calls && !prefill_tool_calls_partial) {
-                // Drop the prefilled tool calls and keep only tool calls generated by the
-                // model beyond them.  For structured prefill this is the exact count from
-                // the request; for raw prefill it is the count parsed from the initial
-                // prefill (set in task_result_state constructor).
-                size_t n_prefill = !prefill_tool_calls_structured.empty()
-                    ? prefill_tool_calls_structured.size()
-                    : state.prefill_tool_calls_count;
-                if (oaicompat_msg.tool_calls.size() > n_prefill) {
-                    oaicompat_msg.tool_calls.erase(oaicompat_msg.tool_calls.begin(),
-                                                   oaicompat_msg.tool_calls.begin() + n_prefill);
-                } else {
-                    oaicompat_msg.tool_calls.clear();
-                }
-            }
-        }
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
@@ -502,8 +444,8 @@ struct server_task_result_cmpl_final : server_task_result {
 };
 
 struct server_task_result_cmpl_partial : server_task_result {
-    std::string  content;
-    llama_tokens tokens;
+    common_chat_input content;
+    llama_tokens      tokens;
 
     int32_t n_decoded;
     int32_t n_prompt_tokens;
@@ -514,7 +456,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     bool is_begin = false; // whether to send 200 status to HTTP client (begin of SSE stream)
                            // ref: https://github.com/ggml-org/llama.cpp/pull/23884
     completion_token_output prob_output;
-    result_timings timings;
+    server_slot_stats stats;
     result_prompt_progress progress;
 
     // response formatting
@@ -538,18 +480,6 @@ struct server_task_result_cmpl_partial : server_task_result {
 
     // for Anthropic API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;
-
-    // Prefill state for reasoning content handling (passed from slot)
-    int prefill_case = 0;
-    std::string prefill_reasoning_content;
-    std::string prefill_content;
-    bool return_prefill = false;
-
-    // Prefill state for tool-call handling (passed from slot)
-    bool prefill_has_tool_calls = false;
-    bool prefill_tool_calls_partial = false;
-    std::string prefill_tool_calls_raw;
-    std::vector<common_chat_tool_call> prefill_tool_calls_structured;
 
     virtual bool is_stop() override {
         return false; // in stream mode, partial responses are not considered stop
@@ -589,6 +519,14 @@ struct server_task_result_embd : server_task_result {
 
 struct server_task_result_rerank : server_task_result {
     float score = -1e6;
+
+    int32_t n_tokens;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_decision : server_task_result {
+    std::vector<float> scores; // one raw model output per option
 
     int32_t n_tokens;
 
@@ -689,11 +627,11 @@ struct server_prompt {
 
     std::list<common_prompt_checkpoint> checkpoints;
 
-    // token offset of the first user message (block-aligned DOWN to B_ctx, the mid-prefill shared-
-    // context base boundary — Option A), computed once at task creation via
-    // common_chat_msg_spans::first_user_message_pos() and stashed here so the arming site reads it off
-    // the persistent prompt, not the transient task. -1 when there is no user boundary (e.g.
-    // generation-prompt-only requests) → the base save is not armed (no-op).
+    // token offset where the leading system preamble ends, the position of the mid-prefill system
+    // node: the template-generic preamble end (task params preamble_end) or, without one, the first
+    // user message from the message delimiters (common_chat_msg_spans::first_user_message_pos()).
+    // Computed once at task launch and stashed here so the arming site reads it off the persistent
+    // prompt, not the transient task. -1 when there is none → the node is not armed (no-op).
     int32_t ctx_boundary = -1;
 
     void clear() {

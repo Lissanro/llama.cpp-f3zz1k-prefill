@@ -63,14 +63,14 @@ common_chat_params common_chat_params_init_gigachat35(
             data.generation_prompt += msg.render_content();
         }
 
-        data.prompt += data.generation_prompt;
+        data.prompt.append(data.generation_prompt);
     }
 
     auto has_tools         = render_inputs.tools.is_array() && !render_inputs.tools.empty();
     auto extract_reasoning = render_inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar   = has_tools && render_inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
 
-    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         // anchor on the bare generation prompt: the "<think>" opener rendered by the template
         // and any continuation prefill are re-parsed, so prefilled reasoning/content ends up
         // in the parsed message
@@ -91,13 +91,13 @@ common_chat_params common_chat_params_init_gigachat35(
         }
 
         auto tool_choice = p.choice();
-        foreach_function(render_inputs.tools, [&](const json & tool) {
+        foreach_function(render_inputs.tools, [&](size_t tool_index, const json & tool) {
             const auto & function = tool.at("function");
             std::string  name     = function.at("name");
 
             std::vector<common_peg_parser> required_parsers;
             std::vector<common_peg_parser> optional_parsers;
-            foreach_parameter(function, [&](const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
+            foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
                 bool is_string = param.schema->may_be_string();
 
                 auto arg = p.tool_arg(
@@ -162,12 +162,10 @@ common_chat_params common_chat_params_init_gigachat35(
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
 
-    data.parser = parser.save();
-
     if (include_grammar) {
         data.grammar_lazy = render_inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            parser.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
         data.grammar_triggers = {

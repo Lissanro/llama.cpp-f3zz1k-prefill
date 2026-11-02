@@ -85,6 +85,7 @@ struct llama_memory_i {
     // split the input batch into a set of ubatches and verify that they can fit into the cache
     // return a context object containing the ubatches and memory state required to process them
     // check the llama_memory_context_i::get_status() for the result
+    // embd_all: keep all the tokens of a sequence in one ubatch (all tokens are output, or the attention is non-causal)
     virtual llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
@@ -122,9 +123,7 @@ struct llama_memory_i {
     // state write/read
     //
 
-    virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
-    virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
-
+    // fork: incremental and partial state loads (disk cache)
     // write only the cells whose position is in [p0, p1) (half-open); p0 < 0 => from the start,
     // p1 < 0 => to the end (both < 0 => the whole sequence). The default writes the whole sequence,
     // so a memory type that does not override this stays correct (just non-incremental). Bounded /
@@ -134,6 +133,21 @@ struct llama_memory_i {
         (void) p1;
         state_write(io, seq_id, flags);
     }
+
+    // whether state_read accepts LLAMA_STATE_SEQ_FLAGS_SKIP_POSITIONAL (read past the positional K/V and
+    // apply only the side-state); a memory type that does not override this refuses the flag
+    virtual bool state_can_skip_positional() const {
+        return false;
+    }
+
+    // whether state_read accepts LLAMA_STATE_SEQ_FLAGS_SKIP_SIDE (apply the positional K/V and read past the
+    // side-state); a memory type that does not override this refuses the flag
+    virtual bool state_can_skip_side() const {
+        return false;
+    }
+
+    virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
+    virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

@@ -118,7 +118,7 @@ public:
         // devices to place the KV cache on when offload is set; empty follows the layer distribution
         const std::vector<ggml_backend_dev_t> & kv_devices = {});
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -134,6 +134,11 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+
+    // a cache whose rows are rewritten in place outside the cells' own lifecycle (the k-pool indexer cache of
+    // llama_memory_hybrid_idx, whose pooled scatter re-pools rows of cells other sequences captured) is not
+    // positional: a deferred capture then copies its K/V at once (llama_io_write_i::write_tensor_positional)
+    void set_state_positional(bool v) { positional_ok = v; }
 
     void clear(bool data) override;
 
@@ -153,6 +158,10 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // read past a single sequence's state as state_write wrote it (cell metadata, then K and V per layer),
+    // checking its shape like state_read does, without touching the cache. Throws on a mismatch
+    void state_skip(llama_io_read_i & io) const;
+
     void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags = 0) const override;
 
     //
@@ -160,6 +169,7 @@ public:
     //
 
     uint32_t get_size()     const;
+    uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
@@ -172,6 +182,9 @@ public:
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
+    // The stream holding seq_id's cells.
+    uint32_t get_stream(llama_seq_id seq_id) const;
+
     // state_read, plus the cells the restored tokens were placed in
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
     //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry
@@ -182,6 +195,9 @@ public:
       llama_state_seq_flags   flags,
           slot_info_vec_t *   sinfos_out,
     const slot_info_vec_t *   sinfos_in);
+
+    // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
+    void state_clear(llama_seq_id seq_id);
 
     //
     // graph_build API
@@ -283,8 +299,8 @@ private:
     const uint32_t n_swa = 0;
 
     // env: LLAMA_ATTN_ROT_DISABLE
-    bool attn_rot_k = false;
-    bool attn_rot_v = false;
+    uint32_t n_rot_k = 0;
+    uint32_t n_rot_v = 0;
 
     // if all layers participating in the cache have constant head size, the value is stored here
     // otherwise the value is -1
@@ -313,6 +329,13 @@ private:
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
+
+    // see set_state_positional
+    bool positional_ok = true;
+
+    // the key the deferred-capture hooks use for these cells: the cell store, which a cache built with
+    // mem_other shares with its source, so a mutation through either cache forces the same captures
+    const void * deferred_owner() const { return v_cells_impl.get(); }
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
@@ -349,15 +372,38 @@ private:
         uint32_t strm;
 
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
+
+        // set when the K/V bytes of these cells are positional (llama_io_write_i::write_tensor_positional):
+        // one sequence, in a cache whose cells nothing but a mutation of this cache can overwrite
+        bool         positional = false;
+        llama_seq_id seq_id     = -1;
+        llama_pos    pos_min    = -1;
+        llama_pos    pos_max    = -1;
     };
+
+    // K/V of this cache are positional for seq_id: an append-only cache (find_slot never reuses an occupied
+    // cell without a sliding window) that owns its cells (not a view of another cache's cells), and whose
+    // rows nothing rewrites in place (set_state_positional)
+    bool state_positional(llama_seq_id seq_id) const;
+
+    // a cell of seq_id in [p0, p1) also belongs to another sequence (a shift there moves it for both)
+    bool shift_shares_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
+    // a K/V slice of `cr`, through write_tensor_positional when the cells are positional
+    void state_write_kv(llama_io_write_i & io, const cell_ranges_t & cr, ggml_tensor * t, size_t offset, size_t size) const;
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
+    // flags carries LLAMA_STATE_SEQ_FLAGS_NO_CLEAR, which appends to the destination sequence instead
+    //   of replacing it, so that a base snapshot and its deltas compose into one sequence
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
-    // flags carries the NO_CLEAR compose feature (append deltas instead of clearing the sequence)
+    // NO_CLEAR and sinfo_in compose: a mirrored cache appending a delta takes the cells its primary just
+    //   allocated for that delta, each checked usable here, see the comment at the top of state_read_meta()
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, llama_state_seq_flags flags = 0, const slot_info * sinfo_in = nullptr);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+
+    void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {

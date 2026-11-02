@@ -65,6 +65,7 @@ class ServerProcess:
     model_url: str | None = None
     model_file: str | None = None
     model_draft: str | None = None
+    model_draft_hf_repo: str | None = None
     n_threads: int | None = None
     n_gpu_layer: int | None = None
     n_batch: int | None = None
@@ -89,11 +90,21 @@ class ServerProcess:
     slot_save_flush_interval_sec: int | None = None
     slot_save_max_count: int | None = None
     slot_save_max_mb: int | None = None
+    slot_save_staging_mb: int | None = None      # None = server default (1024)
+    slot_save_defer: bool | None = None          # None = server default (on)
+    slot_save_node_system: bool | None = None    # None = server default (on)
+    slot_save_node_prompt: str | None = None     # off / cold / on; None = server default (cold)
+    slot_save_node_response: bool | None = None  # None = server default (off)
+    slot_save_node_tool: bool | None = None      # None = server default (off)
+    slot_save_on_reclaim: bool | None = None     # None = server default (on)
+    slot_save_prefill_interval: int | None = None  # None = server default (0, off)
+    slot_restore_selective: bool | None = None     # None = server default (on)
     id_slot: int | None = None
     cache_prompt: bool | None = None
     n_slots: int | None = None
     ctk: str | None = None
     ctv: str | None = None
+    ctkd: str | None = None
     fa: str | None = None
     server_continuous_batching: bool | None = False
     server_embeddings: bool | None = False
@@ -108,6 +119,8 @@ class ServerProcess:
     models_preset: str | None = None
     no_models_autoload: bool | None = None
     lora_files: List[str] | None = None
+    override_kv: List[str] | None = None  # KEY=TYPE:VALUE entries for --override-kv
+    yarn_orig_ctx: int | None = None
     enable_ctx_shift: int | None = False
     spec_type: str | None = None
     spec_draft_n_min: int | None = None
@@ -125,6 +138,7 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    ctx_checkpoints: int | None = None   # --ctx-checkpoints; None = server default
     no_cache_idle_slots: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
@@ -182,6 +196,8 @@ class ServerProcess:
             server_args.extend(["--model-url", self.model_url])
         if self.model_draft:
             server_args.extend(["--model-draft", self.model_draft])
+        if self.model_draft_hf_repo:
+            server_args.extend(["--hf-repo-draft", self.model_draft_hf_repo])
         if self.model_hf_repo:
             server_args.extend(["--hf-repo", self.model_hf_repo])
         if self.model_hf_file:
@@ -230,6 +246,8 @@ class ServerProcess:
             server_args.extend(["-ctk", self.ctk])
         if self.ctv:
             server_args.extend(["-ctv", self.ctv])
+        if self.ctkd:
+            server_args.extend(["-ctkd", self.ctkd])
         if self.fa is not None:
             server_args.extend(["-fa", self.fa])
         if self.n_predict:
@@ -264,12 +282,31 @@ class ServerProcess:
             server_args.extend(["--slot-save-max-count", self.slot_save_max_count])
         if self.slot_save_max_mb is not None:
             server_args.extend(["--slot-save-max-mb", self.slot_save_max_mb])
+        if self.slot_save_staging_mb is not None:
+            server_args.extend(["--slot-save-staging-mb", self.slot_save_staging_mb])
+        if self.slot_save_defer is not None:
+            server_args.append("--slot-save-defer" if self.slot_save_defer else "--no-slot-save-defer")
+        for flag, value in (("slot-save-node-system", self.slot_save_node_system),
+                            ("slot-save-node-response", self.slot_save_node_response),
+                            ("slot-save-node-tool", self.slot_save_node_tool),
+                            ("slot-save-on-reclaim", self.slot_save_on_reclaim),
+                            ("slot-restore-selective", self.slot_restore_selective)):
+            if value is not None:
+                server_args.append(f"--{flag}" if value else f"--no-{flag}")
+        if self.slot_save_node_prompt is not None:
+            server_args.extend(["--slot-save-node-prompt", self.slot_save_node_prompt])
+        if self.slot_save_prefill_interval is not None:
+            server_args.extend(["--slot-save-prefill-interval", self.slot_save_prefill_interval])
         if self.n_ga:
             server_args.extend(["--grp-attn-n", self.n_ga])
         if self.n_ga_w:
             server_args.extend(["--grp-attn-w", self.n_ga_w])
         if self.debug:
             server_args.append("--verbose")
+        if self.override_kv:
+            server_args.extend(["--override-kv", ",".join(self.override_kv)])
+        if self.yarn_orig_ctx is not None:
+            server_args.extend(["--yarn-orig-ctx", self.yarn_orig_ctx])
         if self.lora_files:
             for lora_file in self.lora_files:
                 server_args.extend(["--lora", lora_file])
@@ -312,6 +349,8 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.ctx_checkpoints is not None:
+            server_args.extend(["--ctx-checkpoints", self.ctx_checkpoints])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.ui_mcp_proxy:
@@ -659,6 +698,37 @@ class ServerPreset:
         server.n_slots = 1
         server.seed = 42
         server.server_reranking = True
+        return server
+
+    @staticmethod
+    def tinylaya() -> ServerProcess:
+        server = ServerProcess()
+        server.offline = True # will be downloaded by load_all()
+        local_model = os.environ.get("TINYLAYA_LOCAL_MODEL")
+        server.model_hf_file = None
+        if local_model:
+            server.model_file = local_model
+            server.model_hf_repo = None
+        else:
+            server.model_hf_repo = "ggml-org/tinylaya-for-testing-gguf"
+        server.n_ctx = 1024
+        server.n_batch = 512
+        server.n_ubatch = 512
+        server.n_slots = 2
+        server.seed = 42
+        return server
+
+    @staticmethod
+    def tinyopenjev() -> ServerProcess:
+        server = ServerProcess()
+        server.offline = True # will be downloaded by load_all()
+        # mmproj is already provided by HF registry API
+        server.model_hf_file = None
+        server.model_hf_repo = "ggml-org/tinyopenjev-for-testing-gguf:Q8_0"
+        server.n_ctx = 4096
+        server.n_batch = 512
+        server.n_slots = 4
+        server.seed = 42
         return server
 
     @staticmethod

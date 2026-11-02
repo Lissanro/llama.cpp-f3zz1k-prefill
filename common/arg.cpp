@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "arg-disk-cache.h" // fork
 
 #include "build-info.h"
 #include "chat.h"
@@ -96,11 +97,6 @@ common_arg & common_arg::set_excludes(std::initializer_list<enum llama_example> 
 common_arg & common_arg::set_env(const char * env) {
     help = help + "\n(env: " + env + ")";
     this->env = env;
-    return *this;
-}
-
-common_arg & common_arg::set_value_optional() {
-    value_optional = true;
     return *this;
 }
 
@@ -356,7 +352,7 @@ static bool parse_bool_value(const std::string & value) {
 static std::string get_default_local_path(const std::string & url) {
     auto f = string_split<std::string>(url, '#').front();
     f = string_split<std::string>(f, '?').front();
-    return fs_get_cache_file(string_split<std::string>(f, '/').back());
+    return fs_path_to_utf8(fs_get_cache_file(string_split<std::string>(f, '/').back()));
 }
 
 static bool spec_types_is_default(const common_params & params) {
@@ -391,6 +387,9 @@ common_models_handler common_models_handler_init(const common_params & params, l
             use_mmproj = true;
             break;
         }
+    }
+    if (curr_ex == LLAMA_EXAMPLE_DOWNLOAD) {
+        use_mmproj = true;
     }
 
     opts.bearer_token    = params.hf_token;
@@ -684,7 +683,10 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             // if HF repo is a preset repo, we simply run server in router mode with the preset.ini file
             params.models_preset_hf = params.model.hf_repo; // only for showing a warning
             params.models_preset    = hf_cache::finalize_file(plan.preset);
-            params.model = common_params_model{}; // make sure to clear model, so server starts in router mode
+            // clear the model so the server starts in router mode
+            params.model.path.clear();
+            params.model.hf_repo.clear();
+            params.model.docker_repo.clear();
         });
     }
 
@@ -722,24 +724,24 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 // 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
 // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
 static void common_params_apply_system_config(common_params & params, llama_example ex) {
-    std::vector<std::string> paths;
+    std::vector<std::filesystem::path> paths;
 
 #if defined(_WIN32)
-    const std::string program_data = common_get_env("PROGRAMDATA");
+    const std::filesystem::path program_data = common_get_path_from_env("PROGRAMDATA");
     if (!program_data.empty()) {
-        paths.push_back(program_data + "\\llama.cpp\\config.ini");
+        paths.push_back(program_data / "llama.cpp" / "config.ini");
     }
 #else
     paths.push_back("/etc/llama.cpp/config.ini");
 #endif
 
     try {
-        paths.push_back(fs_get_config_directory() + "config.ini");
+        paths.push_back(fs_get_config_directory() / "config.ini");
     } catch (const std::exception & e) {
         LOG_DBG("cannot read user-level config file, skipping: %s\n", e.what());
     }
 
-    std::vector<std::string> found;
+    std::vector<std::filesystem::path> found;
     for (const auto & path : paths) {
         std::error_code ec;
         if (std::filesystem::exists(path, ec)) {
@@ -753,7 +755,7 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     common_preset_context ctx(ex);
     ctx.ignore_unknown_keys = true; // the same config file is shared by all programs
     for (const auto & path : found) {
-        LOG_INF("using config file: %s\n", path.c_str());
+        LOG_INF("using config file: %s\n", fs_path_to_utf8(path).c_str());
         common_preset global;
         common_presets presets = ctx.load_from_ini(path, global);
         global.apply_to_params(params);
@@ -848,16 +850,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 }
                 if (opt.handler_bool) {
                     opt.handler_bool(params, is_positive);
-                    continue;
-                }
-
-                if (opt.value_optional) {
-                    // optional value: consume the next arg only when it is not another option
-                    std::string val;
-                    if (i+1 < argc && argv[i+1][0] != '-') {
-                        val = argv[++i];
-                    }
-                    opt.handler_string(params, val);
                     continue;
                 }
 
@@ -970,53 +962,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         ));
     }
 
+    common_params_validate_disk_cache(params); // fork
+
     // if the preserve_reasoning kwarg was not specified explicitly, enable it by default
     if (!params.default_template_kwargs.count("preserve_reasoning")) {
         params.default_template_kwargs["preserve_reasoning"] = "true";
-    }
-
-    // the auto disk prompt/KV cache needs a directory to live in; fail fast & loud rather than
-    // silently doing nothing if --slot-save-auto is set without --slot-save-path.
-    if (params.slot_save_auto && params.slot_save_path.empty()) {
-        throw std::invalid_argument("--slot-save-auto requires --slot-save-path to be set");
-    }
-    // incremental (delta) saving only makes sense for the auto disk cache; reject it without the
-    // master switch rather than silently ignoring it.
-    if (params.slot_save_incremental && !params.slot_save_auto) {
-        throw std::invalid_argument("--slot-save-incremental requires --slot-save-auto");
-    }
-    // --slot-save-block sizes the auto-cache index but is validated unconditionally: a non-positive
-    // block size is never meaningful, so reject it even when the master switch is off.
-    if (params.slot_save_block <= 0) {
-        throw std::invalid_argument("--slot-save-block must be > 0");
-    }
-    // the minimum-snapshot-size floor is validated unconditionally: a negative value is never
-    // meaningful (0 falls back to the block-size floor), so reject it even with the master switch off.
-    if (params.slot_save_min_tokens < 0) {
-        throw std::invalid_argument("--slot-save-min-tokens must be >= 0");
-    }
-    // the shared-context base floor and the restore floor are validated unconditionally (negatives
-    // are never meaningful), even with the master switch off.
-    if (params.slot_save_context_min_tokens < 0) {
-        throw std::invalid_argument("--slot-save-context-min-tokens must be >= 0");
-    }
-    if (params.slot_restore_min_tokens < 0) {
-        throw std::invalid_argument("--slot-restore-min-tokens must be >= 0");
-    }
-    // a written snapshot must remain restorable: a snapshot written at length L can never yield a
-    // matched prefix longer than L, so if the restore floor exceeds a save floor the snapshot would
-    // be written and then always skipped on restore — pure waste. Make that unrepresentable.
-    if (params.slot_restore_min_tokens > params.slot_save_min_tokens) {
-        throw std::invalid_argument("--slot-restore-min-tokens must be <= --slot-save-min-tokens");
-    }
-    if (params.slot_restore_min_tokens > params.slot_save_context_min_tokens) {
-        throw std::invalid_argument("--slot-restore-min-tokens must be <= --slot-save-context-min-tokens");
-    }
-    // idle-delay flush is inert without the master switch (auto_idle_flush_enabled() gates on
-    // auto_cache_enabled()); reject an explicit --slot-save-idle-seconds without --slot-save-auto
-    // rather than silently ignoring it. The default (unset) is left alone so plain servers still run.
-    if (params.slot_save_idle_seconds_set && !params.slot_save_auto) {
-        throw std::invalid_argument("--slot-save-idle-seconds requires --slot-save-auto");
     }
 
     return true;
@@ -1532,7 +1482,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--server-base"}, "URL",
-        string_format("connect to this server instead of starting a new one, example: 'http://localhost:8080' (default: none)"),
+        string_format("connect to this server instead of starting a new one, example: 'http://localhost:9931' (default: none)"),
         [](common_params & params, const std::string & value) {
             params.server_base = value;
         }
@@ -1783,7 +1733,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.kv_unified = value;
         }
-    ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL}));
+    ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
@@ -2467,31 +2417,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_GRP_ATTN_W").set_examples({LLAMA_EXAMPLE_COMPLETION}));
     add_opt(common_arg(
-        {"-kvo", "--kv-offload"}, "[GPU,GPU,...]",
-        string_format("whether to enable KV cache offloading (default: %s); an optional comma-separated list of GPU indices restricts the KV cache to those devices", params.no_kv_offload ? "disabled" : "enabled"),
-        [](common_params & params, const std::string & value) {
-            params.no_kv_offload = false;
-            params.kv_offload_devices.clear();
-            if (value.empty() || value == "true") {
-                return; // enable with the default layer-based distribution
-            }
-            if (value == "false") {
-                params.no_kv_offload = true;
-                return;
-            }
-            // otherwise a comma-separated list of physical GPU indices
-            for (const auto & token : string_split<std::string>(value, ',')) {
-                params.kv_offload_devices.push_back(std::stoi(token));
-            }
-        }
-    ).set_env("LLAMA_ARG_KV_OFFLOAD").set_value_optional());
-    add_opt(common_arg(
+        {"-kvo", "--kv-offload"},
         {"-nkvo", "--no-kv-offload"},
-        "disable KV cache offloading",
-        [](common_params & params) {
-            params.no_kv_offload = true;
+        string_format("whether to enable KV cache offloading (default: %s)", params.no_kv_offload ? "disabled" : "enabled"),
+        [](common_params & params, bool value) {
+            params.no_kv_offload = !value;
         }
-    ).set_env("LLAMA_ARG_NO_KV_OFFLOAD"));
+    ).set_env("LLAMA_ARG_KV_OFFLOAD"));
     add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
@@ -2750,16 +2682,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.video_ffmpeg_bin_dir = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_VIDEO_FFMPEG_DIR"));
-    if (params.is_gen_docs || llama_supports_rpc()) {
-        add_opt(common_arg(
-            {"--rpc"}, "SERVERS",
-            "comma-separated list of RPC servers (host:port)",
-            [](common_params & params, const std::string & value) {
-                add_rpc_devices(value);
-                GGML_UNUSED(params);
+    add_opt(common_arg(
+        {"--rpc"}, "SERVERS",
+        "comma-separated list of RPC servers (host:port)",
+        [](common_params & params, const std::string & value) {
+            if (!llama_supports_rpc()) {
+                throw std::invalid_argument("RPC not supported in this build");
             }
-        ).set_env("LLAMA_ARG_RPC"));
-    }
+            add_rpc_devices(value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_RPC"));
     add_opt(common_arg(
         {"-lm", "--load-mode"}, "MODE",
         "model loading mode (default: auto)\n"
@@ -2846,6 +2779,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+    add_opt(common_arg(
+        {"--moe-cache-mib"}, "N",
+        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
@@ -3251,6 +3194,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("collect data for the output tensor (default: %s)", params.process_output ? "true" : "false"),
         [](common_params & params) {
             params.process_output = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
+        {"--nextn"},
+        string_format("collect data for MTP/NextN layers (default: %s)", params.load_mtp ? "true" : "false"),
+        [](common_params & params) {
+            params.load_mtp = true;
         }
     ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
     add_opt(common_arg(
@@ -3697,194 +3647,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.slot_save_path += DIRECTORY_SEPARATOR;
             }
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-max-count"}, "N",
-        string_format("max number of snapshots kept in the --slot-save-auto cache (treated as a dedicated dir); oldest are evicted; no effect without --slot-save-auto (default: %d, 0 = unlimited)", params.slot_save_max_count),
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("--slot-save-max-count must be >= 0 (0 = unlimited)");
-            }
-            params.slot_save_max_count = value;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_MAX_COUNT").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-max-mb"}, "N",
-        string_format("max total size (MiB) of the --slot-save-auto cache store; oldest snapshots are evicted; no effect without --slot-save-auto (default: %d, 0 = unlimited)", (int) (params.slot_save_max_bytes / (1024 * 1024))),
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("--slot-save-max-mb must be >= 0 (0 = unlimited)");
-            }
-            params.slot_save_max_bytes = (int64_t) value * 1024 * 1024;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_MAX_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-auto"},
-        "automatically restore/save prompt KV to/from --slot-save-path across requests and restarts (transparent disk prompt cache); requires --slot-save-path (default: disabled)",
-        [](common_params & params) {
-            params.slot_save_auto = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_AUTO").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-incremental"},
-        "for the auto disk cache, save only the KV delta added since the last checkpoint instead of a "
-        "complete snapshot each time (much less disk/PCIe write for a growing conversation); hybrid/SWA "
-        "models still write their recurrent/sliding-window state whole. Requires --slot-save-auto "
-        "(default: complete snapshots)",
-        [](common_params & params) {
-            params.slot_save_incremental = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_INCREMENTAL").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-compact"},
-        {"--no-slot-save-compact"},
-        "DEPRECATED alias for --slot-save-trailing 1 (compacting smaller exact-prefix snapshots). "
-        "The old default ON silently deleted useful snapshots; use --slot-save-trailing instead "
-        "(default 0 = no compaction). Kept for backward compat only.",
-        [](common_params & params, bool value) {
-            params.slot_save_compact = value;
-            if (!params.slot_save_trailing_set) {
-                params.slot_save_trailing = value ? 1 : 0;
-                params.slot_save_trailing_set = true; // the alias is an explicit compaction choice
-            }
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_COMPACT").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-trailing"}, "N",
-        "trailing compaction for the auto disk cache: keep the N most recent trailing snapshots of a "
-        "conversation chain (0 = disabled, no compaction). N >= 1 removes smaller exact-prefix "
-        "whole-root snapshots for ALL model types, keeping the N most recent trailing items (the new "
-        "tip plus the next N-1 longest). N = 1 keeps only the tip (= the old --slot-save-compact); "
-        "N >= 2 also keeps the 1-message-behind prompt-boundary snapshot (see "
-        "--slot-save-prompt-boundary). Image-boundary checkpoints are removed only with their main "
-        "counterpart (default: 0)",
-        [](common_params & params, int value) {
-            params.slot_save_trailing = value;
-            params.slot_save_trailing_set = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_TRAILING").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-prompt-boundary"},
-        {"--no-slot-save-prompt-boundary"},
-        "persist a whole snapshot of exactly the prompt at prefill completion (\"1 message behind\"), "
-        "so a byte-identical resend on a whole-prefix-only model (SWA/FULL/RS/recurrent) restores it "
-        "whole instead of cold-prefilling (the release tip can never be rewound to it). Implicitly "
-        "disabled at --slot-save-trailing 1 (tip compaction would remove it as a smaller exact "
-        "prefix), implicitly enabled at --slot-save-trailing >= 2 (kept as a trailing item) "
-        "(default: enabled)",
-        [](common_params & params, bool value) {
-            params.slot_save_prompt_boundary = value;
-            params.slot_save_prompt_boundary_set = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_PROMPT_BOUNDARY").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-auto-clean"},
-        {"--no-slot-save-auto-clean"},
-        "on low disk space, evict oldest auto-cache snapshots (least-recently-used first, "
-        "tree-aware, pinned snapshots excluded) to make room for a new save. With auto-clean "
-        "disabled the server instead halts and retries the save until space is freed. Either way "
-        "a snapshot is never skipped silently: the save blocks until it lands (default: enabled)",
-        [](common_params & params, bool value) {
-            params.slot_save_auto_clean = value;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_AUTO_CLEAN").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-block"}, "N",
-        string_format("token-ID hash block size for the auto disk cache index; reuse granularity "
-                      "is one block (default: %d)", params.slot_save_block),
-        [](common_params & params, int value) {
-            params.slot_save_block = value;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_BLOCK").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-min-tokens"}, "N",
-        string_format("minimum snapshot size (tokens) worth persisting to the auto disk cache; "
-                      "smaller prefixes are skipped as not worth the write. The effective floor is "
-                      "max(--slot-save-block, this) (default: %d)", params.slot_save_min_tokens),
-        [](common_params & params, int value) {
-            params.slot_save_min_tokens = value;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-context-min-tokens"}, "N",
-        string_format("minimum size (tokens) for the [0,B) shared-context base checkpoint written to "
-                      "the auto disk cache; a smaller shared prefix is not worth a distinct base file. "
-                      "The effective floor is max(--slot-save-block, this) (default: %d)", params.slot_save_context_min_tokens),
-        [](common_params & params, int value) {
-            params.slot_save_context_min_tokens = value;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_CONTEXT_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-image-boundary"},
-        {"--no-slot-save-image-boundary"},
-        "persist an additional whole snapshot of the prefix up to the first media chunk in a media "
-        "prompt (the pre-image text), so a resend carrying a different image can restore the shared "
-        "pre-image prefix on a whole-prefix-only model (SWA/FULL/RS/recurrent), which forbids "
-        "rewinding a longer tip. At most one extra snapshot per prompt, only the first image "
-        "boundary even with multiple media chunks (default: disabled)",
-        [](common_params & params, bool value) {
-            params.slot_save_image_boundary = value;
-            params.slot_save_image_boundary_set = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_IMAGE_BOUNDARY").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-rewind-window"}, "N",
-        "general rewind window for the auto disk cache: allow rewinding within the last N tokens of "
-        "a whole-prefix-only snapshot (0 = disabled; whole-prefix-only classes stay exact). The "
-        "model class picks the mechanism: DENSE (partial-restore) already rewinds, so N is a no-op "
-        "for it; SWA spills the last N evicted cells and persists n_swa+N; RS/FULL persist sparse "
-        "rollback checkpoints so a rewind re-runs up to N tokens forward. Requires --slot-save-auto "
-        "(default: 0)",
-        [](common_params & params, int value) {
-            params.slot_rewind_window = value;
-            params.slot_rewind_window_set = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_REWIND_WINDOW").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-rewind-rs"},
-        {"--no-slot-rewind-rs"},
-        "allow a few-token rollback of a disk-restored RS/recurrent snapshot within the persisted "
-        "rollback tail (fixes the off-by-one regeneration case for RS models). Requires "
-        "--slot-save-auto (default: enabled)",
-        [](common_params & params, bool value) {
-            params.slot_rewind_rs = value;
-            params.slot_rewind_rs_set = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_REWIND_RS").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-restore-min-tokens"}, "N",
-        string_format("skip an auto disk cache restore (reprocess the prompt instead) when the verified, "
-                      "block-aligned matched prefix is below this many tokens; the reprocess beats a "
-                      "multi-GB disk load. Default 0 = opt-in, no behaviour change (default: %d)", params.slot_restore_min_tokens),
-        [](common_params & params, int value) {
-            params.slot_restore_min_tokens = value;
-        }
-    ).set_env("LLAMA_ARG_SLOT_RESTORE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-idle-seconds"}, "N",
-        string_format("flush a slot's warm KV to the auto disk cache after N seconds of idleness, "
-                      "so a lone request survives a crash and is visible to peer instances without "
-                      "further traffic; requires --slot-save-auto (default: %d, -1 = disabled)", params.slot_save_idle_seconds),
-        [](common_params & params, int value) {
-            params.slot_save_idle_seconds = value;
-            params.slot_save_idle_seconds_set = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_IDLE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--slot-save-flush-interval"}, "N",
-        string_format("minimum seconds between automatic disk flushes of a slot's KV on task completion; "
-                      "at the end of each generated response, if this many seconds have elapsed since the "
-                      "slot's KV was last persisted to disk, it is flushed (0 = flush on every completion, "
-                      "-1 = disable the on-release flush and rely on the idle/shutdown sites, "
-                      "default: %d). Requires --slot-save-auto.", params.slot_save_flush_interval_sec),
-        [](common_params & params, int value) {
-            if (value < -1) {
-                throw std::invalid_argument("--slot-save-flush-interval must be >= -1");
-            }
-            params.slot_save_flush_interval_sec = value;
-            params.slot_save_flush_interval_sec_set = true;
-        }
-    ).set_env("LLAMA_ARG_SLOT_SAVE_FLUSH_INTERVAL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_SAVE_PATH"));
+    common_params_add_disk_cache_args(add_opt, params); // fork
     add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
@@ -4053,18 +3817,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.prefill_assistant = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_ASSISTANT"));
-    add_opt(common_arg(
-        {"--return-prefill"},
-        {"--no-return-prefill"},
-        string_format(
-            "whether to return full assistant message including prefilled content (default: %s)\n"
-            "when enabled, the response will include both prefilled and newly generated content",
-            params.return_prefill ? "enabled" : "disabled"
-        ),
-        [](common_params & params, bool value) {
-            params.return_prefill = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RETURN_PREFILL"));
     add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
@@ -4483,6 +4235,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
+        {"--spec-draft-sampling"}, "{greedy,probabilistic}",
+        string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
+                      "the target verify by rejection sampling (default: %s)",
+                      params.speculative.draft.probabilistic ? "probabilistic" : "greedy"),
+        [](common_params & params, const std::string & value) {
+            if (value == "greedy") {
+                params.speculative.draft.probabilistic = false;
+            } else if (value == "probabilistic") {
+                params.speculative.draft.probabilistic = true;
+            } else {
+                throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
+    add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",
@@ -4517,7 +4284,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.mparams.path = value;
             params.speculative.draft.mparams.hf_file = value; // will be used if --spec-draft-hf is set
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
     add_opt(common_arg(
         {"--spec-type"}, common_speculative_all_types_str(),
         string_format("comma-separated list of types of speculative decoding to use (default: %s)\n",

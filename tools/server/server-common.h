@@ -7,6 +7,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "subproc.h"
+#include "server-disk-cache-common.h" // fork: auto disk cache
 
 #include "json.h"
 
@@ -106,6 +107,20 @@ std::string gen_tool_call_id();
 const char * get_media_marker();
 
 //
+// model output modalities
+//
+
+// output modalities for architecture.output_modalities in GET /models
+std::vector<std::string> server_model_output_modalities(common_decision_type decision_type);
+
+// architecture object of GET /models; shared by the direct server and the router
+json server_model_architecture_json(
+        bool inp_image,
+        bool inp_audio,
+        bool inp_video,
+        const std::vector<std::string> & output_modalities);
+
+//
 // lora utils
 //
 
@@ -130,20 +145,6 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 //
 // server_tokens
 //
-
-// identity metadata for one media (image/audio) chunk of a prompt. This is what the
-// auto disk cache persists per chunk: enough to re-verify a chunk against a future
-// request's live chunks, without storing any pixel/sample data (the KV state file
-// already holds the embeddings; the request itself carries the pixels).
-struct server_media_record {
-    uint32_t    start_idx = 0; // index of the chunk's first cell in the token list
-    uint32_t    n_tokens  = 0; // number of cells (LLAMA_TOKEN_NULL entries) the chunk occupies
-    uint32_t    n_pos     = 0; // number of positions the chunk occupies (M-RoPE: != n_tokens)
-    uint32_t    nx        = 0; // token grid width (image); n_tokens for audio
-    uint32_t    ny        = 0; // token grid height (image); 1 for audio
-    uint32_t    is_audio  = 0; // 1 if the chunk is audio, 0 if image
-    std::string id;            // mtmd bitmap id: FNV-1a of the raw uploaded bytes (never empty)
-};
 
 /**
  * server_tokens is a helper to manage the input tokens and image for the server.
@@ -206,11 +207,6 @@ public:
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
     std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
 
-    // per-request media signal (the server-wide has_mtmd flag is the wrong granularity
-    // here): true if THIS prompt carries any media chunk; a text-only prompt has an
-    // empty media map.
-    bool has_media() const { return !map_idx_to_media.empty(); }
-
     void push_back(llama_token tok);
 
     // will create a copy of the chunk if it contains non-text data
@@ -226,13 +222,19 @@ public:
     // for compatibility with context shift and prompt truncation
     void insert(const llama_tokens & inp_tokens);
 
-    // for compatibility with speculative decoding, ctx shift, slot save/load
+    // for compatibility with speculative decoding, ctx shift
     const llama_tokens & get_tokens() const;
+
+    // fork: auto disk cache (server-disk-cache-common.cpp)
+    // per-request media signal (the server-wide has_mtmd flag is the wrong granularity
+    // here): true if THIS prompt carries any media chunk; a text-only prompt has an
+    // empty media map.
+    bool has_media() const { return !map_idx_to_media.empty(); }
 
     // cell-aligned token list where every media cell is LLAMA_TOKEN_NULL; unlike
     // get_tokens() this is valid for any prompt (per-request, no server-wide mtmd
     // assert). The list's length equals the prompt's KV cell count, which is what
-    // llama_state_seq_save_file persists — used by the auto disk cache.
+    // llama_state_seq_save_file persists; used by the auto disk cache.
     const llama_tokens & get_cell_tokens() const;
 
     // identity records for every media chunk, ordered by start_idx (see
@@ -273,345 +275,11 @@ public:
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
 
-    // make sure all text tokens are within the vocab range
+    // check text token IDs and the mapping between media chunks and token ranges
     bool validate(const struct llama_context * ctx) const;
 
     server_tokens clone() const;
 };
-
-// same predicate as server_tokens::boundary_is_chunk_safe, for the scan-time shape of
-// the data: a cell-aligned token list plus media records read back from a snapshot's
-// .meta sidecar (no live chunks exist there). records must be ordered by start_idx,
-// as extract_media_records produces them.
-bool boundary_is_chunk_safe(const llama_tokens & cells, const std::vector<server_media_record> & records, size_t idx);
-
-
-//
-// auto disk cache .meta sidecar (fingerprint + tokens + media identity records)
-//
-// The format layer of the automatic disk prompt/KV cache (--slot-save-auto; the
-// cache logic itself lives in server-context.cpp). It is defined here so the
-// parser — which reads untrusted on-disk bytes — links into a standalone
-// fuzz/unit test (tests/test-slot-meta.cpp).
-//
-
-static constexpr uint32_t SLOT_META_MAGIC             = 0x544D4B4Cu; // "LKMT" (llama kv meta), LE
-static constexpr uint32_t SLOT_META_VERSION           = 1u;         // text-only whole snapshot (layout byte-frozen)
-static constexpr uint32_t SLOT_META_VERSION_MEDIA     = 2u;         // v1 layout + appended media-record section
-static constexpr uint32_t SLOT_META_VERSION_NODE      = 3u;         // v1 text layout + appended delta-node section
-                                                                    // (parent_id + [range_lo, range_hi)); TEXT-ONLY,
-                                                                    // no media records.
-static constexpr uint32_t SLOT_META_VERSION_MEDIA_NODE = 4u;        // v1 header + v2 media tail + v3 node tail
-                                                                    // (media-then-node): a media DELTA node whose
-                                                                    // meta carries the WHOLE [0,N) record tiling +
-                                                                    // cell-token array while its .bin holds only
-                                                                    // cells [range_lo, range_hi). The ONLY format
-                                                                    // with both NULL media cells AND a delta range.
-// msg-meta tail (message count + boundary type): signalled by version + 4 over the corresponding
-// v1-v4 base layout (v5 = v1+msg, v6 = v2+msg, v7 = v3+msg, v8 = v4+msg), appended after any
-// media/node tail. New snapshots carry it only when the caller has a real message count (chat
-// completion); text completion writes the byte-frozen v1-v4 base (msg_count == 0 means no tail).
-static constexpr uint32_t SLOT_META_VERSION_MSG_TAIL = 4u;
-// boundary type recorded in the msg-meta tail. GENERATED (gb) is the 0-behind full cache (prompt +
-// newest generated reply) and the implicit value of every pre-msg-meta (v1-v4) file; PROMPT (pb) is
-// the 1-behind prompt state (without the newest generated reply); IMAGE (ib) is the pre-image
-// checkpoint of a media prompt (same message count as the prompt, images cut from the last message).
-static constexpr uint32_t SLOT_BOUNDARY_GENERATED = 0u;
-static constexpr uint32_t SLOT_BOUNDARY_PROMPT    = 1u;
-static constexpr uint32_t SLOT_BOUNDARY_IMAGE     = 2u;
-// CONTEXT (cb) is the shared system-prompt base (the mid-prefill context checkpoint). It is a
-// special case the trailing compaction never removes: the shared preamble stays reusable no
-// matter how far behind the tip it falls.
-static constexpr uint32_t SLOT_BOUNDARY_CONTEXT   = 3u;
-// Version map (the 2x2 of {whole|delta-node} x {text|media}): v1 whole text, v2 whole media,
-// v3 text delta node, v4 media delta node. The mapping between a (is_node, has_media) pair and
-// the version byte lives in exactly ONE place per direction — slot_meta_version_for (write) and
-// slot_meta_features_for (read) below — so the writer and reader can never disagree, and a future
-// format is a contained edit to those two helpers rather than scattered version compares. See
-// docs/kv-cache on the longer-term migration to capability flags / sections.
-static constexpr uint32_t SLOT_META_MEDIA_MAX     = 4096u;       // cap: media records per snapshot
-static constexpr uint32_t SLOT_META_ID_MAX        = 256u;        // cap: bytes per media-record id (0 invalid)
-
-// The on-disk feature set a version byte selects: an optional v2-style media tail (fp_mmproj +
-// records, with real LLAMA_TOKEN_NULL cells) and/or an optional v3-style delta-node tail
-// (parent_id + range_lo + range_hi), always written media-then-node. `valid` is false for an
-// unknown version byte. has_media_tail also governs the text/media split the reader keys on:
-// media formats read fp_mmproj for real and permit NULL cells; text formats backfill fp_mmproj
-// from the live value and reject any NULL cell.
-struct slot_meta_features {
-    bool has_media_tail = false;
-    bool has_node_tail  = false;
-    bool has_msg_meta   = false;
-    bool valid          = false;
-};
-
-// (is_node, has_media) -> version byte. The single write-side mapping point (used by
-// slot_meta_write). Keep in lock-step with slot_meta_features_for.
-static inline uint32_t slot_meta_version_for(bool is_node, bool has_media, bool has_msg_meta = false) {
-    const uint32_t base = is_node ? (has_media ? SLOT_META_VERSION_MEDIA_NODE : SLOT_META_VERSION_NODE)
-                                  : (has_media ? SLOT_META_VERSION_MEDIA       : SLOT_META_VERSION);
-    return has_msg_meta ? base + SLOT_META_VERSION_MSG_TAIL : base;
-}
-
-// version byte -> feature set. The single read-side mapping point (used by slot_meta_read to
-// both whitelist the version and drive which tails/validation apply). Keep in lock-step with
-// slot_meta_version_for.
-static inline slot_meta_features slot_meta_features_for(uint32_t version) {
-    // v5..v8 carry the msg-meta tail over the v1..v4 base layout; decode the base from version - 4.
-    const bool has_msg = version >= SLOT_META_VERSION           + SLOT_META_VERSION_MSG_TAIL &&
-                         version <= SLOT_META_VERSION_MEDIA_NODE + SLOT_META_VERSION_MSG_TAIL;
-    const uint32_t base = has_msg ? version - SLOT_META_VERSION_MSG_TAIL : version;
-    switch (base) {
-        case SLOT_META_VERSION:            return { /*media*/false, /*node*/false, /*msg*/has_msg, /*valid*/true };
-        case SLOT_META_VERSION_MEDIA:      return { /*media*/true,  /*node*/false, /*msg*/has_msg, /*valid*/true };
-        case SLOT_META_VERSION_NODE:       return { /*media*/false, /*node*/true,  /*msg*/has_msg, /*valid*/true };
-        case SLOT_META_VERSION_MEDIA_NODE: return { /*media*/true,  /*node*/true,  /*msg*/has_msg, /*valid*/true };
-        default:                           return { /*media*/false, /*node*/false, /*msg*/false,   /*valid*/false };
-    }
-}
-
-// Model/quant/context fingerprint that MUST match for a restore to be sound. All
-// fields are stable inference-affecting identity captured once at model load and
-// compared by exact equality (pure-CPU int compares). The blob produced by
-// llama_state_seq_save_file is only safe to load into a context with identical KV
-// geometry — a Q4_0-KV blob loaded into an F16 ctx, or a different rope/yarn scale
-// (positions are baked into the saved state), silently corrupts — so cache_type_k/v
-// and rope_scale are NOT optional.
-struct model_fp {
-    uint64_t fp_model      = 0; // hash of llama_model_desc + size + n_params (+ n_embd/n_layer)
-    uint32_t fp_n_vocab    = 0;
-    uint32_t fp_n_ctx_train= 0;
-    uint32_t fp_n_embd     = 0;
-    uint32_t fp_n_layer    = 0;
-    uint32_t fp_rope_type  = 0;
-    uint32_t fp_cache_k    = 0; // ggml_type of K cache (enum int)
-    uint32_t fp_cache_v    = 0; // ggml_type of V cache (enum int)
-    uint32_t fp_n_ctx      = 0; // effective per-seq n_ctx
-    // 1 if COMMON_CONTEXT_SEQ_RM_TYPE_FULL else 0. Separates FULL from everything else; it does
-    // NOT encode the 4-valued class, so RS and PART share the 0 side. That is sound rather than a
-    // latent collision: an arch in llm_arch_supports_rs_rollback has recurrent memory, so without
-    // MTP it probes as FULL, not PART, and FULL and RS are exactly what this bit does separate.
-    uint32_t fp_kv_full    = 0;
-    uint32_t fp_block      = 0; // slot_save_block this snapshot was hashed with
-    uint64_t fp_rope_scale = 0; // bit-pattern of effective rope_freq_scale (position-critical)
-    // rope_freq_base and ALL YaRN params also bake positions into the saved KV state exactly as
-    // rope_freq_scale does — a same-model run differing only in --rope-freq-base or any --yarn-*
-    // flag would otherwise pass the fingerprint and silently restore positionally-corrupt state.
-    // All are bit-cast (float->u32) into identity; yarn_orig_ctx is an int. "0/negative = use
-    // model-trained value" is normalized in auto_compute_fingerprint so equal effective configs match.
-    uint64_t fp_rope_base       = 0; // bit-pattern of effective rope_freq_base
-    uint32_t fp_yarn_ext        = 0; // bit-pattern of yarn_ext_factor
-    uint32_t fp_yarn_attn       = 0; // bit-pattern of yarn_attn_factor
-    uint32_t fp_yarn_beta_fast  = 0; // bit-pattern of yarn_beta_fast
-    uint32_t fp_yarn_beta_slow  = 0; // bit-pattern of yarn_beta_slow
-    uint32_t fp_yarn_orig_ctx   = 0; // yarn_orig_ctx (int)
-    uint64_t fp_lora       = 0; // hash of active LoRA-set ids+scales (0 if none)
-    // refuse cross-shape restores: 1 if the server was launched with --mmproj (mctx != nullptr),
-    // else 0. The auto-cache only ever persists text-only prefixes, but mmproj-aware rope (M-RoPE)
-    // and projector wiring CAN alter the text KV layout, so we conservatively REFUSE to cross-load
-    // a text-only-server snapshot into an mmproj server (or vice-versa) — they get disjoint stores.
-    // Removing this bit later would require proving the text KV layout is identical across the two
-    // deployment shapes.
-    uint32_t fp_mmproj_loaded   = 0;
-    // gguf-header hash of the loaded --mmproj file (0 on a text-only server); see
-    // mmproj_header_fingerprint. Catches projector swap, requantization and dimension
-    // changes that the fp_mmproj_loaded 0/1 bit cannot. Persisted only in v2 (media)
-    // sidecars: text KV is projector-independent, so slot_meta_read backfills it from
-    // the live value on v1 (v1 => text-only) and the compare below only ever bites
-    // for media snapshots — existing v1 snapshots on an --mmproj server keep matching.
-    uint64_t fp_mmproj          = 0;
-
-    // exact field-by-field equality (C++17: no defaulted operator==). Any difference REFUSES the
-    // restore (invariant 3). Note: fp_block is intentionally part of identity — a snapshot hashed
-    // with a different block size cannot be longest-prefix-matched against the current index.
-    bool operator==(const model_fp & o) const {
-        return fp_model == o.fp_model && fp_n_vocab == o.fp_n_vocab &&
-               fp_n_ctx_train == o.fp_n_ctx_train && fp_n_embd == o.fp_n_embd &&
-               fp_n_layer == o.fp_n_layer && fp_rope_type == o.fp_rope_type &&
-               fp_cache_k == o.fp_cache_k && fp_cache_v == o.fp_cache_v &&
-               fp_kv_full == o.fp_kv_full && fp_block == o.fp_block &&
-               fp_rope_scale == o.fp_rope_scale && fp_rope_base == o.fp_rope_base &&
-               fp_yarn_ext == o.fp_yarn_ext && fp_yarn_attn == o.fp_yarn_attn &&
-               fp_yarn_beta_fast == o.fp_yarn_beta_fast && fp_yarn_beta_slow == o.fp_yarn_beta_slow &&
-               fp_yarn_orig_ctx == o.fp_yarn_orig_ctx && fp_lora == o.fp_lora &&
-               fp_mmproj_loaded == o.fp_mmproj_loaded && fp_mmproj == o.fp_mmproj;
-        // NOTE: fp_n_ctx is intentionally EXCLUDED from the comparison. The effective per-seq
-        // n_ctx can vary across runs due to padding/rounding (e.g. 326400 vs 326656) without
-        // affecting cache validity — the KV state is valid as long as the model architecture,
-        // cache type, rope/YaRN, block size, LoRA, and mmproj match. A restore into a context
-        // whose n_ctx is too small for the saved state fails gracefully (invariant 4: any failure
-        // falls back to a normal prefill). fp_n_ctx is still serialized in the .meta and shown in
-        // the fingerprint-mismatch log for debugging.
-    }
-
-    // Whether a snapshot carrying THIS fingerprint (read from disk) may be
-    // restored into a live context whose fingerprint is `live`.
-    //
-    // Identical to operator== in every field except fp_n_ctx, which is allowed
-    // to be SMALLER on disk when `allow_smaller_ctx`. A conversation that grows
-    // past a context rung migrates to a larger-ctx instance; without this it
-    // can reuse NONE of its own snapshots and pays a full cold prefill
-    // (measured ~197 s at 127k tokens on our rig).
-    //
-    // Safe because the serialised blob has no n_ctx dependence: positions come
-    // entirely from the blob, and n_ctx enters memory construction only as
-    // attn_kv_size = cparams.n_ctx_seq, which sets cells.size() and nothing
-    // else. The one size interaction is already guarded — state_read_data
-    // rejects cell_count > cells.size(), and find_slot rejects
-    // n_tokens > cells.size() — so the REVERSE direction (a large snapshot into
-    // a small context) fails loudly, which matters because routers legitimately
-    // downsize instances when idle.
-    //
-    // operator== stays EXACT on purpose: it is load-bearing for snapshot NAMING
-    // (identity_hash folds fp_n_ctx, so rungs keep disjoint filenames and cannot
-    // atomically rename over one another) and for the incremental-save
-    // parent-find, which must keep delta chains rung-local.
-    //
-    // `allow_smaller_ctx` must be false for iSWA/hybrid-iSWA models: their
-    // classes are unanalysed here, so they stay on exact matching.
-    bool restore_compatible(const model_fp & live, bool allow_smaller_ctx) const {
-        if (fp_n_ctx != live.fp_n_ctx) {
-            if (!allow_smaller_ctx || fp_n_ctx > live.fp_n_ctx) {
-                return false;
-            }
-        }
-        return fp_model == live.fp_model && fp_n_vocab == live.fp_n_vocab &&
-               fp_n_ctx_train == live.fp_n_ctx_train && fp_n_embd == live.fp_n_embd &&
-               fp_n_layer == live.fp_n_layer && fp_rope_type == live.fp_rope_type &&
-               fp_cache_k == live.fp_cache_k && fp_cache_v == live.fp_cache_v &&
-               fp_kv_full == live.fp_kv_full &&
-               fp_block == live.fp_block && fp_rope_scale == live.fp_rope_scale &&
-               fp_rope_base == live.fp_rope_base && fp_yarn_ext == live.fp_yarn_ext &&
-               fp_yarn_attn == live.fp_yarn_attn && fp_yarn_beta_fast == live.fp_yarn_beta_fast &&
-               fp_yarn_beta_slow == live.fp_yarn_beta_slow && fp_yarn_orig_ctx == live.fp_yarn_orig_ctx &&
-               fp_lora == live.fp_lora && fp_mmproj_loaded == live.fp_mmproj_loaded &&
-               fp_mmproj == live.fp_mmproj;
-    }
-
-    // 64-bit digest of EVERY identity field above — the exact set operator== compares.
-    // Used only to name the auto-snapshot files (auto_state_filename): two peers sharing
-    // one --slot-save-path that agree on fp_model but differ in any geometry field
-    // (cache-type, block, rope/YaRN, n_ctx, LoRA, mmproj, ...) would otherwise mint the
-    // same filename for the same token prefix and atomically rename over each other; a
-    // full-identity prefix gives them disjoint names so both coexist. It is NOT the index
-    // key or a restore gate — the block-chain hash keeps its fp_model salt (text-only
-    // .meta bytes stay byte-frozen) and every restore is still guarded by operator==.
-    uint64_t identity_hash() const;
-};
-
-// the .meta sidecar path for an auto snapshot's state file. The sidecar is the tiny
-// tokens+fingerprint(+media) twin this feature adds so the startup scan / pre-restore
-// verify reads only a small file, never the multi-GB state.
-std::string slot_meta_sidecar_path(const std::string & state_filepath);
-
-// Best-effort atomic write of the .meta sidecar (LE, temp+rename — the exact idiom
-// of slot_logits_write). v1 (media empty, layout byte-frozen): magic/version,
-// fingerprint fields, tok_count, chain_hash, then int32 tokens[tok_count]. v2 (media
-// records present): the full v1 layout, then fp_mmproj, n_media and the records
-// (start_idx/n_tokens/n_pos/nx/ny/is_audio/id_len/id each). For v2 `toks` must be
-// the cell-aligned list (media cells LLAMA_TOKEN_NULL, see get_cell_tokens) and the
-// records must tile its NULL cells exactly, as extract_media_records produces them —
-// slot_meta_read rejects anything else. v3 (incremental delta node, `is_node`, no
-// media): the full v1 text layout followed by parent_id + range_lo + range_hi (the KV
-// .bin holds only cells [range_lo, range_hi); parent_id chains to the snapshot it
-// extends, 0 = root). v4 (media delta node, `is_node` WITH non-empty `media`): the v2
-// media tail and the v3 node tail concatenated media-then-node — the meta carries the
-// WHOLE [0,N) tiling + cell-token array (so restore's byte-verify is the v2 path) while
-// the .bin holds only cells [range_lo, range_hi). The (is_node, media-empty) pair
-// selects v1/v2/v3/v4 via slot_meta_version_for — the single write-side mapping point.
-// Whole snapshots (is_node false) still write v1/v2 BYTE-IDENTICALLY, and a v3 text
-// delta is byte-identical to before. Returns true on success. Never throws.
-bool slot_meta_write(const std::string & state_filepath,
-                     const model_fp & fp,
-                     const llama_tokens & toks,
-                     uint64_t chain_hash,
-                     const std::vector<server_media_record> & media = {},
-                     bool     is_node   = false, // true => v3 delta-node meta (with parent + range)
-                     uint64_t parent_id = 0,     // parent node's chain_hash (0 = root)
-                     uint32_t range_lo  = 0,     // this node's .bin holds KV cells [range_lo,
-                     uint32_t range_hi  = 0,     // range_hi); ignored for a whole snapshot
-                     uint32_t msg_count = 0,     // message count for the msg-meta tail; 0 = no tail
-                     uint32_t boundary  = 0);    // SLOT_BOUNDARY_*, written only when msg_count > 0
-
-// Read a .meta sidecar (version-aware: v1, v2, v3 and v4). Returns true and fills the
-// outputs iff a valid sidecar exists; any short read / bad magic / unknown version /
-// cap or media-tiling violation => false with outputs cleared. Never throws. The version
-// byte is decoded once via slot_meta_features_for (the single read-side mapping point).
-// On the TEXT formats (v1, v3 — no media tail), fp_out.fp_mmproj is backfilled from
-// `cur_fp_mmproj` (sound: text KV is projector-independent), so the fingerprint compare
-// cannot refuse text-only snapshots on an --mmproj server. To keep that backfill sound, a
-// text sidecar containing any LLAMA_TOKEN_NULL cell — or any bytes past its defined layout
-// — is rejected: no text writer ever emits either, so both can only be a corrupt or
-// relabelled media sidecar trying to bypass fp_mmproj. The MEDIA formats (v2, v4 — media
-// tail present) read fp_mmproj for real (no backfill), permit NULL cells and enforce the
-// v2 record-tiling invariants over [0, tok_count). The delta-node fields are exposed via
-// the optional out-ptrs; the NODE formats (v3, v4) fill them from the node tail, while a
-// v1/v2 whole snapshot defaults them to a parentless root (parent_id 0, range
-// [0, tok_count)). Note: `chain_hash` is recorded for debuggability but the authority for
-// reuse is always the byte-compared tokens.
-bool slot_meta_read(const std::string & state_filepath,
-                    uint64_t cur_fp_mmproj,
-                    model_fp & fp_out,
-                    llama_tokens & toks_out,
-                    std::vector<server_media_record> & media_out,
-                    uint64_t * parent_out   = nullptr,
-                    uint32_t * range_lo_out = nullptr,
-                    uint32_t * range_hi_out = nullptr,
-                    uint32_t * msg_count_out = nullptr, // msg-meta tail; 0 when absent (v1-v4)
-                    uint32_t * boundary_out  = nullptr); // SLOT_BOUNDARY_*, GENERATED when absent
-
-//
-// auto disk cache block chain hashing
-//
-// The identity layer of the automatic disk prompt/KV cache: chain hashes are the
-// index keys AND the on-disk filenames, so — like the .meta parser above — the
-// algorithm is defined here and locked by a standalone unit test
-// (tests/test-auto-hash.cpp). Collision resistance is only a candidate-narrowing
-// accelerator: consumers NEVER trust a hash alone — tokens (and media records) are
-// byte-verified before any restore.
-//
-
-// 64-bit chained hash primitive: fold a 64-bit value via the FNV-1a prime, then a
-// splitmix avalanche. Every cache identity (block chain, fingerprints) folds
-// through this one primitive.
-static inline uint64_t auto_hash_mix64(uint64_t h, uint64_t v) {
-    h ^= v;
-    h *= 0x100000001b3ULL;                                  // FNV-1a 64-bit prime
-    h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 32; // splitmix64 finalize
-    return h;
-}
-
-// token-ID convenience overload (zero-extended: bit-identical to the pre-media chain)
-static inline uint64_t auto_hash_mix(uint64_t h, int32_t tok) {
-    return auto_hash_mix64(h, (uint64_t) (uint32_t) tok);
-}
-
-// Returns the cumulative chain hash at every CHUNK-SAFE block boundary of a
-// cell-aligned prompt. Each cell folds into the chain in order — a text token as
-// its ID, a media (LLAMA_TOKEN_NULL) cell as a per-cell contribution derived from
-// its covering record: splitmix64(fnv64(id) ^ (i - start_idx) ^
-// mix(n_tokens, n_pos, is_audio) ^ fp_mmproj). Folding the chunk shape/type means
-// an audio chunk can never impersonate an image chunk with the same id; folding
-// fp_mmproj means a projector swap changes media boundary hashes without touching
-// text boundaries; the per-cell offset disambiguates llava-uhd slices sharing one
-// bitmap id. The chain is salted with `salt` (the model fingerprint hash — for ALL
-// prompts, so a media prompt's pure-text prefix boundaries hash identically to a
-// text-only prompt's and text<->media prefix reuse works both ways).
-//
-// Only chunk-safe boundaries are emitted (boundary_is_chunk_safe: block-aligned
-// AND not strictly inside a chunk) — this is the SINGLE site enforcing the
-// boundary rule, so save-time insert, scan rehash and lookup cannot drift. A
-// trailing partial block is never a boundary. For a text-only prompt (media
-// empty) every block boundary is chunk-safe and out[k] commits to tokens
-// [0, (k+1)*B) — bit-identical to the pre-media algorithm, same filenames, same
-// index keys. `media` must be ordered by start_idx and tile the NULL cells
-// exactly, as extract_media_records / slot_meta_read produce them.
-std::vector<uint64_t> auto_block_hashes(const llama_tokens & cells,
-                                        const std::vector<server_media_record> & media,
-                                        int B,
-                                        uint64_t salt,
-                                        uint64_t fp_mmproj,
-                                        uint64_t * full_hash_out = nullptr);
 
 
 //
@@ -640,6 +308,12 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 // if the last character is potentially cut in half, return the index before the cut
 // if validate_utf8(text) == text.size(), then the whole text is valid utf8
 size_t validate_utf8(const std::string& text);
+
+// load a media file from an URL (http, file, data) or from raw base64 data
+void handle_media(
+        std::vector<raw_buffer> & out_files,
+        const std::string & url,
+        const std::string & media_path);
 
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
@@ -671,6 +345,15 @@ std::vector<server_tokens> tokenize_input_prompts(
                                         bool parse_special,
                                         const mtmd_helper_init_opt & init_opt);
 
+// tokenize a single prompt, see tokenize_input_prompts() for the supported shapes
+server_tokens tokenize_input_subprompt(
+                                        const llama_vocab * vocab,
+                                        mtmd_context * mctx,
+                                        const json & json_prompt,
+                                        bool add_special,
+                                        bool parse_special,
+                                        const mtmd_helper_init_opt & init_opt);
+
 //
 // OAI utils
 //
@@ -679,7 +362,6 @@ std::vector<server_tokens> tokenize_input_prompts(
 struct server_chat_params {
     bool use_jinja;
     bool prefill_assistant;
-    bool return_prefill;
     common_reasoning_format reasoning_format;
     std::map<std::string, std::string> chat_template_kwargs; // mapping key --> json value
     common_chat_templates_ptr tmpls;
@@ -691,6 +373,9 @@ struct server_chat_params {
     std::string reasoning_budget_message;
     std::string media_path;
     bool force_pure_content = false;
+    // set when the auto disk cache places a system-prompt node: chat requests then carry
+    // "preamble_end_chars" for it (see server_preamble_cache)
+    std::shared_ptr<server_preamble_cache> preamble_cache;
 };
 
 // used by /completions endpoint
@@ -698,9 +383,21 @@ json oaicompat_completion_params_parse(const json & body);
 
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
+    const llama_vocab * vocab,
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files);
+    std::vector<raw_buffer> & out_files,
+    common_chat_session & out_session);
+
+// used by /embeddings endpoint, content has the same format as a chat message content array
+server_tokens tokenize_oai_content_array(
+    const llama_vocab * vocab,
+    mtmd_context * mctx,
+    const server_chat_params & opt,
+    json content,
+    bool add_special,
+    bool parse_special,
+    const mtmd_helper_init_opt & init_opt);
 
 // TODO: move it to server-task.cpp
 json format_embeddings_response_oaicompat(
@@ -723,7 +420,7 @@ json format_response_rerank(
 //
 
 // shared between server_slot and server_task_result_*
-struct server_slot_stats {
+struct server_slot_stats : server_slot_stats_disk_cache { // fork: auto disk cache fields
     uint64_t n_prompt_cached    = 0;
     uint64_t n_prompt_processed = 0;
     uint64_t n_gen              = 0;
@@ -805,9 +502,13 @@ struct server_slot_stats {
     bool is_set() const {
         return t_start > 0;
     }
+
+    json to_json() const;
 };
 
-struct server_metrics {
+// shared between server_context_impl and server_task_result_*
+// unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
+struct server_metrics : server_metrics_disk_cache { // fork: auto disk cache fields
     int64_t t_start = 0;
 
     struct bucket {
@@ -982,6 +683,16 @@ struct server_pipe {
     }
 };
 
+// a child server writes its state commands to stdout and its logs to stderr
+enum server_subproc_stream {
+    SERVER_SUBPROC_STDOUT,
+    SERVER_SUBPROC_STDERR,
+    SERVER_SUBPROC_STREAMS,
+};
+
+// gives the current stdout to the caller as a stream of its own, and sends everything else written to stdout to stderr
+FILE * server_reserve_stdout();
+
 // wrapper around common_subproc to manage a child server process
 // mainly used by router mode
 struct server_subproc {
@@ -992,12 +703,15 @@ struct server_subproc {
     void terminate() { sproc.terminate(); }
     int  join() { return sproc.join(); }
 
-    // true if the child's combined stdout/stderr pipe is available (call after create())
+    // true if both output pipes of the child are available (call after create())
     bool has_output();
 
-    // non-blocking read
+    // true once both output pipes are closed
+    bool output_closed() const;
+
+    // non-blocking read from one output pipe
     // returns the number of bytes read, 0 when nothing is available, -1 when the pipe is closed or broken
-    int read_output(char * buf, size_t len);
+    int read_output(server_subproc_stream stream, char * buf, size_t len);
 
     // wait until one of a set of children has output, wake() is called, or a timeout passes
     struct waiter {
@@ -1007,13 +721,16 @@ struct server_subproc {
         // thread-safe; on Windows this is a no-op, wait() returns within 50 ms anyway
         void wake();
 
-        // timeout_ms < 0 waits until data or wake(); ready[i] is set for each child with data (or a broken pipe)
+        // timeout_ms < 0 waits until data or wake(); ready[i] is set for each child with data on an open pipe (or a broken pipe)
         void wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms);
 
     private:
+#ifndef _WIN32
         intptr_t wake_fd[2] = { -1, -1 }; // POSIX self-pipe
+#endif
     };
 
 private:
-    intptr_t out_handle = -1; // fd on POSIX, HANDLE on Windows; taken lazily from sproc
+    intptr_t out_handles[SERVER_SUBPROC_STREAMS] = { -1, -1 }; // fd on POSIX, HANDLE on Windows; taken lazily from sproc
+    bool     out_closed [SERVER_SUBPROC_STREAMS] = { false, false };
 };

@@ -9,8 +9,6 @@
 
 #include "server-common.h"
 
-#include <algorithm>
-#include <filesystem>
 #include <random>
 #include <sstream>
 #include <fstream>
@@ -80,6 +78,35 @@ json format_error_response(const std::string & message, const enum error_type ty
 }
 
 //
+// server_slot_stats
+//
+
+json server_slot_stats::to_json() const {
+    json base = {
+        {"cache_n",                n_prompt_cached},
+
+        {"prompt_n",               n_prompt_processed},
+        {"prompt_ms",              t_prompt_ms()},
+        {"prompt_per_token_ms",    t_prompt_per_token_ms()},
+        {"prompt_per_second",      n_prompt_tps()},
+
+        {"predicted_n",            n_gen},
+        {"predicted_ms",           t_gen_ms()},
+        {"predicted_per_token_ms", t_gen_per_token_ms()},
+        {"predicted_per_second",   n_gen_tps()},
+    };
+
+    to_json_disk_cache(base, n_prompt_cached); // fork: auto disk cache
+
+    if (n_draft_tokens > 0) {
+        base["draft_n"]          = n_draft_tokens;
+        base["draft_n_accepted"] = n_draft_accepted;
+    }
+
+    return base;
+}
+
+//
 // random string / id
 //
 
@@ -116,6 +143,52 @@ const char * get_media_marker() {
         return std::string("<__media_") + random_string() + "__>";
     }();
     return marker.c_str();
+}
+
+//
+// model output modalities
+//
+
+std::vector<std::string> server_model_output_modalities(common_decision_type decision_type) {
+    switch (decision_type) {
+        case COMMON_DECISION_TYPE_OPENJEV:
+        case COMMON_DECISION_TYPE_LEV:
+        case COMMON_DECISION_TYPE_KEV:
+        case COMMON_DECISION_TYPE_NIMBLE:
+        case COMMON_DECISION_TYPE_LAYA:
+        case COMMON_DECISION_TYPE_CLEF:
+        case COMMON_DECISION_TYPE_PPLX_DECIDER:
+        case COMMON_DECISION_TYPE_VLLM_DECISION2:
+        case COMMON_DECISION_TYPE_VLLM_D3:
+        case COMMON_DECISION_TYPE_LFM2_D1:
+        case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
+            return {"decisions"};
+        default:
+            // fallback when there is no decision type or the metadata is bad
+            return {"text"};
+    }
+}
+
+json server_model_architecture_json(
+        bool inp_image,
+        bool inp_audio,
+        bool inp_video,
+        const std::vector<std::string> & output_modalities) {
+    std::vector<std::string> input_modalities = {"text"};
+    if (inp_image) {
+        input_modalities.push_back("image");
+    }
+    if (inp_audio) {
+        input_modalities.push_back("audio");
+    }
+    if (inp_video) {
+        input_modalities.push_back("video");
+    }
+
+    return {
+        {"input_modalities",  input_modalities},
+        {"output_modalities", output_modalities},
+    };
 }
 
 //
@@ -609,55 +682,6 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
     return result;
 }
 
-const llama_tokens & server_tokens::get_cell_tokens() const {
-    return tokens;
-}
-
-std::vector<server_media_record> server_tokens::extract_media_records() const {
-    std::vector<server_media_record> records;
-    records.reserve(map_idx_to_media.size());
-    for (const auto & it : map_idx_to_media) {
-        const auto * chunk = it.second.get();
-        const auto   type  = mtmd_input_chunk_get_type(chunk);
-        GGML_ASSERT(type == MTMD_INPUT_CHUNK_TYPE_IMAGE || type == MTMD_INPUT_CHUNK_TYPE_AUDIO);
-        const char * id = mtmd_input_chunk_get_id(chunk);
-        if (id == nullptr || id[0] == '\0') {
-            // identity-less chunks (e.g. placeholder bitmaps) can never be re-verified
-            throw std::runtime_error("media chunk has an empty id");
-        }
-        server_media_record rec;
-        rec.start_idx = (uint32_t) it.first;
-        rec.n_tokens  = (uint32_t) mtmd_input_chunk_get_n_tokens(chunk);
-        rec.n_pos     = (uint32_t) mtmd_input_chunk_get_n_pos(chunk);
-        rec.id        = id;
-        if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
-            const auto * img = mtmd_input_chunk_get_tokens_image(chunk);
-            // the raw token-grid shape is wanted here as an extra identity factor and to let
-            // the restore path rebuild the exact geometry; get_grid returns it directly, unlike
-            // mtmd_image_tokens_get_decoder_pos() which reinterprets the grid as a position
-            mtmd_image_tokens_get_grid(img, &rec.nx, &rec.ny);
-        } else {
-            // audio has no 2D token grid; mirror the non-M-RoPE image convention
-            rec.nx       = rec.n_tokens;
-            rec.ny       = 1;
-            rec.is_audio = 1;
-        }
-        records.push_back(std::move(rec));
-    }
-    return records;
-}
-
-bool server_tokens::boundary_is_chunk_safe(size_t idx) const {
-    GGML_ASSERT(idx <= tokens.size());
-    if (idx == tokens.size() || tokens[idx] != LLAMA_TOKEN_NULL) {
-        return true; // one-past-the-end, or the cell at the split is a text token
-    }
-    // idx is a media cell: the split is safe only if a chunk starts exactly here.
-    // The preceding cell's chunk membership is not evidence — adjacent chunks make
-    // "previous cell is NULL" compatible with both safe and unsafe splits.
-    return map_idx_to_media.find(idx) != map_idx_to_media.end();
-}
-
 llama_tokens server_tokens::get_text_tokens() const {
     llama_tokens res;
     res.reserve(tokens.size());
@@ -691,7 +715,7 @@ void server_tokens::keep_first(size_t n) {
             // note that the case where we keep a full image at the end is allowed:
             //   tokens[n - 1] == LLAMA_TOKEN_NULL && tokens[n] != LLAMA_TOKEN_NULL
             if (tokens[n - 1] == LLAMA_TOKEN_NULL && tokens[n] == LLAMA_TOKEN_NULL) {
-                find_chunk(n - 1); // will throw an error if the token is not begin-of-chunk
+                find_chunk(n); // will throw an error if the cut is not at a chunk boundary
             }
         }
         // remove all image chunks that are not used anymore
@@ -780,14 +804,28 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    size_t n_media = 0;
 
     for (size_t i = 0; i < tokens.size(); ++i) {
         const auto & t = tokens[i];
         if (t == LLAMA_TOKEN_NULL) {
             try {
                 const auto & chunk = find_chunk(i);
-                size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk.get());
-                i += n_tokens - 1; // will be +1 by the for loop
+                if (mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                    return false;
+                }
+                const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk.get());
+                const llama_pos n_pos = mtmd_input_chunk_get_n_pos(chunk.get());
+                if (n_tokens == 0 || n_pos <= 0 || n_tokens > tokens.size() - i) {
+                    return false;
+                }
+                for (size_t j = i; j < i + n_tokens; ++j) {
+                    if (tokens[j] != LLAMA_TOKEN_NULL) {
+                        return false;
+                    }
+                }
+                ++n_media;
+                i += n_tokens - 1;
             } catch (const std::exception & e) {
                 return false;
             }
@@ -795,7 +833,7 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
             return false;
         }
     }
-    return true;
+    return n_media == map_idx_to_media.size();
 }
 
 server_tokens server_tokens::clone() const {
@@ -808,475 +846,6 @@ server_tokens server_tokens::clone() const {
         res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
     }
     return res;
-}
-
-bool boundary_is_chunk_safe(const llama_tokens & cells, const std::vector<server_media_record> & records, size_t idx) {
-    GGML_ASSERT(idx <= cells.size());
-    if (idx == cells.size() || cells[idx] != LLAMA_TOKEN_NULL) {
-        return true; // one-past-the-end, or the cell at the split is a text token
-    }
-    // idx is a media cell: the split is safe only if a record starts exactly here
-    // (records are ordered by start_idx, so binary-search)
-    const auto it = std::lower_bound(records.begin(), records.end(), idx,
-        [](const server_media_record & r, size_t v) { return r.start_idx < v; });
-    return it != records.end() && it->start_idx == idx;
-}
-
-//
-// auto disk cache .meta sidecar
-//
-
-std::string slot_meta_sidecar_path(const std::string & state_filepath) {
-    return state_filepath + ".meta";
-}
-
-bool slot_meta_write(const std::string & state_filepath,
-                     const model_fp & fp,
-                     const llama_tokens & toks,
-                     uint64_t chain_hash,
-                     const std::vector<server_media_record> & media,
-                     bool     is_node,
-                     uint64_t parent_id,
-                     uint32_t range_lo,
-                     uint32_t range_hi,
-                     uint32_t msg_count,
-                     uint32_t boundary) {
-    // msg_count > 0 selects the msg-meta tail (message count + boundary type); a text completion
-    // passes 0 and keeps the byte-frozen v1-v4 base layout. A non-default boundary (e.g. the
-    // system-prompt CONTEXT base) forces the tail too, so its type survives even at msg_count 0.
-    const bool has_msg_meta = msg_count > 0 || boundary != SLOT_BOUNDARY_GENERATED;
-    // (is_node, media.empty()) selects v1/v2/v3/v4 — the combination is_node && !media.empty()
-    // is a v4 media delta node (media tail + node tail), no longer refused.
-    // caps mirror the reader's: an over-cap or identity-less record would produce a
-    // sidecar our own slot_meta_read rejects, so refuse to write it in the first place.
-    if (media.size() > SLOT_META_MEDIA_MAX) {
-        return false;
-    }
-    for (const auto & rec : media) {
-        if (rec.id.empty() || rec.id.size() > SLOT_META_ID_MAX) {
-            return false;
-        }
-    }
-    const std::string sidecar = slot_meta_sidecar_path(state_filepath);
-    const std::string tmp     = sidecar + ".tmp";
-
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    if (!f) {
-        return false;
-    }
-    auto put_u32 = [&](uint32_t v) {
-        const unsigned char b[4] = {
-            (unsigned char)( v        & 0xFF),
-            (unsigned char)((v >> 8)  & 0xFF),
-            (unsigned char)((v >> 16) & 0xFF),
-            (unsigned char)((v >> 24) & 0xFF),
-        };
-        f.write((const char *) b, 4);
-    };
-    auto put_u64 = [&](uint64_t v) {
-        put_u32((uint32_t)(v & 0xFFFFFFFFu));
-        put_u32((uint32_t)(v >> 32));
-    };
-    put_u32(SLOT_META_MAGIC);
-    // single write-side version mapping point ({whole|node} x {text|media} x {msg-tail}).
-    put_u32(slot_meta_version_for(is_node, !media.empty(), has_msg_meta));
-    put_u64(fp.fp_model);
-    put_u32(fp.fp_n_vocab);
-    put_u32(fp.fp_n_ctx_train);
-    put_u32(fp.fp_n_embd);
-    put_u32(fp.fp_n_layer);
-    put_u32(fp.fp_rope_type);
-    put_u32(fp.fp_cache_k);
-    put_u32(fp.fp_cache_v);
-    put_u32(fp.fp_n_ctx);
-    put_u32(fp.fp_kv_full);
-    put_u32(fp.fp_block);
-    put_u64(fp.fp_rope_scale);
-    // rope_freq_base + YaRN fingerprint fields
-    put_u64(fp.fp_rope_base);
-    put_u32(fp.fp_yarn_ext);
-    put_u32(fp.fp_yarn_attn);
-    put_u32(fp.fp_yarn_beta_fast);
-    put_u32(fp.fp_yarn_beta_slow);
-    put_u32(fp.fp_yarn_orig_ctx);
-    put_u64(fp.fp_lora);
-    // mmproj deployment-shape bit — refuses cross-shape restores.
-    put_u32(fp.fp_mmproj_loaded);
-    put_u32((uint32_t) toks.size());
-    put_u64(chain_hash);
-    // token IDs as raw LE int32 (llama_token == int32_t; llama.cpp's on-disk
-    // contract is native-LE, matching slot_logits_write's float payload).
-    f.write((const char *) toks.data(), (std::streamsize) toks.size() * sizeof(int32_t));
-    // Tails are written media-then-node so the four versions are prefix-nested:
-    //   v1 = header only; v2 = header + media tail; v3 = header + node tail;
-    //   v4 = header + media tail + node tail. A whole text snapshot writes neither tail,
-    // keeping v1 bytes byte-identical; v2 (media only) and v3 (node only) are unchanged.
-    if (!media.empty()) {
-    // v2/v4: appended media identity section (absent from text-only sidecars, which
-    // stay byte-identical to v1).
-        put_u64(fp.fp_mmproj);
-        put_u32((uint32_t) media.size());
-        for (const auto & rec : media) {
-            put_u32(rec.start_idx);
-            put_u32(rec.n_tokens);
-            put_u32(rec.n_pos);
-            put_u32(rec.nx);
-            put_u32(rec.ny);
-            put_u32(rec.is_audio);
-            put_u32((uint32_t) rec.id.size());
-            f.write(rec.id.data(), (std::streamsize) rec.id.size());
-        }
-    }
-    if (is_node) {
-    // v3/v4: appended delta-node section (parent link + covered cell range). A whole
-    // snapshot never emits it.
-        put_u64(parent_id);
-        put_u32(range_lo);
-        put_u32(range_hi);
-    }
-    if (has_msg_meta) {
-    // v5-v8: appended msg-meta section (message count + boundary type), after any media/node tail.
-        put_u32(msg_count);
-        put_u32(boundary);
-    }
-    f.flush();
-    if (!f.good()) {
-        f.close();
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    f.close();
-    std::error_code ec;
-    std::filesystem::rename(tmp, sidecar, ec); // atomic replace
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    return true;
-}
-
-bool slot_meta_read(const std::string & state_filepath,
-                    uint64_t cur_fp_mmproj,
-                    model_fp & fp_out,
-                    llama_tokens & toks_out,
-                    std::vector<server_media_record> & media_out,
-                    uint64_t * parent_out,
-                    uint32_t * range_lo_out,
-                    uint32_t * range_hi_out,
-                    uint32_t * msg_count_out,
-                    uint32_t * boundary_out) {
-    fp_out = model_fp{};
-    toks_out.clear();
-    media_out.clear();
-    const std::string sidecar = slot_meta_sidecar_path(state_filepath);
-    std::ifstream f(sidecar, std::ios::binary);
-    if (!f) {
-        return false;
-    }
-    auto get_u32 = [&](uint32_t & v) -> bool {
-        unsigned char b[4];
-        f.read((char *) b, 4);
-        if (f.gcount() != 4) {
-            return false;
-        }
-        v = (uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) | ((uint32_t) b[3] << 24);
-        return true;
-    };
-    auto get_u64 = [&](uint64_t & v) -> bool {
-        uint32_t lo = 0, hi = 0;
-        if (!get_u32(lo) || !get_u32(hi)) {
-            return false;
-        }
-        v = (uint64_t) lo | ((uint64_t) hi << 32);
-        return true;
-    };
-    uint32_t magic = 0, version = 0;
-    if (!get_u32(magic) || !get_u32(version)) {
-        return false;
-    }
-    // single read-side version mapping point: whitelist + decode the feature set in one place.
-    const slot_meta_features feat = slot_meta_features_for(version);
-    if (magic != SLOT_META_MAGIC || !feat.valid) {
-        return false;
-    }
-    model_fp fp;
-    uint32_t tok_count = 0;
-    uint64_t chain_hash = 0;
-    if (!get_u64(fp.fp_model)         || !get_u32(fp.fp_n_vocab)       || !get_u32(fp.fp_n_ctx_train) ||
-        !get_u32(fp.fp_n_embd)        || !get_u32(fp.fp_n_layer)       || !get_u32(fp.fp_rope_type)   ||
-        !get_u32(fp.fp_cache_k)       || !get_u32(fp.fp_cache_v)       || !get_u32(fp.fp_n_ctx)       ||
-        !get_u32(fp.fp_kv_full)       || !get_u32(fp.fp_block)         || !get_u64(fp.fp_rope_scale)  ||
-        // rope_freq_base + YaRN — must be read in the same order slot_meta_write emits.
-        !get_u64(fp.fp_rope_base)     || !get_u32(fp.fp_yarn_ext)      || !get_u32(fp.fp_yarn_attn)   ||
-        !get_u32(fp.fp_yarn_beta_fast)|| !get_u32(fp.fp_yarn_beta_slow)|| !get_u32(fp.fp_yarn_orig_ctx)||
-        // mmproj deployment-shape bit — read in the same order slot_meta_write emits.
-        !get_u64(fp.fp_lora)          || !get_u32(fp.fp_mmproj_loaded) ||
-        !get_u32(tok_count)           || !get_u64(chain_hash)) {
-        return false;
-    }
-    (void) chain_hash;
-    // sanity-bound the count so a corrupt header cannot make us allocate gigabytes.
-    if (tok_count > (1u << 28)) {
-        return false;
-    }
-    toks_out.resize(tok_count);
-    const std::streamsize want = (std::streamsize) tok_count * (std::streamsize) sizeof(int32_t);
-    f.read((char *) toks_out.data(), want);
-    if (f.gcount() != want) {
-        toks_out.clear();
-        return false;
-    }
-    // delta-node defaults: a v1/v2 whole snapshot is its own parentless root covering
-    // [0, tok_count). The node formats (v3, v4) overwrite these from their node tail below.
-    if (parent_out)   { *parent_out   = 0; }
-    if (range_lo_out) { *range_lo_out = 0; }
-    if (range_hi_out) { *range_hi_out = tok_count; }
-    // msg-meta defaults: a pre-msg-meta (v1-v4) file is a 0-behind full cache of unknown count.
-    if (msg_count_out) { *msg_count_out = 0; }
-    if (boundary_out)  { *boundary_out  = SLOT_BOUNDARY_GENERATED; }
-
-    // Every violation below rejects the whole file (invariant 4: fall back to a normal
-    // prefill, never trust a corrupt unit).
-    auto fail = [&]() {
-        toks_out.clear();
-        media_out.clear();
-        return false;
-    };
-
-    // The tails are read in the same media-then-node order the writer emits them, driven by
-    // the decoded feature set. The media/text split (feat.has_media_tail) is what governs
-    // NULL-cell acceptance and the fp_mmproj backfill.
-    std::vector<server_media_record> media;
-    if (feat.has_media_tail) {
-        // v2/v4: appended media identity section. fp_mmproj is authoritative for media KV
-        // (projector-dependent) — read for real, never backfilled — and NULL (media) cells
-        // are legitimate and MUST tile the records exactly.
-        if (!get_u64(fp.fp_mmproj)) {
-            return fail();
-        }
-        uint32_t n_media = 0;
-        if (!get_u32(n_media) || n_media == 0 || n_media > SLOT_META_MEDIA_MAX) {
-            return fail(); // a media sidecar with no records is never written
-        }
-        media.reserve(n_media);
-        uint64_t next_free = 0; // first cell index not claimed by a previous record
-        uint64_t n_covered = 0; // total cells claimed by records
-        for (uint32_t r = 0; r < n_media; ++r) {
-            server_media_record rec;
-            uint32_t id_len = 0;
-            if (!get_u32(rec.start_idx) || !get_u32(rec.n_tokens) || !get_u32(rec.n_pos) ||
-                !get_u32(rec.nx)        || !get_u32(rec.ny)       || !get_u32(rec.is_audio) ||
-                !get_u32(id_len)) {
-                return fail();
-            }
-            // empty ids are refused at save time (an identity-less chunk can never be
-            // re-verified), so they are equally invalid here.
-            if (id_len == 0 || id_len > SLOT_META_ID_MAX) {
-                return fail();
-            }
-            rec.id.resize(id_len);
-            f.read(&rec.id[0], (std::streamsize) id_len);
-            if (f.gcount() != (std::streamsize) id_len) {
-                return fail();
-            }
-            // records must be non-empty, ordered by start_idx, disjoint (adjacent is
-            // fine) and in-bounds; 64-bit arithmetic so start_idx + n_tokens cannot wrap.
-            if (rec.n_tokens == 0 ||
-                (uint64_t) rec.start_idx < next_free ||
-                (uint64_t) rec.start_idx + rec.n_tokens > tok_count) {
-                return fail();
-            }
-            // tiling invariant, half 1: every record cell is a media (NULL) cell.
-            for (uint32_t i = rec.start_idx; i < rec.start_idx + rec.n_tokens; ++i) {
-                if (toks_out[i] != LLAMA_TOKEN_NULL) {
-                    return fail();
-                }
-            }
-            next_free  = (uint64_t) rec.start_idx + rec.n_tokens;
-            n_covered += rec.n_tokens;
-            media.push_back(std::move(rec));
-        }
-        // tiling invariant, half 2: every NULL cell is covered by exactly one record.
-        // Records are disjoint and cover only NULL cells (checked above), so covering
-        // ALL of them is equivalent to the counts matching.
-        uint64_t n_null = 0;
-        for (const llama_token tok : toks_out) {
-            if (tok == LLAMA_TOKEN_NULL) {
-                ++n_null;
-            }
-        }
-        if (n_covered != n_null) {
-            return fail();
-        }
-    } else {
-        // v1/v3: text-only token layout BY CONSTRUCTION: no text writer ever emits a NULL
-        // (media) cell, so any NULL here means a corrupt or relabelled media sidecar (e.g. a
-        // v2 file whose version byte flipped). Enforce that premise — the fp_mmproj backfill
-        // below is only sound for genuinely text-only KV, and accepting NULL cells here would
-        // silently drop the media identity records they stand for.
-        for (const llama_token tok : toks_out) {
-            if (tok == LLAMA_TOKEN_NULL) {
-                return fail();
-            }
-        }
-        // v1/v3 text KV is projector-independent: backfill the live value so the fingerprint
-        // compare cannot refuse a text-only snapshot on an --mmproj server.
-        fp.fp_mmproj = cur_fp_mmproj;
-    }
-
-    if (feat.has_node_tail) {
-        // v3/v4 delta node: parent link + covered cell range, appended after any media tail.
-        uint64_t node_parent = 0;
-        uint32_t node_lo     = 0;
-        uint32_t node_hi     = 0;
-        if (!get_u64(node_parent) || !get_u32(node_lo) || !get_u32(node_hi)) {
-            return fail();
-        }
-        if (parent_out)   { *parent_out   = node_parent; }
-        if (range_lo_out) { *range_lo_out = node_lo; }
-        if (range_hi_out) { *range_hi_out = node_hi; }
-    }
-
-    if (feat.has_msg_meta) {
-        // v5-v8 msg-meta tail: message count + boundary type, appended after any media/node tail.
-        uint32_t msg_count = 0;
-        uint32_t boundary  = 0;
-        if (!get_u32(msg_count) || !get_u32(boundary)) {
-            return fail();
-        }
-        if (boundary > SLOT_BOUNDARY_CONTEXT) {
-            return fail(); // unknown boundary type: corrupt or a newer format this binary rejects
-        }
-        if (msg_count_out) { *msg_count_out = msg_count; }
-        if (boundary_out)  { *boundary_out  = boundary; }
-    }
-
-    // every known layout ends exactly here — trailing bytes mean a relabelled/corrupt file
-    // (and, for the text formats, the fp_mmproj backfill above must never apply to one).
-    if (f.peek() != std::char_traits<char>::eof()) {
-        return fail();
-    }
-    fp_out    = fp;
-    media_out = std::move(media);
-    return true;
-}
-
-//
-// auto disk cache block chain hashing
-//
-
-// splitmix64 finalizer: avalanche a media cell's contribution before it enters the
-// chain, so structured inputs (small slice offsets, similar ids) spread over all
-// 64 bits and cannot resemble a plain token-ID fold.
-static inline uint64_t auto_hash_splitmix64(uint64_t x) {
-    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
-    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
-    x ^= x >> 31;
-    return x;
-}
-
-// Fold every operator== field through the shared mix primitive. Order is fixed (any change
-// re-names files, i.e. a cache miss, never corruption). See the header for why this partitions
-// the on-disk names but deliberately does NOT touch the fp_model-salted block chain.
-uint64_t model_fp::identity_hash() const {
-    uint64_t h = 0;
-    h = auto_hash_mix64(h, fp_model);
-    h = auto_hash_mix64(h, fp_n_vocab);
-    h = auto_hash_mix64(h, fp_n_ctx_train);
-    h = auto_hash_mix64(h, fp_n_ctx);
-    h = auto_hash_mix64(h, fp_n_embd);
-    h = auto_hash_mix64(h, fp_n_layer);
-    h = auto_hash_mix64(h, fp_rope_type);
-    h = auto_hash_mix64(h, fp_cache_k);
-    h = auto_hash_mix64(h, fp_cache_v);
-    h = auto_hash_mix64(h, fp_kv_full);
-    h = auto_hash_mix64(h, fp_block);
-    h = auto_hash_mix64(h, fp_rope_scale);
-    h = auto_hash_mix64(h, fp_rope_base);
-    h = auto_hash_mix64(h, fp_yarn_ext);
-    h = auto_hash_mix64(h, fp_yarn_attn);
-    h = auto_hash_mix64(h, fp_yarn_beta_fast);
-    h = auto_hash_mix64(h, fp_yarn_beta_slow);
-    h = auto_hash_mix64(h, fp_yarn_orig_ctx);
-    h = auto_hash_mix64(h, fp_lora);
-    h = auto_hash_mix64(h, fp_mmproj_loaded);
-    h = auto_hash_mix64(h, fp_mmproj);
-    return h;
-}
-
-std::vector<uint64_t> auto_block_hashes(const llama_tokens & cells,
-                                        const std::vector<server_media_record> & media,
-                                        int B,
-                                        uint64_t salt,
-                                        uint64_t fp_mmproj,
-                                        uint64_t * full_hash_out) {
-    std::vector<uint64_t> out;
-    if (full_hash_out) {
-        *full_hash_out = 0;
-    }
-    if (B <= 0) {
-        return out;
-    }
-    out.reserve(cells.size() / (size_t) B);
-    size_t   ri        = 0; // index of the record covering the current NULL run
-    bool     ri_seeded = false;
-    uint64_t rec_seed  = 0; // cell-independent part of the record's contribution
-    uint64_t h = 0xcbf29ce484222325ULL ^ salt; // FNV offset basis, fingerprint-salted
-    for (size_t i = 0; i < cells.size(); ++i) {
-        if (cells[i] == LLAMA_TOKEN_NULL) {
-            // advance to the covering record (records are ordered and tile the NULL cells)
-            while (ri < media.size() && i >= (size_t) media[ri].start_idx + media[ri].n_tokens) {
-                ++ri;
-                ri_seeded = false;
-            }
-            GGML_ASSERT(ri < media.size() && i >= media[ri].start_idx && "NULL cell not covered by a media record");
-            const server_media_record & rec = media[ri];
-            if (!ri_seeded) {
-                // fnv64 over the id bytes, then fold in the chunk shape/type and the
-                // projector identity (see the header comment for why each factor is there)
-                uint64_t id_h = 0xcbf29ce484222325ULL;
-                for (const unsigned char c : rec.id) {
-                    id_h ^= (uint64_t) c;
-                    id_h *= 0x100000001b3ULL;
-                }
-                uint64_t shape = 0;
-                shape = auto_hash_mix(shape, (int32_t) rec.n_tokens);
-                shape = auto_hash_mix(shape, (int32_t) rec.n_pos);
-                shape = auto_hash_mix(shape, (int32_t) rec.is_audio);
-                rec_seed  = id_h ^ shape ^ fp_mmproj;
-                ri_seeded = true;
-            }
-            h = auto_hash_mix64(h, auto_hash_splitmix64(rec_seed ^ (uint64_t) (i - rec.start_idx)));
-        } else {
-            h = auto_hash_mix(h, cells[i]);
-        }
-        // Emit an index key at a block-aligned position OR at the END of a media chunk. The
-        // chunk-boundary emission is essential for media: one image chunk can span every
-        // block-aligned position in a short prompt, so without it the snapshot has NO index key and
-        // the media conversation gets no disk cache (bhs empty -> save skipped). A chunk end cuts no
-        // chunk (always safe) and is a position any repeat/continuation recomputes identically, so it
-        // is a valid restore key. Text prompts have no NULL cells, so at_chunk_end is never set and
-        // text keys are byte-identical to before.
-        bool at_chunk_end = false;
-        if (cells[i] == LLAMA_TOKEN_NULL && ri < media.size()) {
-            at_chunk_end = (i + 1 == (size_t) media[ri].start_idx + (size_t) media[ri].n_tokens);
-        }
-        if (((i + 1) % (size_t) B == 0 || at_chunk_end) && boundary_is_chunk_safe(cells, media, i + 1)) {
-            out.push_back(h);
-        }
-    }
-    // Degenerate guard: a MEDIA prompt that still produced no key (e.g. one chunk shorter than a
-    // block with nothing after it) must be indexable — emit the full length (a prompt never ends
-    // mid-chunk, so the full length is always chunk-safe). Text-only prompts are excluded: the
-    // pre-media algorithm emits no key below one block and the text chain must stay byte-frozen.
-    if (out.empty() && !media.empty() && boundary_is_chunk_safe(cells, media, cells.size())) {
-        out.push_back(h);
-    }
-    if (full_hash_out) {
-        *full_hash_out = h; // chain hash over the whole prefix [0, cells.size())
-    }
-    return out;
 }
 
 //
@@ -1449,7 +1018,7 @@ server_tokens process_mtmd_prompt(
 }
 
 /**
- * break the input "prompt" object into multiple prompt if needed, then tokenize them
+ * tokenize a single input "prompt" object
  * use tokenize_input_prompts() if the input could be an array.
  * this supports these cases:
  * - "prompt": "string"
@@ -1457,7 +1026,7 @@ server_tokens process_mtmd_prompt(
  * - "prompt": [12, 34, "string", 56, 78]
  * - "prompt": { "prompt_string": "string", "multimodal_data": [ "base64" ] }
  */
-static server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context * mctx, const json & json_prompt, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt) {
+server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context * mctx, const json & json_prompt, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt) {
     constexpr char JSON_STRING_PROMPT_KEY[] = "prompt_string";
     constexpr char JSON_MTMD_DATA_KEY[] = "multimodal_data";
     const bool has_mtmd = mctx != nullptr;
@@ -1487,7 +1056,7 @@ static server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_co
             return server_tokens(tmp, false);
         }
    } else {
-       throw std::runtime_error("\"prompt\" elements must be a string, a list of tokens, a JSON object containing a prompt string, or a list of mixed strings & tokens.");
+       throw std::invalid_argument("\"prompt\" elements must be a string, a list of tokens, a JSON object containing a prompt string, or a list of mixed strings & tokens.");
    }
 }
 
@@ -1502,7 +1071,7 @@ std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtm
         result.push_back(tokenize_input_subprompt(vocab, mctx, json_prompt, add_special, parse_special, init_opt));
     }
     if (result.empty()) {
-        throw std::runtime_error("\"prompt\" must not be empty");
+        throw std::invalid_argument("\"prompt\" must not be empty");
     }
     return result;
 }
@@ -1555,7 +1124,7 @@ json oaicompat_completion_params_parse(const json & body) {
 // - file:// for local files (only allowed if media_path is set)
 // - data: for base64 encoded data with uri scheme (e.g. data:image/png;base64,...)
 // - raw base64 encoded data
-static void handle_media(
+void handle_media(
         std::vector<raw_buffer> & out_files,
         const std::string & url,
         const std::string & media_path) {
@@ -1626,11 +1195,86 @@ static void handle_media(
     }
 }
 
+// load media files from an OAI content array, then replace each media part with a media marker text part
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files) {
+    for (auto & p : content) {
+        std::string type = json_value(p, "type", std::string());
+        if (type == "image_url") {
+            if (!opt.allow_image) {
+                throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+            }
+
+            json image_url = json_value(p, "image_url", json::object());
+            std::string url = json_value(image_url, "url", std::string());
+            handle_media(out_files, url, opt.media_path);
+
+            p["type"] = "media_marker";
+            p["text"] = get_media_marker();
+            p.erase("image_url");
+
+        } else if (type == "input_audio") {
+            if (!opt.allow_audio) {
+                throw std::runtime_error("audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+            }
+
+            // note: don't need to validate "format", it's redundant
+            json input_audio = json_value(p, "input_audio", json::object());
+            std::string url  = json_value(input_audio, "data",
+                                    json_value(input_audio, "url", std::string()));
+            handle_media(out_files, url, opt.media_path);
+
+            p["type"] = "media_marker";
+            p["text"] = get_media_marker();
+            p.erase("input_audio");
+
+        } else if (type == "input_video" || type == "video_url") {
+            if (!opt.allow_video) {
+                throw std::runtime_error("video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+            }
+
+            // accept the OpenAI-style "video_url" key as an alias of "input_video"
+            json input_video = json_value(p, type, json::object());
+            std::string url  = json_value(input_video, "data",
+                                    json_value(input_video, "url", std::string()));
+            handle_media(out_files, url, opt.media_path);
+
+            p["type"] = "media_marker";
+            p["text"] = get_media_marker();
+            p.erase("input_video");
+            p.erase("video_url");
+
+        } else if (type != "text") {
+            throw std::invalid_argument("unsupported content[].type");
+        }
+    }
+}
+
+server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context * mctx, const server_chat_params & opt, json content, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt) {
+    if (!content.is_array()) {
+        throw std::invalid_argument("\"content\" must be an array");
+    }
+
+    std::vector<raw_buffer> files;
+    oaicompat_content_load_media(content, opt, files);
+
+    std::string prompt;
+    for (const auto & p : content) {
+        prompt += json_value(p, "text", std::string());
+    }
+
+    if (files.empty()) {
+        return server_tokens(common_tokenize(vocab, prompt, add_special, parse_special), false);
+    }
+    return process_mtmd_prompt(mctx, prompt, files, init_opt);
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
+    const llama_vocab * vocab,
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files)
+    std::vector<raw_buffer> & out_files,
+    common_chat_session & out_session)
 {
     json llama_params;
 
@@ -1638,8 +1282,6 @@ json oaicompat_chat_params_parse(
     auto has_tools = tools.is_array() && !tools.empty();
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
-    bool return_prefill = json_value(body, "return_prefill", opt.return_prefill);
-    llama_params["__return_prefill"] = return_prefill;
 
     if (!opt.use_jinja) {
         if (has_tools) {
@@ -1692,16 +1334,14 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
-    // the request message count, recorded for the trailing compaction's snapshots-behind math
-    llama_params["message_count"] = (int) messages.size();
     for (auto & msg : messages) {
         std::string role = json_value(msg, "role", std::string());
         if (role != "assistant" && !msg.contains("content")) {
             throw std::invalid_argument("All non-assistant messages must contain 'content'");
         }
         if (role == "assistant") {
-            if (!msg.contains("content") && !msg.contains("tool_calls") && !msg.contains("tool_calls_raw") && !msg.contains("reasoning_content")) {
-                throw std::invalid_argument("Assistant message must contain either 'content', 'tool_calls', 'tool_calls_raw', or 'reasoning_content'!");
+            if (!msg.contains("content") && !msg.contains("tool_calls")) {
+                throw std::invalid_argument("Assistant message must contain either 'content' or 'tool_calls'!");
             }
             if (!msg.contains("content")) {
                 continue; // avoid errors with no content
@@ -1716,72 +1356,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        for (auto & p : content) {
-            std::string type = json_value(p, "type", std::string());
-            if (type == "image_url") {
-                if (!opt.allow_image) {
-                    // text-only model: skip the image gracefully so a chat history containing
-                    // images can still be processed instead of failing the whole request
-                    LOG_WRN("%s: skipping image for text-only model\n", __func__);
-                    p["type"] = "text";
-                    p["text"] = "[image omitted]";
-                    p.erase("image_url");
-                    continue;
-                }
-
-                json image_url = json_value(p, "image_url", json::object());
-                std::string url = json_value(image_url, "url", std::string());
-                handle_media(out_files, url, opt.media_path);
-
-                p["type"] = "media_marker";
-                p["text"] = get_media_marker();
-                p.erase("image_url");
-
-            } else if (type == "input_audio") {
-                if (!opt.allow_audio) {
-                    // text-only model: skip the audio gracefully (see image_url above)
-                    LOG_WRN("%s: skipping audio for text-only model\n", __func__);
-                    p["type"] = "text";
-                    p["text"] = "[audio omitted]";
-                    p.erase("input_audio");
-                    continue;
-                }
-
-                // note: don't need to validate "format", it's redundant
-                json input_audio = json_value(p, "input_audio", json::object());
-                std::string url  = json_value(input_audio, "data",
-                                        json_value(input_audio, "url", std::string()));
-                handle_media(out_files, url, opt.media_path);
-
-                p["type"] = "media_marker";
-                p["text"] = get_media_marker();
-                p.erase("input_audio");
-
-            } else if (type == "input_video" || type == "video_url") {
-                if (!opt.allow_video) {
-                    // text-only model: skip the video gracefully (see image_url above)
-                    LOG_WRN("%s: skipping video for text-only model\n", __func__);
-                    p["type"] = "text";
-                    p["text"] = "[video omitted]";
-                    p.erase("input_video");
-                    continue;
-                }
-
-                // accept the OpenAI-style "video_url" key as an alias of "input_video"
-                json input_video = json_value(p, type, json::object());
-                std::string url  = json_value(input_video, "data",
-                                        json_value(input_video, "url", std::string()));
-                handle_media(out_files, url, opt.media_path);
-
-                p["type"] = "media_marker";
-                p["text"] = get_media_marker();
-                p.erase("input_video");
-                p.erase("video_url");
-
-            } else if (type != "text") {
-                throw std::invalid_argument("unsupported content[].type");
-            }
-        }
+        oaicompat_content_load_media(content, opt, out_files);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -1824,7 +1399,6 @@ json oaicompat_chat_params_parse(
         if (body.contains("grammar")) {
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
         }
-        llama_params["parse_tool_calls"] = true;
     }
 
     // merge the template args provided from command line with the args provided in the user request
@@ -1844,308 +1418,32 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Parse also the OAI "reasoning_effort": "none" specific value
+    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
     if (body.contains("reasoning_effort")) {
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         if (reasoning_effort == "none") {
             inputs.enable_thinking = false;
-        } // other reasoning_effort values are model-specific and not yet handled
-    }
-
-
-    // if the assistant message appears at the end of list, we do not add end-of-turn token
-    // for ex. this can be useful to modify the reasoning process in reasoning models
-    
-    // Detect prefill case
-    bool has_assistant_message_at_end = !inputs.messages.empty() && inputs.messages.back().role == "assistant";
-    bool prefill_with_reasoning = false;
-    int prefill_case = 0;  // 0 = no prefill, 1-4 = cases
-    std::string prefill_reasoning_text;
-    std::string prefill_content_text;
-    bool prefill_has_tool_calls = false;
-    std::string prefill_tool_calls_raw;
-    bool prefill_tool_calls_is_structured = false;
-    
-    // Check if prefill is actually requested before detecting prefill cases
-    bool prefill_assistant_message = has_assistant_message_at_end && opt.prefill_assistant;
-    
-    if (prefill_assistant_message) {
-        const auto& last_msg = inputs.messages.back();
-        const auto& last_json_msg = messages.back();
-
-        // Check for explicit raw tool-call tokens or complete structured tool_calls
-        // in the trailing assistant message.  Tool calls always come at the end of
-        // the assistant message, after any reasoning/content.
-        bool has_tool_calls_raw_field = last_json_msg.contains("tool_calls_raw") &&
-                                        !last_json_msg.at("tool_calls_raw").is_null();
-        if (has_tool_calls_raw_field) {
-            prefill_has_tool_calls = true;
-            prefill_tool_calls_raw = last_json_msg.at("tool_calls_raw").get<std::string>();
-            SRV_INF("%s", "Detected raw tool_calls prefill");
-        } else if (!last_msg.tool_calls.empty()) {
-            // Structured tool_calls are allowed only for complete tool calls.
-            prefill_has_tool_calls = true;
-            prefill_tool_calls_is_structured = true;
-            SRV_INF("Detected structured tool_calls prefill (%zu calls)\n", last_msg.tool_calls.size());
-        }
-
-        // Check if this is a reasoning prefill case
-        // Reasoning prefill is detected when reasoning_content is present
-        if (!last_msg.reasoning_content.empty()) {
-            prefill_with_reasoning = true;
-            prefill_reasoning_text = last_msg.reasoning_content;
-            
-            // Find the original message in the messages array to check content field presence
-            const auto& last_json_msg = messages.back();
-            bool has_content_field = last_json_msg.contains("content");
-            bool content_is_null = has_content_field && last_json_msg.at("content").is_null();
-            std::string content_value = has_content_field && last_json_msg.at("content").is_string()
-                ? last_json_msg.at("content").get<std::string>()
-                : "";
-            
-            // Determine prefill case type based on content field
-            // Prefill case 1: content is null/missing -> continue reasoning
-            // Prefill case 2: content is non-empty -> complete reasoning + continue message
-            // Prefill case 4: content is empty string "" -> complete reasoning + generate message from scratch
-            if (!has_content_field || content_is_null) {
-                // Prefill case 1: No content field or content is null - open reasoning block
-                prefill_case = 1;
-                prefill_content_text = "";
-            } else if (content_value.empty()) {
-                // Prefill case 4: Content field is empty string - closed reasoning, generate message
-                prefill_case = 4;
-                prefill_content_text = "";
-            } else {
-                // Prefill case 2: Content field has non-empty value - closed reasoning, continue message
-                prefill_case = 2;
-                prefill_content_text = content_value;
-            }
-            
-            SRV_INF("Detected reasoning prefill case %d\n", prefill_case);
-            
-            // Note: We do NOT set enable_thinking=false here.
-            // The template will be applied normally (with enable_thinking=true if supported)
-            // and the token extraction happens separately in build_prefill_tokens()
-            // using placeholder-based template subtraction.
-            
-            // For reasoning prefill cases, ensure reasoning_format is not NONE
-            // so that reasoning content gets properly parsed from generated text
-            if (inputs.reasoning_format == COMMON_REASONING_FORMAT_NONE) {
-                inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-            }
+            inputs.chat_template_kwargs.erase("reasoning_effort");
+        } else if (!reasoning_effort.empty()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }
     }
-    
-    common_chat_msg last_message;
-    
-    if (prefill_assistant_message) {
-        last_message = inputs.messages.back();
-        
-        // For reasoning prefill cases, we already detected and set up the state above
-        // For content-only prefill (Case 3), detect it here
-        if (!prefill_with_reasoning && !last_message.content.empty()) {
-            // Case 3: Regular assistant content prefill (no reasoning)
-            prefill_case = 3;
-            prefill_content_text = last_message.content;
-            SRV_INF("Detected content-only prefill case %d: %s\n", prefill_case, prefill_content_text.c_str());
-        }
-        
-        // For ALL prefill cases, disable generation prompt since we're continuing an incomplete message
-        if (prefill_case != 0 || prefill_has_tool_calls) {
-            inputs.add_generation_prompt = false;
-            // Reset continue_final_message to prevent upstream mechanism from interfering
-            // The prefill patch handles assistant message continuation via build_prefill_tokens()
-            inputs.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
-        }
-        
-        inputs.messages.pop_back();
 
-        /* sanity check, max one assistant message at the end of the list */
-        if (!inputs.messages.empty() && inputs.messages.back().role == "assistant"){
-            throw std::invalid_argument("Cannot have 2 or more assistant messages at the end of the list.");
-        }
-
-        // For reasoning prefill cases, ensure reasoning_format is not NONE
-        // so that reasoning content gets properly parsed from generated text
-        // (This is now handled above in lines 1100-1104, so no duplicate needed here)
-        // For content-only prefill (case 3), do NOT override reasoning_format
-        // Let it use the model's default behavior - forcing it to NONE breaks reasoning
-    }
-
-    // For prefill case 1 (reasoning_content only), force thinking_forced_open
-    // This handles templates like Kimi K2.5 that don't properly detect open reasoning blocks
-    if (prefill_case == 1) {
-        inputs.force_thinking_open = true;
-    }
     inputs.force_pure_content = opt.force_pure_content;
 
     // Apply chat template to the list of messages
-    auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
+    common_chat_session_params session_params;
+    session_params.echo = json_value(body, "echo", false);
+    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
-    std::string assistant_prefix;
-    {
-        const std::string & thinking_start = chat_params.thinking_start_tag;
-        const std::string & gen_prompt     = chat_params.generation_prompt;
-        bool has_thinking    = !thinking_start.empty()
-                               && gen_prompt.find(thinking_start) != std::string::npos;
-        assistant_prefix = has_thinking
-            ? gen_prompt.substr(0, gen_prompt.find(thinking_start))
-            : gen_prompt;
+    const std::string prompt_str = out_session.prompt().str();
+
+    // fork: where the system prompt ends, for the disk cache's system node (only when that node is on)
+    if (opt.preamble_cache) {
+        llama_params["preamble_end_chars"] = opt.preamble_cache->chars(opt.tmpls.get(), inputs, prompt_str);
     }
 
-    // Serialize complete structured tool_calls to raw model-format text for prefill.
-    if (prefill_has_tool_calls && prefill_tool_calls_is_structured) {
-        std::string raw = common_chat_tool_calls_to_text(last_message.tool_calls, chat_params);
-        if (!raw.empty()) {
-            prefill_tool_calls_raw = raw;
-        } else {
-            SRV_WRN("Failed to serialize structured tool_calls to raw text; tool format mode=%d\n",
-                    chat_params.tool_format_mode);
-            prefill_has_tool_calls = false;
-        }
-    }
-
-    // If the raw tool-call prefill does not end at a tool-call boundary, treat it as
-    // partial.  The tool-call grammar is built for generated text that starts fresh, so
-    // it would force the model to regenerate the prefix.  Disable the grammar for partial
-    // raw prefill and let the model continue the raw tokens; the PEG parser will extract
-    // the completed tool call(s) afterwards.
-    bool prefill_tool_calls_partial = false;
-    if (prefill_has_tool_calls && !prefill_tool_calls_raw.empty() && !prefill_tool_calls_is_structured) {
-        const auto & raw = prefill_tool_calls_raw;
-        bool ends_at_call_boundary = false;
-        if (!chat_params.tool_per_call_end.empty()) {
-            ends_at_call_boundary = raw.size() >= chat_params.tool_per_call_end.size()
-                && raw.compare(raw.size() - chat_params.tool_per_call_end.size(),
-                               chat_params.tool_per_call_end.size(),
-                               chat_params.tool_per_call_end) == 0;
-        } else if (!chat_params.tool_section_end.empty()) {
-            ends_at_call_boundary = raw.size() >= chat_params.tool_section_end.size()
-                && raw.compare(raw.size() - chat_params.tool_section_end.size(),
-                               chat_params.tool_section_end.size(),
-                               chat_params.tool_section_end) == 0;
-        } else if (chat_params.tool_format_mode == 1) {
-            // JSON_NATIVE: raw prefill should be valid JSON if complete.
-            try {
-                auto j = json::parse(raw);
-                ends_at_call_boundary = j.is_array();
-            } catch (...) {
-                ends_at_call_boundary = false;
-            }
-        } else {
-            // No clear boundary markers; conservatively assume complete.
-            ends_at_call_boundary = true;
-        }
-        prefill_tool_calls_partial = !ends_at_call_boundary;
-        if (prefill_tool_calls_partial) {
-            SRV_INF("%s", "Detected partial tool_calls_raw prefill; disabling tool-call grammar");
-            chat_params.grammar.clear();
-            chat_params.grammar_lazy = false;
-            chat_params.grammar_triggers.clear();
-        }
-    }
-
-    // Pass prefill data to slot for ALL prefill cases (cases 1-4)
-    if (prefill_case != 0 || prefill_has_tool_calls) {
-        llama_params["__prefill_has_reasoning"] = prefill_with_reasoning;
-        llama_params["__prefill_reasoning"] = prefill_reasoning_text;
-        llama_params["__prefill_content"] = prefill_content_text;
-        llama_params["__prefill_case"] = prefill_case;
-        llama_params["__prefill_is_continuation"] = true;
-        llama_params["__prefill_has_tool_calls"] = prefill_has_tool_calls;
-        llama_params["__prefill_tool_calls_raw"] = prefill_tool_calls_raw;
-        llama_params["__prefill_tool_calls_partial"] = prefill_tool_calls_partial;
-        llama_params["__prefill_assistant_prefix"] = assistant_prefix;
-        if (prefill_tool_calls_is_structured) {
-            llama_params["__prefill_tool_calls_structured"] = common_chat_msgs_to_json_oaicompat({last_message}, false).at(0).at("tool_calls");
-        }
-    }
-
-    // For prefill cases, construct a generation_prompt for the PEG parser that includes
-    // the prefilled reasoning/content.  This allows common_chat_parse() to see
-    // prefill_text + generated_text and correctly parse reasoning, content, AND tool
-    // calls (instead of the old manual splitting that bypassed the parser).
-    //
-    // The PEG parser prepends chat_parser_params.generation_prompt to the generated
-    // text and parses the result.  By setting it to the prefill text, the parser
-    // sees the full assistant turn (prefill + generation) and extracts tool calls.
-    //
-    // We also set is_continuation=true so task_result_state initialises chat_msg
-    // with the parsed prefill, making streaming diffs exclude the prefill.
-    std::string generation_prompt_for_parser = chat_params.generation_prompt;
-    if (prefill_case != 0 || prefill_has_tool_calls) {
-        const std::string & thinking_start = chat_params.thinking_start_tag;
-        // The codebase stores end tags as a vector (thinking_end_tags); use the first
-        // one to close the reasoning block for prefill construction.
-        const std::string   thinking_end   = chat_params.thinking_end_tags.empty()
-                                              ? "" : chat_params.thinking_end_tags.front();
-        const std::string & gen_prompt     = chat_params.generation_prompt;
-
-        // If the generation_prompt already includes the thinking start tag (has_thinking),
-        // we append to gen_prompt; otherwise we must insert thinking_start ourselves.
-        bool has_thinking    = !thinking_start.empty()
-                               && gen_prompt.find(thinking_start) != std::string::npos;
-        std::string thinking_start_suffix = has_thinking ? "" : thinking_start;
-
-        // Tool-call-only prefill: no reasoning/content case, just raw tool tokens
-        // appended after the assistant prefix.
-        if (prefill_case == 0 && prefill_has_tool_calls) {
-            generation_prompt_for_parser = assistant_prefix + prefill_tool_calls_raw;
-        }
-
-        switch (prefill_case) {
-            case 1: // reasoning only — keep reasoning block open
-                generation_prompt_for_parser = gen_prompt + thinking_start_suffix + prefill_reasoning_text;
-                break;
-            case 2: // reasoning + content — close reasoning, continue content
-                generation_prompt_for_parser = gen_prompt + thinking_start_suffix + prefill_reasoning_text
-                                              + thinking_end + prefill_content_text;
-                break;
-            case 3: // content only — no reasoning block
-                generation_prompt_for_parser = assistant_prefix + prefill_content_text;
-                break;
-            case 4: // reasoning + empty content — close reasoning, generate content
-                generation_prompt_for_parser = gen_prompt + thinking_start_suffix + prefill_reasoning_text
-                                              + thinking_end;
-                break;
-            default:
-                break;
-        }
-
-        // Append raw tool-call tokens at the end of the assistant prefill.
-        // If the reasoning block was left open (case 1), close it first.
-        // For tool-call-only prefill (case 0) the raw tokens are already included above.
-        if (prefill_has_tool_calls && prefill_case != 0) {
-            if (prefill_case == 1) {
-                generation_prompt_for_parser += thinking_end;
-            }
-            generation_prompt_for_parser += prefill_tool_calls_raw;
-        }
-    }
-
-    llama_params["chat_format"] = static_cast<int>(chat_params.format);
-    llama_params["prompt"]      = chat_params.prompt;
-    if (!chat_params.grammar.empty()) {
-        llama_params["grammar"]      = chat_params.grammar;
-        llama_params["grammar_type"] = std::string("tool_calls");
-    }
-    llama_params["grammar_lazy"] = chat_params.grammar_lazy;
-    auto grammar_triggers        = json::array();
-    for (const auto & trigger : chat_params.grammar_triggers) {
-        server_grammar_trigger ct(trigger);
-        grammar_triggers.push_back(ct.to_json());
-    }
-    llama_params["grammar_triggers"]  = grammar_triggers;
-    llama_params["preserved_tokens"]  = chat_params.preserved_tokens;
-    llama_params["generation_prompt"] = generation_prompt_for_parser;
-    for (const auto & stop : chat_params.additional_stops) {
-        llama_params["stop"].push_back(stop);
-    }
-    if (!chat_params.parser.empty()) {
-        llama_params["chat_parser"] = chat_params.parser;
-    }
-
-    llama_params["message_delimiters"] = chat_params.message_delimiters.to_json();
+    llama_params["prompt"] = prompt_str;
 
     // Reasoning budget: pass parameters through to sampling layer
     {
@@ -2155,10 +1453,10 @@ json oaicompat_chat_params_parse(
             reasoning_budget = opt.reasoning_budget;
         }
 
-        if (!chat_params.thinking_end_tags.empty()) {
+        if (!out_session.thinking_end_tags().empty()) {
             llama_params["reasoning_budget_tokens"] = reasoning_budget;
-            llama_params["reasoning_budget_start_tag"] = chat_params.thinking_start_tag;
-            llama_params["reasoning_budget_end_tags"] = chat_params.thinking_end_tags;
+            llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
+            llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);
             llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
         }
@@ -2183,6 +1481,15 @@ json oaicompat_chat_params_parse(
         if (!llama_params.contains(item.key()) || item.key() == "n_predict") {
             llama_params[item.key()] = item.value();
         }
+    }
+
+    // the session owns these, the server applies them with server_task::apply_chat_session()
+    for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens" }) {
+        llama_params.erase(key);
+    }
+    if (!out_session.grammar().empty()) {
+        llama_params.erase("grammar");
+        llama_params.erase("json_schema");
     }
 
     return llama_params;
@@ -2623,38 +1930,71 @@ server_tokens format_prompt_rerank(
 // server_subproc
 //
 
-bool server_subproc::has_output() {
-    if (out_handle >= 0) {
-        return true;
-    }
-    FILE * f = sproc.stdout_file(); // combined stdout/stderr
-    if (!f) {
-        return false;
-    }
+FILE * server_reserve_stdout() {
+    fflush(stdout);
+    // the reserved stream is not inherited, grandchildren get stdout and stderr of their own
 #ifdef _WIN32
-    HANDLE h = (HANDLE) _get_osfhandle(_fileno(f));
-    if (h != INVALID_HANDLE_VALUE) {
-        out_handle = (intptr_t) h;
-    }
+    int fd = _dup(_fileno(stdout));
+    GGML_ASSERT(fd >= 0);
+    SetHandleInformation((HANDLE) _get_osfhandle(fd), HANDLE_FLAG_INHERIT, 0);
+    _dup2(_fileno(stderr), _fileno(stdout));
+    SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+    FILE * f = _fdopen(fd, "w");
 #else
-    int fd = fileno(f);
-    if (fd >= 0) {
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-        out_handle = fd;
-    }
+    int fd = fcntl(fileno(stdout), F_DUPFD_CLOEXEC, 0);
+    GGML_ASSERT(fd >= 0);
+    dup2(fileno(stderr), fileno(stdout));
+    FILE * f = fdopen(fd, "w");
 #endif
-    return out_handle >= 0;
+    GGML_ASSERT(f);
+    return f;
 }
 
-int server_subproc::read_output(char * buf, size_t len) {
+bool server_subproc::has_output() {
+    FILE * files[SERVER_SUBPROC_STREAMS] = { sproc.stdout_file(), sproc.stderr_file() };
+    for (int i = 0; i < SERVER_SUBPROC_STREAMS; i++) {
+        if (out_handles[i] >= 0) {
+            continue;
+        }
+        if (!files[i]) {
+            return false;
+        }
+#ifdef _WIN32
+        HANDLE h = (HANDLE) _get_osfhandle(_fileno(files[i]));
+        if (h == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        out_handles[i] = (intptr_t) h;
+#else
+        int fd = fileno(files[i]);
+        if (fd < 0) {
+            return false;
+        }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        out_handles[i] = fd;
+#endif
+    }
+    return true;
+}
+
+bool server_subproc::output_closed() const {
+    return out_closed[SERVER_SUBPROC_STDOUT] && out_closed[SERVER_SUBPROC_STDERR];
+}
+
+int server_subproc::read_output(server_subproc_stream stream, char * buf, size_t len) {
+    if (out_closed[stream]) {
+        return -1;
+    }
     if (!has_output()) {
+        out_closed[stream] = true;
         return -1;
     }
 #ifdef _WIN32
-    HANDLE h     = (HANDLE) out_handle;
+    HANDLE h     = (HANDLE) out_handles[stream];
     DWORD  avail = 0;
     if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
-        return -1; // pipe broken, child gone
+        out_closed[stream] = true; // pipe broken, child gone
+        return -1;
     }
     if (avail == 0) {
         return 0;
@@ -2662,24 +2002,23 @@ int server_subproc::read_output(char * buf, size_t len) {
     DWORD to_read = avail < (DWORD) len ? avail : (DWORD) len;
     DWORD got     = 0;
     if (!ReadFile(h, buf, to_read, &got, NULL) || got == 0) {
+        out_closed[stream] = true;
         return -1;
     }
     return (int) got;
 #else
     while (true) {
-        ssize_t r = read((int) out_handle, buf, len);
+        ssize_t r = read((int) out_handles[stream], buf, len);
         if (r > 0) {
             return (int) r;
         }
-        if (r == 0) {
-            return -1; // EOF
-        }
-        if (errno == EINTR) {
+        if (r < 0 && errno == EINTR) {
             continue;
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             return 0;
         }
+        out_closed[stream] = true; // EOF or error
         return -1;
     }
 #endif
@@ -2717,11 +2056,15 @@ void server_subproc::waiter::wait(const std::vector<server_subproc *> & procs, s
     // no waitable wait exists for anonymous pipes, so poll them in 50 ms steps
     bool any = false;
     for (size_t i = 0; i < procs.size(); i++) {
-        DWORD avail = 0;
-        if (!procs[i]->has_output() || !PeekNamedPipe((HANDLE) procs[i]->out_handle, NULL, 0, NULL, &avail, NULL) || avail > 0) {
-            ready[i] = true; // data or broken pipe, read_output() tells which
-            any = true;
+        server_subproc * p = procs[i];
+        ready[i] = !p->has_output();
+        for (int s = 0; s < SERVER_SUBPROC_STREAMS && !ready[i]; s++) {
+            DWORD avail = 0;
+            if (!p->out_closed[s] && (!PeekNamedPipe((HANDLE) p->out_handles[s], NULL, 0, NULL, &avail, NULL) || avail > 0)) {
+                ready[i] = true; // data or broken pipe, read_output() tells which
+            }
         }
+        any = any || ready[i];
     }
     if (!any) {
         int64_t step = timeout_ms < 0 ? 50 : std::min<int64_t>(timeout_ms, 50);
@@ -2729,10 +2072,13 @@ void server_subproc::waiter::wait(const std::vector<server_subproc *> & procs, s
     }
 #else
     std::vector<pollfd> pfds;
-    pfds.reserve(procs.size() + 1);
+    pfds.reserve(procs.size() * SERVER_SUBPROC_STREAMS + 1);
     pfds.push_back({ (int) wake_fd[0], POLLIN, 0 });
     for (auto * p : procs) {
-        pfds.push_back({ p->has_output() ? (int) p->out_handle : -1, POLLIN, 0 }); // poll() skips negative fds
+        const bool open = p->has_output();
+        for (int s = 0; s < SERVER_SUBPROC_STREAMS; s++) {
+            pfds.push_back({ open && !p->out_closed[s] ? (int) p->out_handles[s] : -1, POLLIN, 0 }); // poll() skips negative fds
+        }
     }
     int timeout = timeout_ms < 0 ? -1 : (int) std::min<int64_t>(timeout_ms, std::numeric_limits<int>::max());
     int r = poll(pfds.data(), pfds.size(), timeout);
@@ -2744,7 +2090,10 @@ void server_subproc::waiter::wait(const std::vector<server_subproc *> & procs, s
         while (read((int) wake_fd[0], buf, sizeof(buf)) > 0) {}
     }
     for (size_t i = 0; i < procs.size(); i++) {
-        ready[i] = pfds[i + 1].fd < 0 || pfds[i + 1].revents != 0;
+        ready[i] = !procs[i]->has_output();
+        for (int s = 0; s < SERVER_SUBPROC_STREAMS; s++) {
+            ready[i] = ready[i] || pfds[1 + i * SERVER_SUBPROC_STREAMS + s].revents != 0;
+        }
     }
 #endif
 }

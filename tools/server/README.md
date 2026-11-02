@@ -80,6 +80,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-ot, --override-tensor <tensor name pattern>=<buffer type>,...` | override tensor buffer type<br/>(env: LLAMA_ARG_OVERRIDE_TENSOR) |
 | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
 | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
+| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
 | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
 | `-sm, --split-mode {none,layer,row,tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>(env: LLAMA_ARG_SPLIT_MODE) |
@@ -190,7 +191,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--tags STRING` | set model tags, comma-separated (informational, not used for routing)<br/>(env: LLAMA_ARG_TAGS) |
 | `--embd-normalize N` | normalisation for embeddings (default: 2) (-1=none, 0=max absolute int16, 1=taxicab, 2=euclidean, >2=p-norm) |
 | `--host HOST` | IP addresses to listen on, comma-separated, or UNIX socket paths ending in .sock; with multiple TCP addresses, :: binds IPv6 only; overlapping addresses result in undefined behavior (default: 127.0.0.1)<br/>(env: LLAMA_ARG_HOST) |
-| `--port PORT` | port to listen (default: 8080)<br/>(env: LLAMA_ARG_PORT) |
+| `--port PORT` | port to listen (default: 9931)<br/>(env: LLAMA_ARG_PORT) |
 | `--reuse-port` | allow multiple sockets to bind to the same port (default: disabled)<br/>(env: LLAMA_ARG_REUSE_PORT) |
 | `--path PATH` | path to serve static files from (default: )<br/>(env: LLAMA_ARG_STATIC_PATH) |
 | `--cors-origins ORIGINS` | comma-separated list of allowed origins for CORS (default: *)<br/>if set to special value 'localhost', reflect the Origin header only if it is localhost<br/>(env: LLAMA_ARG_CORS_ORIGINS) |
@@ -222,7 +223,20 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
-| `--slot-save-path PATH` | path to save slot kv cache (default: disabled) |
+| `--slot-save-path PATH` | path to save slot kv cache to (default: disabled); this flag alone never deletes files. eviction/bounded-store behaviour applies only under --slot-save-auto<br/>(env: LLAMA_ARG_SLOT_SAVE_PATH) |
+| `--slot-save-max-count N` | max number of snapshots kept in the --slot-save-auto cache (treated as a dedicated dir); oldest are evicted; no effect without --slot-save-auto (default: 0, 0 = unlimited)<br/>(env: LLAMA_ARG_SLOT_SAVE_MAX_COUNT) |
+| `--slot-save-max-mb N` | max total size (MiB) of the --slot-save-auto cache store; oldest snapshots are evicted; no effect without --slot-save-auto (default: 0, 0 = unlimited)<br/>(env: LLAMA_ARG_SLOT_SAVE_MAX_MB) |
+| `--slot-save-auto` | automatically restore/save prompt KV to/from --slot-save-path across requests and restarts (transparent disk prompt cache); requires --slot-save-path (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_AUTO) |
+| `--slot-save-block N` | token-ID hash block size for the auto disk cache index; reuse granularity is one block (default: 256)<br/>(env: LLAMA_ARG_SLOT_SAVE_BLOCK) |
+| `--slot-save-idle-seconds N` | flush a slot's warm KV to the auto disk cache after N seconds of idleness, so a lone request survives a crash and is visible to peer instances without further traffic; requires --slot-save-auto (default: 60, -1 = disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_IDLE_SECONDS) |
+| `--slot-save-node-system, --no-slot-save-node-system` | auto disk cache: publish a node at the end of the leading system context (system and developer messages, tools, the template's own preamble; found by rendering the chat template, for every template) while a cold prompt prefills, so other conversations sharing that system prompt restore it; a request with only a system prompt caches all of it (default: enabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_NODE_SYSTEM) |
+| `--slot-save-node-prompt {off,cold,on}` | auto disk cache: publish a node at the end of the last user message while the prompt prefills, so a resend, regenerate or edit of the response restores it even on models that cannot rewind a longer snapshot (recurrent, hybrid, sliding-window past one window); 'cold' only for prompts that got essentially no reuse, 'on' whenever a block of new prompt precedes it (use it for clients that drop the previous reasoning or rewrite answers, and for regenerate or edit after a restart), 'off' never. Takes effect with --slot-save-auto (default: cold)<br/>(env: LLAMA_ARG_SLOT_SAVE_NODE_PROMPT) |
+| `--slot-save-node-response, --no-slot-save-node-response` | auto disk cache: save the conversation as soon as each response completes, instead of only on idle, on reclaim and at shutdown (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_NODE_RESPONSE) |
+| `--slot-save-node-tool, --no-slot-save-node-tool` | auto disk cache: save the conversation when a response ends in tool calls (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_NODE_TOOL) |
+| `--slot-save-on-reclaim, --no-slot-save-on-reclaim` | auto disk cache: save a slot's conversation before a request from a different conversation takes the slot (default: enabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_ON_RECLAIM) |
+| `--slot-save-incremental` | for the auto disk cache, save only the KV delta added since the last checkpoint instead of a complete snapshot each time (much less disk/PCIe write for a growing conversation); hybrid/SWA models still write their recurrent/sliding-window state whole. Requires --slot-save-auto (default: complete snapshots)<br/>(env: LLAMA_ARG_SLOT_SAVE_INCREMENTAL) |
+| `--slot-save-context-min-tokens N` | minimum block-aligned length of the shared leading context (system + developer + tool + RAG, everything before the first user turn) for the auto disk cache to persist it ONCE as a deduplicated base checkpoint; N chats sharing that prefix then each save only their own small delta. Effective floor is max(--slot-save-block, N). Pure-attention text models only. Requires --slot-save-auto (default: 4096)<br/>(env: LLAMA_ARG_SLOT_SAVE_CONTEXT_MIN_TOKENS) |
+| `--slot-restore-min-tokens N` | skip the auto disk cache restore (reprocess the prompt instead) when the byte-verified matched prefix is shorter than N tokens — for a near-cold slot, reprocessing a tiny prefix beats paying the multi-GB disk read. Must be <= --slot-save-context-min-tokens (default: 0 = never skip; opt-in, no behaviour change)<br/>(env: LLAMA_ARG_SLOT_RESTORE_MIN_TOKENS) |
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--models-dir PATH` | directory containing models for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_DIR) |
 | `--models-preset PATH` | path to INI file containing model presets for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_PRESET) |
@@ -265,6 +279,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-p-split, --draft-p-split P` | speculative decoding split probability (default: 0.10)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT) |
 | `--spec-draft-p-min, --draft-p-min P` | minimum speculative decoding probability (greedy) (default: 0.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_MIN) |
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
+| `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
 | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
 | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
@@ -344,12 +359,6 @@ It is currently available in the following endpoints:
 
 For more details, please refer to [multimodal documentation](../../docs/multimodal.md)
 
-### Built-in tools support
-
-The server includes a set of built-in tools that enable the LLM to access the local file system directly from the Web UI.
-
-To use this feature, start the server with `--tools all`. You can also enable only specific tools by passing a comma-separated list: `--tools name1,name2,...`. Run `--help` for the full list of available tool names.
-
 ### Server tools support
 
 The server includes a set of server tools that enable the LLM to access the local file system directly from the Web UI.
@@ -408,53 +417,7 @@ Recommended `--cors-origins` setting, depending on where the server runs:
 
 Related flags: `--cors-origins`, `--cors-methods`, `--cors-headers`, `--cors-credentials` / `--no-cors-credentials`. Background and rationale: [#25655](https://github.com/ggml-org/llama.cpp/pull/25655).
 
-## Automatic disk prompt cache (`--slot-save-auto`)
-
-With `--slot-save-path DIR --slot-save-auto`, the server transparently persists each slot's prompt KV state to disk (when the slot is reassigned, flushed while idle, or on graceful shutdown) and restores the longest verified matching snapshot when a later request shares its prefix — across requests, restarts, and multiple server processes sharing one directory. Clients need no changes; reuse shows up as a collapsed `prompt_n` in `/completion` timings. The feature is off by default and, when off, changes nothing.
-
-Each snapshot is a file unit named `auto-<fingerprint>-<chainhash>-<ntokens>`: the `.bin` llama state file, an optional `.logits` sidecar, and a small `.meta` sidecar carrying the identity data used for verification (fingerprint, token IDs, and — for multimodal snapshots — per-media-chunk identity records). Files are written to per-writer-unique temp names and atomically renamed, `.meta` last, so a torn or half-published unit is never indexed. Usage examples live in [`README-FORK.md`](../../README-FORK.md); design write-ups in [`docs/kv-cache/`](../../docs/kv-cache/).
-
-### Multimodal prompts (images and audio)
-
-On a server started with `--mmproj`, the cache is fully multimodal:
-
-- **Text-only prompts are cached exactly as on a text-only server.** Their snapshots use the version-1 `.meta` format, byte-for-byte identical to the pre-multimodal format, so old and new builds interoperate on text snapshots indefinitely (a snapshot written by an older build still indexes and restores — the scan verifies identity from the `.meta`, not the file name). The snapshot *file name* carries a fingerprint of the full runtime identity — model, plus cache type, context size, rope/YaRN and projector settings — so instances differing in any of those never write over each other's units in a shared cache directory.
-- **Prompts containing images or audio are cached too, storing metadata only.** The media embeddings are already inside the `.bin` state file; the version-2 `.meta` sidecar adds ~100 bytes of *identity* per media chunk — a 64-bit FNV-1a hash of the raw uploaded bytes, the chunk's token and position counts, its token-grid geometry, and its type (image/audio). No pixels, samples, or embeddings are stored beyond the state file itself.
-- **Reuse requires a byte-identical re-upload** of each media file (typical multi-turn clients resend attachments unchanged). A request with the same text but a different image reuses exactly the prefix before that image; with adjacent images, each is verified independently, so a mismatch in the second still reuses through the end of the first.
-- Media chunks without an identity (e.g. placeholder bitmaps) are never saved and never matched.
-- The projector file gets its own fingerprint (`fp_mmproj`, a header-only GGUF hash computed at load, logged at startup and reported in `/props`). Swapping or requantizing the mmproj refuses media restores while text snapshots keep working.
-
-### Verification invariants
-
-The cache is written around invariants that hold on every path:
-
-1. **Never trust a hash or a file name.** The block-hash index only narrows candidates; before any restore, the snapshot's persisted token IDs are byte-compared against the request, and every media record inside the matched prefix is compared against the request's live media chunks (identity hash, token/position counts, geometry, type). Any mismatch truncates or refuses the reuse.
-2. **All identity verification happens before any multi-GB I/O.** The `.meta` sidecar (a few KB) is fully parsed and verified — magic, version, fingerprint equality, token byte-compare, media-record checks — before the state file is opened at all.
-3. **Media records must exactly tile the media cells.** In a version-2 `.meta`, the records must cover exactly the `LLAMA_TOKEN_NULL` cells of the persisted token array — ordered, disjoint, in-bounds, nothing uncovered and nothing over text. Any violation (including a version-1 file containing media cells) rejects the file, and the server falls back to a normal prefill. Unknown or unparsable `.meta` versions are skipped and remembered by file name, so rescans never re-read them.
-4. **64-bit media identity is a documented residual risk, deliberately accepted.** Two different images whose raw bytes collide under FNV-1a *and* match in token count, position count, and grid geometry could impersonate each other. This is the same trust model the in-memory prompt cache applies to token IDs; text cells are still byte-compared exactly.
-5. **Failure means prefill, never a wrong answer.** Corrupt units, torn writes, fingerprint mismatches, out-of-space, or any restore failure degrade to normal prompt processing.
-
-### Restore semantics: whole-snapshot vs partial prefix
-
-What "matching prefix" means depends on the model's memory type:
-
-- **Recurrent and hybrid models** (Mamba-class, gated-delta hybrids such as Qwen3.6, Jamba — anything whose memory refuses partial sequence removal): a state cannot be partially rewound, so a snapshot restores **only when the request extends the whole snapshot** — a byte-for-byte prefix of the incoming request. Mid-prefill and shutdown/idle-flush states are reliably restorable this way, and so is a completed turn (a prompt+generation snapshot) whenever the client re-sends the conversation as a stable extending prefix — agentic tools that re-render history to byte-identical tokens are the multi-turn image case. A media prompt is saved on exactly the same terms as a text one, so a template that re-renders prior turns differently (e.g. dropping an empty reasoning block) simply diverges before the snapshot's end and cold-prefills; the mismatch is a cache miss, never a wrong restore.
-- **Plain attention models**: a request may diverge inside a snapshot; the verified prefix is reused, clamped down to a whole hash block that does not split a media chunk, and the divergent tail is re-processed.
-- **SWA attention models** (sliding-window, e.g. Gemma 3 class): partial-prefix reuse works, but the restored cache only holds roughly the last `n_swa` positions of the snapshot. A request that diverges further before the snapshot's end than the window covers drops the restore and prefills cold (logged, never a crash).
-
-The restored KV state round-trips faithfully, but a *fully* restored prompt — one the request re-sends byte-for-byte so that nothing is re-prefilled — is not guaranteed to continue bit-identically to an uninterrupted run. With no re-prefill the first new token is sampled from a single decode into the loaded state, whereas a cold run computes that position inside a prefill batch; on some backends (notably flash-attention on SYCL) those two paths reduce in a different order and can pick a different token at a near-tie, after which generation stays coherent. This matches upstream `/slots`, which likewise makes no bit-identity promise. Any request that re-prefills even a few tokens past the reused prefix — the common case, since real reuse *extends* a prefix — is deterministic and bit-identical.
-
-### Manual `/slots` save/restore with multimodal
-
-The manual `/slots/{id}?action=save|restore` endpoints gate per slot, not per server: a text-only slot on an `--mmproj` server saves and restores exactly as on a text-only server. A slot whose prompt contains media saves its state plus a version-2 `.meta` sidecar; restoring it rebuilds the prompt's media chunks as *stubs* from those identity records (the embeddings come from the state file, so no pixels are needed). A stub is never re-encoded: any follow-up that would require re-processing a stubbed image (e.g. a divergence before it) drops the stub and re-processes from the request's own data. Restoring a media state file without its `.meta` sidecar fails with an explicit error.
-
-### Operational notes
-
-- **Disk capacity:** before each save the server queries free space and skips the write unless the exact state size plus 10% slack fits — on filesystems such as btrfs an ENOSPC mid-write can be much worse than a skipped cache write. Size `--slot-save-max-mb` to your budget; the store directory is treated as dedicated.
-- **Idle-delay flush (`--slot-save-idle-seconds`, default 60):** the reassign and shutdown flushes only fire when the *next* task arrives or the process exits, so without this a lone request's KV stays crash-volatile and invisible to peer instances until more traffic lands. With it, a slot idle for that many seconds is flushed on the main loop thread — off the request hot path, via a single timed wakeup bound to the earliest slot's deadline (no busy poll, works with sleeping disabled). At most one slot is flushed per wakeup, and the loop re-checks for queued work between flushes, so an incoming request never waits behind more than one write. The flush also deduplicates against what is already on disk, so it is at most one write per slot per idle period. When both this and `--sleep-idle-seconds` are set, a pending flush is completed before the server sleeps (sleeping unloads the KV cache), even if the sleep threshold is the shorter of the two. Set `-1` for the legacy write-on-reassign/shutdown-only behaviour.
-- **Shutdown flush and `TimeoutStopSec`:** on graceful shutdown every slot's warm KV is flushed to disk, bounded by a 60-second deadline checked *between* slots — an in-flight write is never aborted, so the worst case is the deadline plus one full snapshot write. Under a service supervisor, size the stop timeout (systemd `TimeoutStopSec`) above 60 s plus the time to write your largest snapshot (roughly `--slot-save-max-mb` at your disk's sequential write speed).
-- **Migration and mixed fleets:** version-1 text snapshots written by older builds keep their file names, index keys, and restorability unchanged, and new text snapshots remain version-1 — old and new binaries interoperate on them indefinitely. Media (version-2) units are skipped by older binaries and evicted normally by their LRU; nothing breaks — but older binaries re-read every version-2 `.meta` on each rescan, so when several instances share one cache directory, **roll the whole fleet in one window**.
-- **Do not point pre-March-2026 builds at these directories:** state files saved from an `--mmproj` server with an M-RoPE model contain per-cell position records introduced upstream (#20132/#20273) without a state-format version bump; builds predating them misparse such files.
+The automatic disk prompt cache (`--slot-save-auto`, fork) is documented in [README-disk-cache.md](README-disk-cache.md).
 
 ## Build
 
@@ -496,7 +459,7 @@ To get started right away, run the following command, making sure to use the cor
 llama-server.exe -m models\7B\ggml-model.gguf -c 2048
 ```
 
-The above command will start a server that by default listens on `127.0.0.1:8080`.
+The above command will start a server that by default listens on `127.0.0.1:9931`.
 You can consume the endpoints with Postman or NodeJS with axios library. You can visit the web front end at the same url.
 
 ### Docker
@@ -514,7 +477,7 @@ Using [curl](https://curl.se/). On Windows, `curl.exe` should be available in th
 
 ```sh
 curl --request POST \
-    --url http://localhost:8080/completion \
+    --url http://localhost:9931/completion \
     --header "Content-Type: application/json" \
     --data '{"prompt": "Building a website can be done in 10 simple steps:","n_predict": 128}'
 ```
@@ -1205,6 +1168,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 `filename`: Name of the file to save the slot's prompt cache. The file will be saved in the directory specified by the `--slot-save-path` server parameter.
 
+The file is in upstream's format. On recurrent and hybrid models (and any model whose memory cannot be trimmed back by one token) a `.logits` sidecar is also written next to it, so that resending exactly the saved prompt after a restore emits its first token without re-processing the prompt. Filenames starting with `auto-` are reserved for the automatic disk cache and are refused. A `.fp` sidecar records the model and projector identity for the restore check. The file is written to a temporary name and renamed into place, so a failed save leaves the previous file and its sidecars as they were. A restore leaves a speculative draft context (MTP) cold; only the automatic disk cache saves draft state.
+
 **Response format**
 
 ```json
@@ -1225,6 +1190,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 `filename`: Name of the file to restore the slot's prompt cache from. The file should be located in the directory specified by the `--slot-save-path` server parameter.
 
+Reads upstream's format, and its older plain token lists. A file with a `.meta` sidecar (an automatic disk cache unit, including a delta whose parents are composed, or a media save from an older fork build) is restored through the disk cache's path (see [Manual `/slots` save/restore with multimodal](#manual-slots-saverestore-with-multimodal)).
+
 **Response format**
 
 ```json
@@ -1238,68 +1205,6 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
     }
 }
 ```
-
-### Auto disk prompt cache (`--slot-save-auto`)
-
-The three endpoints above save and restore a slot on demand. `--slot-save-auto` turns
-`--slot-save-path` into a transparent, self-managing disk prompt cache instead: the server
-automatically persists each slot's warm KV (on slot reclaim, after `--slot-save-idle-seconds` of
-idleness, and on graceful shutdown) and automatically restores the deepest matching prefix on a
-later request — across restarts and across peer instances sharing the directory. Snapshots are
-keyed by a rolling block hash of the prompt's token ids (`--slot-save-block`), guarded by a model
-fingerprint so a snapshot is never reused under a different model/geometry, and bounded by
-`--slot-save-max-count` / `--slot-save-max-mb` (least-recently-used eviction, scoped to the auto
-cache — plain `--slot-save-path` never deletes files). Each snapshot is a three-file unit published
-atomically: `<state>.bin` (the KV blob), an optional `<state>.bin.logits` sidecar, and a
-`<state>.bin.meta` sidecar carrying the token ids and fingerprint.
-
-`--slot-save-incremental` changes only how a *continuation* of an already-saved prompt is written.
-Without it, every turn re-saves the whole KV blob, so the prefix already on disk is re-copied off
-the device and rewritten each turn — expensive for a long, growing conversation. With it, a
-continuation is written as a **delta node** that stores only the KV cells appended since its
-parent snapshot, plus a small pointer to that parent; the shared prefix is written once and reused
-by every continuation and fork. Hybrid (recurrent) and sliding-window (SWA) models still write
-their bounded recurrent/window state whole in each node — only the unbounded, append-only
-full-attention prefix is delta'd. On restore the server walks the parent chain and loads the base
-plus each delta in position order to reconstruct the full prefix; the reconstructed continuation is
-token-identical to an uncached run. The first (parentless) save of a lineage stays a whole
-snapshot, and a context shift (which rewrites already-saved token positions) transparently rebases
-to a fresh whole snapshot. `--slot-save-incremental` requires `--slot-save-auto`. The on-disk
-format is documented in [`docs/kv-cache/incremental-disk-cache.md`](../../docs/kv-cache/incremental-disk-cache.md).
-
-`--slot-save-compact` is the default in whole-snapshot mode (i.e. without `--slot-save-incremental`).
-After a successful whole-root auto-cache save, any shorter `auto-*.bin` snapshot that is an exact
-prefix of the just-written prompt is deleted, along with its `.meta` and `.logits` sidecars, so a
-growing conversation does not leave a trail of obsolete partial snapshots on disk. It never deletes
-manually saved files (`/slots/:id_slot` saves with user-chosen filenames), and it protects snapshots
-that still have live delta children — this keeps a previous `--slot-save-incremental` run safe when
-the server is later restarted without incremental mode. With `--slot-save-incremental` enabled the
-flag is a no-op: delta trees manage their own space via parent/child refcounting and LRU eviction.
-
-`--slot-save-context-min-tokens` adds a **shared-context checkpoint**. When many chats share the
-same leading context — a common system prompt, developer/tool preamble, or a large retrieved (RAG)
-block, everything before the first user turn — each one would otherwise persist a near-identical
-whole prefix, a fan-out of large files. Instead the server saves that shared prefix `[0, B)` **once**
-as a deduplicated base (B = the first-user-message token offset, block-aligned down, gated to
-`>= max(--slot-save-block, --slot-save-context-min-tokens)`), and every later same-context chat writes
-nothing for the base. Combined with `--slot-save-incremental`, each chat's own save then collapses to
-a small `[B, N)` delta parented on that one base — one base plus N deltas instead of N whole prefixes.
-The base is a normal v1 root and the children normal v3 deltas — **no new on-disk format**. Without
-`--slot-save-incremental` the children still whole-save, so the base only accelerates *restore*.
-
-The checkpoint is written **only for pure-attention text models** (`PART` sequence removal,
-`n_swa == 0`, non-media prompts). It is deliberately suppressed for recurrent/hybrid (e.g. GDN) and
-sliding-window (SWA) models, where a `[0, B)` sub-range of the KV is not a sound prefix state and
-would silently produce wrong output; those classes fall back to the existing whole-prefix save with
-no change. Templates that embed the system prompt inside the first user turn (Mistral/Llama-2
-`[INST]`) yield no boundary and simply no-op.
-
-`--slot-restore-min-tokens` is an absolute floor on the restore side: when the byte-verified matched
-prefix is shorter than N tokens the server reprocesses the prompt rather than paying the multi-GB disk
-read + host copy, which for a near-cold slot is faster. It gates **all** auto-restores, so the default
-is `0` (never skip — no behaviour change for existing users); raise it after measuring your own
-disk-read-vs-reprocess crossover. It must not exceed `--slot-save-context-min-tokens` (or
-`--slot-save-min-tokens`), else a snapshot could be written and then always skipped on restore.
 
 ### POST `/slots/{id_slot}?action=erase`: Erase the prompt cache of the specified slot.
 
@@ -1364,6 +1269,30 @@ Returns information about the loaded model. See [OpenAI Models API documentation
 
 The returned list always has one single element. The `meta` field can be `null` (for example, while the model is still loading).
 
+Each object in `data` has an `architecture` object. It has two string arrays:
+
+- `input_modalities` lists what the model can read. It always has `text`, plus each media type that the model supports.
+- `output_modalities` lists what the model can produce.
+
+One output value is special:
+
+| Value | Meaning |
+|---|---|
+| `decisions` | The model is a native decision model. Serve it with [`/v1/systemone`](#post-v1systemone-typesafe-compatible-system-one-api). |
+
+A language model that classifies with prompts does not get `decisions`. Only native decision models do.
+
+Check for membership. Tolerate values that you do not know:
+
+```js
+const useSystemOne =
+    model.architecture?.output_modalities?.includes("decisions") === true;
+```
+
+Without decision metadata, `output_modalities` is `["text"]`. This default is for compatibility only. It does not mean that the model can generate text. Values can change. New combinations such as `["text", "decisions"]` use the same shape.
+
+The router returns the same `architecture` object in [`GET /models`](#get-models-list-available-models). You can find a native decision model without a probe or a model load. This works for unloaded and sleeping models too. Older servers can omit `architecture`. If it is absent, use the legacy behavior of your client.
+
 By default, model `id` field is the path to model file, specified via `-m`. You can set a custom value for model `id` field via `--alias` argument. For example, `--alias gpt-4o-mini`.
 
 Example:
@@ -1375,6 +1304,10 @@ Example:
         {
             "id": "../models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
             "object": "model",
+            "architecture": {
+                "input_modalities": ["text"],
+                "output_modalities": ["text"]
+            },
             "created": 1735142223,
             "owned_by": "llamacpp",
             "meta": {
@@ -1408,7 +1341,7 @@ Example usage with `openai` python library:
 import openai
 
 client = openai.OpenAI(
-    base_url="http://localhost:8080/v1", # "http://<Your api-server IP>:port"
+    base_url="http://localhost:9931/v1", # "http://<Your api-server IP>:port"
     api_key = "sk-no-key-required"
 )
 
@@ -1439,10 +1372,6 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `reasoning_control`: Arms realtime reasoning control for this completion so it can be ended early via `/v1/chat/completions/control`. Defaults to `false`.
 
-`generation_prompt`: The generation prompt that was prefilled in by the template. Prepended to model output before parsing.
-
-`parse_tool_calls`: Whether to parse the generated tool call.
-
 `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
 
 For multimodal input (typed content, `messages[i].content[j]`):
@@ -1466,7 +1395,7 @@ You can use either Python `openai` library with appropriate checkpoints:
 import openai
 
 client = openai.OpenAI(
-    base_url="http://localhost:8080/v1", # "http://<Your api-server IP>:port"
+    base_url="http://localhost:9931/v1", # "http://<Your api-server IP>:port"
     api_key = "sk-no-key-required"
 )
 
@@ -1484,7 +1413,7 @@ print(completion.choices[0].message)
 ... or raw HTTP requests:
 
 ```shell
-curl http://localhost:8080/v1/chat/completions \
+curl http://localhost:9931/v1/chat/completions \
 -H "Content-Type: application/json" \
 -H "Authorization: Bearer no-key" \
 -d '{
@@ -1588,7 +1517,7 @@ You can use either Python `openai` library with appropriate checkpoints:
 import openai
 
 client = openai.OpenAI(
-    base_url="http://localhost:8080/v1", # "http://<Your api-server IP>:port"
+    base_url="http://localhost:9931/v1", # "http://<Your api-server IP>:port"
     api_key = "sk-no-key-required"
 )
 
@@ -1604,7 +1533,7 @@ print(response.output_text)
 ... or raw HTTP requests:
 
 ```shell
-curl http://localhost:8080/v1/responses \
+curl http://localhost:9931/v1/responses \
 -H "Content-Type: application/json" \
 -H "Authorization: Bearer no-key" \
 -d '{
@@ -1625,12 +1554,19 @@ This endpoint requires that the model uses a pooling different than type `none`.
 
 See [OpenAI Embeddings API documentation](https://platform.openai.com/docs/api-reference/embeddings).
 
+For multimodal models (loaded with `--mmproj`), each element of `input` can also be an object with a `content` array, using the same parts as `/v1/chat/completions`:
+- `{ "type": "text", "text": "..." }`: text is added to the prompt as-is
+- `{ "type": "image_url", "image_url": { "url": "..." } }`: remote URL, base64 data URI, or local file (`file://`, requires `--media-path`)
+- `{ "type": "input_audio", "input_audio": { "data": "..." } }` and `{ "type": "input_video", "input_video": { "url": "..." } }`: same as `/v1/chat/completions`, requires a model with audio or video support
+
+Each object gives one embedding. This input shape is not part of the OpenAI Embeddings API; it follows the shape used by providers like OpenRouter for vision embedding models.
+
 *Examples:*
 
 - input as string
 
   ```shell
-  curl http://localhost:8080/v1/embeddings \
+  curl http://localhost:9931/v1/embeddings \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer no-key" \
   -d '{
@@ -1643,12 +1579,32 @@ See [OpenAI Embeddings API documentation](https://platform.openai.com/docs/api-r
 - `input` as string array
 
   ```shell
-  curl http://localhost:8080/v1/embeddings \
+  curl http://localhost:9931/v1/embeddings \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer no-key" \
   -d '{
           "input": ["hello", "world"],
           "model":"GPT-4",
+          "encoding_format": "float"
+  }'
+  ```
+
+- `input` as multimodal content
+
+  ```shell
+  curl http://localhost:9931/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer no-key" \
+  -d '{
+          "input": [
+              { "content": [
+                  { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/4AAQSkZJRg..." } },
+                  { "type": "text", "text": "Describe this image" }
+              ] },
+              { "content": [
+                  { "type": "text", "text": "hello" }
+              ] }
+          ],
           "encoding_format": "float"
   }'
   ```
@@ -1716,7 +1672,7 @@ See [Anthropic Messages API documentation](https://docs.anthropic.com/en/api/mes
 *Examples:*
 
 ```shell
-curl http://localhost:8080/v1/messages \
+curl http://localhost:9931/v1/messages \
   -H "Content-Type: application/json" \
   -H "x-api-key: your-api-key" \
   -d '{
@@ -1738,7 +1694,7 @@ Accepts the same parameters as `/v1/messages`. The `max_tokens` parameter is not
 *Example:*
 
 ```shell
-curl http://localhost:8080/v1/messages/count_tokens \
+curl http://localhost:9931/v1/messages/count_tokens \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gpt-4",
@@ -1754,17 +1710,147 @@ curl http://localhost:8080/v1/messages/count_tokens \
 {"input_tokens": 10}
 ```
 
+## TypeSafe-compatible API Endpoints
+
+### POST `/v1/systemone`: TypeSafe-compatible System One API
+
+Answers typed questions about a `state` with a decision model.
+
+Follows the [TypeSafe API](https://docs.typesafe.ai/api), streaming is not supported. Multimodal input is an extension to this API, see the [OpenJev multimodal API](https://jev-skills.github.io/openjev-multimodal/api) for reference.
+
+*Options:*
+
+`state`: The content to evaluate. Can be a string, an object or an array. A value that is not a string is given to the model as JSON text. For lfm2-d1 and lfm2-d1-omni, it can be `null`, for example to ask about images only.
+
+`files`: Optional. An array of input files, the maximum number may be limited depending on the model. Each one is a data URL (`data:image/...;base64,...`). For audio-capable models, it can be audio clips (`data:audio/...;base64,...`). See the image input section below.
+
+`images`: Optional. An alias of `files`.
+
+`questions`: An object that maps a question id to a question. Each question has these fields:
+
+- `type`: One of `choice`, `score`, `noul`.
+- `instructions`: The question. Can be a string, an object or an array.
+- `criteria`: The possible answers, the shape depends on `type`:
+  - `choice`: An object that maps each option to its description. The description can be `null`.
+  - `score`: An array of 2 to 10 level descriptions, lowest level first.
+  - `noul`: Optional. An object with the descriptions of `true` and `false`.
+
+The questions of a request are answered independently, an answer does not depend on the other questions. The exception is clef: it reads all the questions in one prompt and decides them jointly.
+
+The number of options of a `choice` question is limited by the model, for example: 52 for openjev, 255 for laya, clef, pplx-decider, vllm-decision2, vllm-d3, lfm2-d1 and lfm2-d1-omni. For laya, long questions and options are truncated to the token budget the model was trained with.
+
+For laya, clef, vllm-d3 and lfm2-d1-omni, the whole prompt is evaluated in one batch: it must fit in `--ubatch-size`. An lfm2-d1-omni prompt is cut to 16384 tokens. For vllm-decision2, the options of a question and the end of the prompt must fit in one batch. A server that runs clef only serves this endpoint, text generation is not available.
+
+*Image input:*
+
+Image input needs a model that supports it (for example: openjev, clef, pplx-decider, vllm-d3, lfm2-d1, lfm2-d1-omni) and its multimodal projector, see `--mmproj`.
+
+Images can be given in two ways, and both can be used in the same request:
+
+- The `files` field, or its alias `images`.
+- A `state` made of chat messages, either an array of messages or an object with a `messages` array. An `image_url` part in the `content` of a message is taken as an image, in the same format as chat completions. Only data URLs are accepted. For lfm2-d1-omni, an `input_audio` part is taken as an audio clip, as base64 data.
+
+All the images are placed before the state in the prompt, the ones from `files` and `images` first. The image parts are removed from the state.
+
+*Response:*
+
+`answers`: An object that maps each question id to its answer. The fields depend on the question type:
+
+- `choice`:
+  - `choice`: The option with the highest probability.
+  - `probabilities`: The probability of each option, they sum to 1.
+  - `confidence`: A value from 0 to 1, where 0 means all options are equally likely.
+- `score`:
+  - `score`: The expected level index, weighted by probability. It can be between two levels.
+  - `legend`: The description of each level index.
+  - `probabilities`: The probability of each level index, they sum to 1.
+  - `confidence`: A value from 0 to 1.
+- `noul`:
+  - `noul`: The probability that the answer is true.
+
+`usage`: `input_tokens` is the number of prompt tokens of all questions. `output_tokens` is always 0.
+
+The probabilities are scaled with the temperatures stored in the model file. They are not guaranteed to be calibrated for your data.
+
+*Examples:*
+
+```shell
+curl http://127.0.0.1:9931/v1/systemone \
+    -H "Content-Type: application/json" \
+    -d '{
+        "state": "Customer message: I was charged twice for my order last week and nobody has replied.",
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": "Which team should handle this?",
+                "criteria": {"billing": null, "shipping": null, "technical": null}
+            },
+            "angry": {
+                "type": "noul",
+                "instructions": "Is the customer angry?"
+            },
+            "urgency": {
+                "type": "score",
+                "instructions": "How urgent is this?",
+                "criteria": ["can wait", "this week", "today", "right now"]
+            }
+        }
+    }' | jq
+```
+
+Response (values are shortened):
+
+```json
+{
+  "model": "openjev",
+  "answers": {
+    "route": {
+      "type": "choice",
+      "choice": "billing",
+      "probabilities": {"billing": 0.9998, "shipping": 0.0001, "technical": 0.0001},
+      "confidence": 0.9997
+    },
+    "angry": {
+      "type": "noul",
+      "noul": 0.6328
+    },
+    "urgency": {
+      "type": "score",
+      "score": 2.0858,
+      "legend": {"0": "can wait", "1": "this week", "2": "today", "3": "right now"},
+      "probabilities": {"0": 0.0023, "1": 0.116, "2": 0.6753, "3": 0.2064},
+      "confidence": 0.673
+    }
+  },
+  "usage": {
+    "input_tokens": 239,
+    "output_tokens": 0
+  }
+}
+```
+
+Example with an image:
+
+```shell
+curl http://127.0.0.1:9931/v1/systemone \
+    -H "Content-Type: application/json" \
+    -d '{
+        "state": "The document was received by the accounting team this morning.",
+        "images": ["data:image/jpeg;base64,/9j/4AAQSkZJRg..."],
+        "questions": {
+            "has_table": {
+                "type": "noul",
+                "instructions": "Does the image contain a table?"
+            }
+        }
+    }' | jq
+```
+
+An invalid request returns the error `400`. A model that is not a decision model returns the error `501`. A request with images returns the error `501` if the model does not support image input, or if no multimodal projector is loaded.
+
 ## Server tools
 
 The server exposes a REST API under `/tools` that allows the Web UI to call server tools. This endpoint is intended to be used internally by the Web UI and subject to change or to be removed in the future.
-
-**Please do NOT use this endpoint in a downstream application**
-
-For further documentation about this endpoint, please refer to [server internal documentation](./README-dev.md)
-
-## Server built-in tools
-
-The server exposes a REST API under `/tools` that allows the Web UI to call built-in tools. This endpoint is intended to be used internally by the Web UI and subject to change or to be removed in the future.
 
 **Please do NOT use this endpoint in a downstream application**
 
@@ -1950,6 +2036,37 @@ Note:
     - If a model is running but updated or removed from the source, it will be unloaded
     - If a model is not running, it will be added or updated according to the source
 2. When the model is loaded, the info from `/v1/models` is forwarded to router's `/v1/models`. This includes metadata about the model and the runtime instance.
+
+Each object in `data` has the same `architecture` object as [`GET /v1/models`](#get-v1models-openai-compatible-model-info-api) of a direct server. The server computes both arrays offline. It does not load the model, download files, or run inference. `output_modalities` comes from the GGUF metadata. `input_modalities` comes from the projector file. A native decision model shows `decisions` before its first load, after unload, and while it sleeps:
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "my-decision-model",
+      "object": "model",
+      "tags": ["local"],
+      "architecture": {
+        "input_modalities": ["text"],
+        "output_modalities": ["decisions"]
+      },
+      "status": {
+        "value": "unloaded"
+      }
+    }
+  ]
+}
+```
+
+The values work like this:
+
+- A loaded model reports both arrays. Its values replace the cached values in full.
+- The cache keeps the values across sleep and unload. A known decision model stays advertised.
+- Before the first report, the values come from the offline computation.
+- Offline computation cannot see video. Only a loaded model reports `video` in `input_modalities`.
+- If the metadata or the model file is not available, both arrays are `["text"]`.
+- A source or preset refresh computes both arrays again. A replaced model does not keep old values.
 
 The `status` object can be:
 

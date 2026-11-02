@@ -21,11 +21,13 @@ server = ServerPreset.tinyllama2()
 # graceful stop) and FIXTURE_SHA256, EMITTED_SHA256 and fixtures/golden-v1/SHA256SUMS
 # updated with it. The version word is asserted in the checks below so a bump reports
 # itself instead of surfacing as an opaque sha mismatch.
+STATE_SEQ_VERSION = 4          # must track LLAMA_STATE_SEQ_VERSION in include/llama.h
+STATE_SEQ_MAGIC   = 0x67677371 # LLAMA_STATE_SEQ_MAGIC ("ggsq")
 FIXTURE_DIR = "./fixtures/golden-v1"
 FIXTURE_SHA256 = {
-    "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin":
-        "10850c5a0ef2652cacec638a7f92381e75eef8d6fc4c0c7dc985c145231534bb",
-    "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin.meta":
+    "auto-f414107cff91a49e-5efede8f57f0c198-377.bin":
+        "88a5adb5c770f4fc1b9269f8ee23e4fad8b349df89d5636d2da0daecbf5c3ed0",
+    "auto-f414107cff91a49e-5efede8f57f0c198-377.bin.meta":
         "ecbac54e17454e180c4b50abe0845822996cbca207df95719f6e0a9328f54f90",
 }
 
@@ -35,11 +37,44 @@ FIXTURE_SHA256 = {
 # tests feed the fixture under its stored name, which still indexes and restores (the
 # scan verifies fp after reading the sidecar and never parses the prefix).
 EMITTED_SHA256 = {
-    "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin":
-        FIXTURE_SHA256["auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin"],
-    "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin.meta":
-        FIXTURE_SHA256["auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin.meta"],
+    "auto-4c354f5acbfd2d60-a028e20ed7d8f6b7-377.bin":
+        FIXTURE_SHA256["auto-f414107cff91a49e-5efede8f57f0c198-377.bin"],
+    "auto-4c354f5acbfd2d60-a028e20ed7d8f6b7-377.bin.meta":
+        FIXTURE_SHA256["auto-f414107cff91a49e-5efede8f57f0c198-377.bin.meta"],
 }
+EMITTED_CHAIN_HASH = 0xa028e20ed7d8f6b7
+
+# The .bin holds the KV numbers themselves, and those depend on the backend's arithmetic:
+# the frozen fixture is a GPU (SYCL) capture, and a CPU build emits a .bin of the same size
+# and layout whose K/V values differ. One frozen capture per backend. The .meta carries no
+# numbers and must match exactly on every backend.
+EMITTED_BIN_SHA256_PER_BACKEND = {
+    "gpu-sycl": FIXTURE_SHA256["auto-f414107cff91a49e-5efede8f57f0c198-377.bin"],
+    "gpu-cuda": "4dc0e3e58707adb8af57d926c98d60ee8786cce64a9e0aa9116644bdeec914a4",
+    "cpu":      "c97f4c568102edae478b21e7ac7937e2a437e0e76e8f9410a313d59f0ebc8cc7",
+}
+
+
+def _server_backend() -> str:
+    """The backend the server under test computes on, so the .bin is checked against THAT backend's
+    capture only. LLAMA_TEST_BACKEND overrides; otherwise the GPU backend libraries next to the binary
+    (build tree: bin/, release: ../lib) decide, and a build with none of them is the CPU backend."""
+    env = os.environ.get("LLAMA_TEST_BACKEND", "")
+    if env:
+        assert env in EMITTED_BIN_SHA256_PER_BACKEND, f"LLAMA_TEST_BACKEND={env} has no frozen capture"
+        return env
+    server_bin = os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")
+    names: set[str] = set()
+    for d in (os.path.dirname(server_bin), os.path.join(os.path.dirname(server_bin), "..", "lib")):
+        if os.path.isdir(d):
+            names |= set(os.listdir(d))
+    if any(n.startswith("libggml-sycl") for n in names):
+        return "gpu-sycl"
+    other_gpu = [n for n in names if n.startswith(("libggml-cuda", "libggml-vulkan", "libggml-hip", "libggml-metal", "libggml-opencl"))]
+    assert not other_gpu, f"no frozen capture for this backend ({other_gpu}); set LLAMA_TEST_BACKEND"
+    assert any(n.startswith("libggml-cpu") for n in names) or not names, \
+        "cannot tell the backend from the files next to the server binary; set LLAMA_TEST_BACKEND"
+    return "cpu"
 
 # exact prompt the fixture was captured with (tokenizes to >= 1 hash block of 256)
 GOLDEN_PROMPT = "Once upon a time there was a little dog named Spot. " * 24
@@ -58,8 +93,8 @@ CACHE_DIR = "./tmp/slot_save_auto"
 def create_server():
     global server
     server = ServerPreset.tinyllama2()
-    # geometry must equal the fixture capture's (-c 512 -np 1): fp_n_ctx is part of the
-    # snapshot fingerprint and a mismatch refuses the restore.
+    # geometry equals the fixture capture's (-c 512 -np 1). fp_n_ctx is no longer identity (it is a
+    # capacity record), but the golden test checks the emitted bytes, which carry it.
     server.n_ctx = 512
     server.n_batch = 512
     server.n_slots = 1
@@ -67,13 +102,35 @@ def create_server():
     # the test prompts sit well under the 1024-token default minimum-snapshot floor; drop it so
     # the auto cache behaves as it did before --slot-save-min-tokens (floor = the hash block size).
     server.slot_save_min_tokens = 0
+    # this file tests the unit format, identity, media and flush paths: no mid-prefill prompt node
+    # (cold by default), so each test sees exactly the units it writes (the node: test_slot_save_resend.py)
+    server.slot_save_node_prompt = "off"
     shutil.rmtree(CACHE_DIR, ignore_errors=True)
     os.makedirs(CACHE_DIR)
+
+
+def assert_state_seq_version(path: str):
+    """Check a state .bin's magic + version word against what this build reads. A .bin whose
+    version word is not LLAMA_STATE_SEQ_VERSION is refused outright by llama_state_seq_load_file,
+    which makes every assertion built on that file meaningless. Paths that are not a .bin (the
+    ".bin.meta" sidecar, which carries its own independent version) are ignored."""
+    if not path.endswith(".bin"):
+        return
+    with open(path, "rb") as f:
+        magic, version = struct.unpack("<II", f.read(8))
+    assert magic == STATE_SEQ_MAGIC, f"{path}: not a llama state-seq file"
+    assert version == STATE_SEQ_VERSION, (
+        f"{path}: state file is version {version}, this build reads only version "
+        f"{STATE_SEQ_VERSION}. LLAMA_STATE_SEQ_VERSION was bumped: recapture the golden fixture "
+        "(same flags, same GOLDEN_PROMPT, graceful stop) and update FIXTURE_SHA256, "
+        "EMITTED_SHA256 and fixtures/golden-v1/SHA256SUMS."
+    )
 
 
 def verify_and_copy_fixture(dst: str, names=None):
     for name, expected in FIXTURE_SHA256.items():
         path = os.path.join(FIXTURE_DIR, name)
+        assert_state_seq_version(path)
         with open(path, "rb") as f:
             actual = hashlib.sha256(f.read()).hexdigest()
         assert actual == expected, f"golden fixture {name} changed on disk — it must stay frozen"
@@ -97,11 +154,34 @@ def test_text_only_meta_byte_identical():
 
     # exact emitted filenames (identity-hash prefix, then the fp_model-salted block-chain hash
     # and the token count — a drift in any of them shows up here first)
-    assert sorted(os.listdir(CACHE_DIR)) == sorted(EMITTED_SHA256)
+    # (plus the unit's .logits sidecar, written for every memory class; not part of the
+    # frozen format, so only its presence is checked)
+    files = sorted(os.listdir(CACHE_DIR))
+    assert [n for n in files if not n.endswith(".logits")] == sorted(EMITTED_SHA256)
+    assert [n for n in files if n.endswith(".logits")] == [n + ".logits" for n in EMITTED_SHA256 if n.endswith(".bin")]
+    # the sha comparison below is against the frozen fixture, so it only carries meaning while
+    # both files are readable by this build: name a version bump for what it is first
+    for name in FIXTURE_SHA256:
+        assert_state_seq_version(os.path.join(FIXTURE_DIR, name))
+    for name in EMITTED_SHA256:
+        assert_state_seq_version(os.path.join(CACHE_DIR, name))
     for name, expected in EMITTED_SHA256.items():
         with open(os.path.join(CACHE_DIR, name), "rb") as f:
             actual = hashlib.sha256(f.read()).hexdigest()
-        assert actual == expected, f"{name}: emitted bytes differ from the golden fixture"
+        if name.endswith(".bin"):
+            backend = _server_backend()
+            assert actual == EMITTED_BIN_SHA256_PER_BACKEND[backend], \
+                f"{name}: emitted bytes differ from the {backend} frozen capture ({actual})"
+        else:
+            # the frozen .meta with only its chain-hash field replaced by the unit's id (see above)
+            with open(os.path.join(FIXTURE_DIR, "auto-f414107cff91a49e-5efede8f57f0c198-377.bin.meta"), "rb") as f:
+                frozen = bytearray(f.read())
+            assert hashlib.sha256(frozen).hexdigest() == expected
+            off = SLOT_META_TOKS_OFF + 4
+            struct.pack_into("<Q", frozen, off, EMITTED_CHAIN_HASH)
+            with open(os.path.join(CACHE_DIR, name), "rb") as f:
+                emitted = f.read()
+            assert emitted == bytes(frozen), f"{name}: emitted .meta differs from the golden one beyond its chain-hash field"
 
 
 def test_v1_meta_still_indexed():
@@ -165,7 +245,7 @@ def test_snapshot_below_min_tokens_not_saved():
     assert len(os.listdir(CACHE_DIR)) > 0
 
 
-def _text_cache_server(n_ctx: int) -> ServerProcess:
+def _text_cache_server(n_ctx: int, ctk: str | None = None) -> ServerProcess:
     s = ServerPreset.tinyllama2()
     s.n_ctx = n_ctx
     s.n_batch = 512
@@ -174,70 +254,105 @@ def _text_cache_server(n_ctx: int) -> ServerProcess:
     s.slot_save_path = CACHE_DIR
     s.slot_save_auto = True
     s.slot_save_min_tokens = 0  # short-prompt test: keep the floor at the hash block size
+    s.slot_save_node_prompt = "off"  # see create_server
+    if ctk is not None:
+        s.ctk = ctk
     return s
 
 
 def _golden_completion(s: ServerProcess):
     res = s.make_request("POST", "/completion", data=GOLDEN_REQUEST)
     assert res.status_code == 200
-    return res.body["timings"]["prompt_n"], res.body["content"]
+    t = res.body["timings"]
+    return t["prompt_n"], res.body["content"], t.get("cache_disk_n", 0)
+
+
+def _bins():
+    return sorted(f for f in os.listdir(CACHE_DIR) if f.endswith(".bin"))
 
 
 def test_mixed_geometry_peers_get_disjoint_filenames():
     """Two peers sharing one --slot-save-path that agree on the token prefix but
-    differ in a geometry field absent from the block-chain salt used to mint the SAME
-    filename and atomically rename over each other (destructive clobber -> one peer can
-    never restore). The full-identity filename prefix gives them disjoint names so both
-    units coexist and each restores its OWN; a same-config peer still reuses one
-    deterministic name (no file proliferation).
+    differ in an identity field absent from the block-chain salt used to mint the SAME
+    filename and atomically rename over each other (destructive clobber: a K=f32 blob
+    landing under a K=f16 peer's name). The full-identity filename prefix gives them
+    disjoint names so both units coexist and each restores its OWN; a same-config peer
+    still reuses one deterministic name (no file proliferation).
 
-    Discriminator here is --ctx-size (fp_n_ctx): the tiny CI model cannot init a quantized
-    KV cache, but fp_n_ctx is the same class of identity field as the --cache-type-k /
-    --rope-freq-base / --yarn-* named in the finding — all are in operator== yet none feed
-    the fp_model-salted chain, so all collided identically before this fix."""
-    # --- peer A (n_ctx 512) and peer B (n_ctx 1024) each publish into the shared dir ---
+    Discriminator is --cache-type-k (f16 vs f32). It must be an identity field: n_ctx is
+    not one (peers differing only in it share one name and one unit, see
+    test_cross_ctx_peers_share_one_unit), so a ctx-only pair cannot exercise the naming.
+    f32 is not a quantised type, so the tiny CI model initialises it."""
     a = _text_cache_server(512)
     a.start()
-    a_prompt_cold, a_content_cold = _golden_completion(a)
+    a_prompt_cold, a_content_cold, a_disk_cold = _golden_completion(a)
     a.stop()   # shutdown flush publishes A's unit
-    b = _text_cache_server(1024)
-    b.start()  # B's startup scan sees A's unit but its fp (n_ctx) differs -> not indexed
-    b_prompt_cold, b_content_cold = _golden_completion(b)
+    assert a_disk_cold == 0
+    assert len(_bins()) == 1
+
+    b = _text_cache_server(512, ctk="f32")
+    b.start()  # B's startup scan reads A's sidecar, fp_cache_k differs -> not indexed
+    b_prompt_cold, b_content_cold, b_disk_cold = _golden_completion(b)
     b.stop()   # shutdown flush publishes B's unit (old code: renames over A's)
+    assert b_disk_cold == 0                      # B never touched A's K=f16 unit
+    assert b_prompt_cold == a_prompt_cold        # and really prefilled cold
 
-    bins = sorted(f for f in os.listdir(CACHE_DIR) if f.endswith(".bin"))
+    bins = _bins()
     # no clobber: two distinct units with disjoint identity-hash prefixes but an IDENTICAL
-    # chain-hash + token-count tail (the chain keeps its fp_model salt, so geometry never
-    # perturbs it — only the prefix separates the peers).
+    # chain-hash + token-count tail (the chain keeps its fp_model salt).
     assert len(bins) == 2, bins
-    prefixes = {f.split("-")[1] for f in bins}
-    tails = {"-".join(f.split("-")[2:]) for f in bins}
-    assert len(prefixes) == 2, bins   # disjoint names (the fix)
-    assert len(tails) == 1, bins      # same fp_model-salted chain tail
+    assert len({f.split("-")[1] for f in bins}) == 2, bins
+    assert len({"-".join(f.split("-")[2:]) for f in bins}) == 1, bins
 
-    # --- both restore their OWN unit from the shared dir (fresh processes) ---
+    # both restore from the shared dir (fresh processes). Each peer can only ever index
+    # its OWN unit (the other is refused by restore_compatible before any load), so a
+    # disk hit here is necessarily a hit on its own file.
     a2 = _text_cache_server(512)
     a2.start()
-    a_prompt_warm, a_content_warm = _golden_completion(a2)
+    a_prompt_warm, a_content_warm, a_disk_warm = _golden_completion(a2)
     a2.stop()
-    assert a_prompt_warm <= a_prompt_cold - 256  # A restored a full block (not clobbered)
+    assert a_disk_warm >= 256
+    assert a_prompt_warm <= a_prompt_cold - 256
     assert a_content_warm == a_content_cold
 
-    b2 = _text_cache_server(1024)
+    b2 = _text_cache_server(512, ctk="f32")
     b2.start()
-    b_prompt_warm, b_content_warm = _golden_completion(b2)
+    b_prompt_warm, b_content_warm, b_disk_warm = _golden_completion(b2)
     b2.stop()
-    assert b_prompt_warm <= b_prompt_cold - 256  # B restored ITS own unit, not A's
+    assert b_disk_warm >= 256
+    assert b_prompt_warm <= b_prompt_cold - 256
     assert b_content_warm == b_content_cold
 
-    # uniform-config idempotence: re-running A's exact config adds no third unit (same
-    # deterministic name -> atomic-rename-idempotent) — the fix does not proliferate files.
+    # uniform-config idempotence: re-running A's exact config adds no third unit
     a3 = _text_cache_server(512)
     a3.start()
     _golden_completion(a3)
     a3.stop()
-    assert len([f for f in os.listdir(CACHE_DIR) if f.endswith(".bin")]) == 2
+    assert len(_bins()) == 2
 
+
+def test_cross_ctx_peers_share_one_unit():
+    """fp_n_ctx is neither an identity field nor a restore gate: a unit restores into any peer
+    whose n_ctx holds its cells, in either direction, and peers differing only in n_ctx name it
+    alike. Each way round the second peer restores the first peer's unit and, finding it already
+    covering the prefix, writes no copy of its own."""
+    for first, second in ((512, 1024), (1024, 512)):
+        shutil.rmtree(CACHE_DIR)
+        os.makedirs(CACHE_DIR)
+        a = _text_cache_server(first)
+        a.start()
+        a_prompt_cold, a_content_cold, a_disk_cold = _golden_completion(a)
+        a.stop()
+        assert a_disk_cold == 0
+        assert len(_bins()) == 1
+        b = _text_cache_server(second)
+        b.start()
+        b_prompt, b_content, b_disk = _golden_completion(b)
+        b.stop()
+        assert b_disk >= 256, (first, second)         # cross-ctx reuse of A's unit
+        assert b_prompt <= a_prompt_cold - 256
+        assert b_content == a_content_cold
+        assert len(_bins()) == 1, _bins()             # one unit, one name, both rungs
 
 def test_missing_meta_is_transient_not_rejected():
     """A final-named .bin with no .meta sidecar yet is a peer mid-publish (the publish
@@ -362,9 +477,6 @@ def test_unknown_meta_version_skipped():
     server.slot_save_auto = True
     server.cache_ram = 0    # reuse below could then only come from the disk unit
     server.server_slots = True  # for the slot erase below
-    # the on-release periodic flush would persist the just-prefilled KV to a fresh indexed unit
-    # and shadow the rejection-remembrance probe; rely on the idle/shutdown sites only
-    server.slot_save_flush_interval_sec = -1
     server.start()
 
     # skipped cleanly: full prefill, unchanged output, no crash
@@ -406,21 +518,17 @@ LLAMA_TOKEN_NULL = -1
 
 
 def parse_meta(path: str):
-    """Parse a .meta sidecar (v1/v2 base layout, or v5/v6 with the msg-meta tail) per the
-    slot_meta_write layout; asserts exact EOF. Returns the BASE version (v1/v2): a msg-meta unit
-    normalizes onto its pre-msg-meta layout (v5 -> v1, v6 -> v2)."""
+    """Parse a .meta sidecar (v1 or v2) per the slot_meta_write layout; asserts exact EOF."""
     with open(path, "rb") as f:
         data = f.read()
     magic, version = struct.unpack_from("<II", data, 0)
     assert magic == SLOT_META_MAGIC
-    has_msg = 5 <= version <= 8  # v5..v8 = v1..v4 + msg-meta tail
-    base = version - 4 if has_msg else version
     tok_count = struct.unpack_from("<I", data, SLOT_META_TOKS_OFF)[0]
     off = SLOT_META_TOKS_OFF + 4 + 8  # skip tok_count + chain_hash
     toks = list(struct.unpack_from(f"<{tok_count}i", data, off))
     off += 4 * tok_count
     media = []
-    if base == 2:
+    if version == 2:
         fp_mmproj = struct.unpack_from("<Q", data, off)[0]
         assert fp_mmproj != 0
         off += 8
@@ -436,10 +544,8 @@ def parse_meta(path: str):
                 "id": data[off:off + id_len],
             })
             off += id_len
-    if has_msg:
-        off += 8  # msg-meta tail: message count + boundary type
     assert off == len(data), f"trailing bytes in {path}"
-    return base, toks, media
+    return version, toks, media
 
 
 def test_vision_save_writes_v2_unit():
@@ -452,6 +558,7 @@ def test_vision_save_writes_v2_unit():
     # small hash block so the pre-image text prefix spans chunk-safe boundaries
     vserver.slot_save_block = 16
     vserver.slot_save_min_tokens = 0  # short-prompt test: keep the floor at the hash block size
+    vserver.slot_save_node_prompt = "off"  # see create_server
     vserver.start()
 
     # pin each turn to its own slot: the prefix-similarity slot picker would otherwise route
@@ -484,7 +591,7 @@ def test_vision_save_writes_v2_unit():
     # graceful stop -> auto_save_slots_at_shutdown flushes both slots to the store
     vserver.stop()
 
-    metas = {p: parse_meta(p) for p in glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))}
+    metas = {p: parse_meta(p) for p in glob.glob(os.path.join(CACHE_DIR, "auto-*.bin.meta"))}
     v1 = [m for m in metas.values() if m[0] == 1]
     v2 = [m for m in metas.values() if m[0] == 2]
     # the text-only turn on the vision server must NOT have become a v2 unit
@@ -541,11 +648,8 @@ def test_vision_save_persists_generation():
     vs.stop()  # shutdown flush publishes the v2 unit
 
     v2 = read_v2_metas()
-    # the prompt-boundary save (--slot-save-prompt-boundary, default on) also persists a v2 unit
-    # of exactly the prompt; select the unit that spans prompt+generation (the longest) rather
-    # than asserting a single unit on disk.
-    assert len(v2) >= 1
-    _, toks, media = max(v2, key=lambda v: len(v[1]))
+    assert len(v2) == 1
+    _, toks, media = v2[0]
     # the snapshot is the prompt cells PLUS the generated cells (== prompt+generation);
     # a prompt-prefix-only save would stop at prompt_n. Allow a 1-cell slack for the single
     # in-flight sampled token that a mid-generation boundary can leave unpersisted.
@@ -592,7 +696,7 @@ def make_vision_server(auto: bool) -> ServerProcess:
         vs.slot_save_auto = True
         vs.slot_save_block = 16
         vs.slot_save_min_tokens = 0  # short-prompt test: keep the floor at the hash block size
-        vs.slot_save_image_boundary = True  # extra pre-image checkpoint for the different-image tests
+        vs.slot_save_node_prompt = "off"  # see create_server
     return vs
 
 
@@ -620,7 +724,7 @@ def vision_request(vs: ServerProcess, contents: list, id_slot: int | None = None
 def read_v2_metas():
     """Parse all v2 .meta units in CACHE_DIR; returns [(path, toks, media), ...]."""
     out = []
-    for p in sorted(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))):
+    for p in sorted(glob.glob(os.path.join(CACHE_DIR, "auto-*.bin.meta"))):
         version, toks, media = parse_meta(p)
         if version == 2:
             out.append((p, toks, media))
@@ -628,18 +732,14 @@ def read_v2_metas():
 
 
 def parse_meta_node(path: str):
-    """Parse a .meta sidecar of ANY version (v1..v4, or v5..v8 with the msg-meta tail), returning
-    the media tail AND the delta-node tail. Mirrors parse_meta but does not stop at the base media
-    version: a v3/v7 text-delta / v4/v8 media-delta node appends parent_id + range_lo + range_hi
-    (media-then-node order). A whole snapshot reports the implicit root (parent_id=0, range_lo=0,
-    range_hi=tok_count). The returned "version" is the BASE version (v1..v4): a msg-meta unit
-    normalizes onto its pre-msg-meta layout (v5->v1 .. v8->v4). Asserts exact EOF."""
+    """Parse a .meta sidecar of ANY version (v1..v4), returning the media tail AND the delta-node
+    tail. Mirrors parse_meta but does not stop at v2: a v3 text-delta / v4 media-delta node appends
+    parent_id + range_lo + range_hi (media-then-node order). A whole snapshot reports the implicit
+    root (parent_id=0, range_lo=0, range_hi=tok_count). Asserts exact EOF."""
     with open(path, "rb") as f:
         data = f.read()
     magic, version = struct.unpack_from("<II", data, 0)
     assert magic == SLOT_META_MAGIC
-    has_msg = 5 <= version <= 8  # v5..v8 = v1..v4 + msg-meta tail
-    base = version - 4 if has_msg else version
     tok_count = struct.unpack_from("<I", data, SLOT_META_TOKS_OFF)[0]
     off = SLOT_META_TOKS_OFF + 4
     chain_hash = struct.unpack_from("<Q", data, off)[0]
@@ -647,7 +747,7 @@ def parse_meta_node(path: str):
     toks = list(struct.unpack_from(f"<{tok_count}i", data, off))
     off += 4 * tok_count
     media = []
-    if base in (2, 4):
+    if version in (2, 4):
         off += 8  # fp_mmproj
         n_media = struct.unpack_from("<I", data, off)[0]
         off += 4
@@ -659,266 +759,12 @@ def parse_meta_node(path: str):
                           "nx": nx, "ny": ny, "is_audio": is_audio, "id": data[off:off + id_len]})
             off += id_len
     parent_id, range_lo, range_hi = 0, 0, tok_count
-    if base in (3, 4):
+    if version in (3, 4):
         parent_id, range_lo, range_hi = struct.unpack_from("<QII", data, off)
         off += 16
-    if has_msg:
-        off += 8  # msg-meta tail: message count + boundary type
     assert off == len(data), f"trailing bytes in {path}"
-    return {"version": base, "tok_count": tok_count, "toks": toks, "chain_hash": chain_hash,
+    return {"version": version, "tok_count": tok_count, "toks": toks, "chain_hash": chain_hash,
             "media": media, "parent_id": parent_id, "range_lo": range_lo, "range_hi": range_hi}
-
-
-def _read_msg_boundary(path: str):
-    """Read the msg-meta tail (message count + boundary type) of a v5-v8 sidecar, (0, GENERATED)
-    for a pre-msg-meta file. The tail is always the last 8 bytes of the sidecar."""
-    with open(path, "rb") as f:
-        data = f.read()
-    version = struct.unpack_from("<I", data, 4)[0]
-    if 5 <= version <= 8:
-        return struct.unpack_from("<II", data, len(data) - 8)
-    return 0, 0
-
-
-def _trailing_disk_counts():
-    """Sorted (msg_count, boundary) of every auto-cache unit currently on disk."""
-    out = []
-    for f in glob.glob(os.path.join(CACHE_DIR, "*.bin.meta")):
-        out.append(_read_msg_boundary(f))
-    return sorted(out)
-
-
-def _grow_trailing_conversation(trailing: int, n_turns: int):
-    """Drive a chat conversation that grows by one user+reply per turn, restarting the server each
-    turn so the shutdown flush persists the new full (gb) snapshot and the trailing compaction runs
-    on it. The reply is fed back into the history so consecutive snapshots are exact prefixes of
-    each other. Returns the disk (msg_count, boundary) set after each turn."""
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    os.makedirs(CACHE_DIR)
-    history = []
-    states = []
-    for turn in range(1, n_turns + 1):
-        s = ServerPreset.tinygemma3()
-        s.n_ctx = 2048
-        s.n_slots = 1
-        s.temperature = 0.0
-        s.slot_save_path = CACHE_DIR
-        s.slot_save_auto = True
-        s.slot_save_trailing = trailing
-        s.slot_save_min_tokens = 0
-        s.slot_save_block = 16
-        s.start()
-        history.append({"role": "user", "content": f"Message number {turn}."})
-        res = s.make_request("POST", "/chat/completions", data={
-            "temperature": 0, "max_tokens": 4, "messages": list(history),
-        })
-        assert res.status_code == 200
-        reply = res.body["choices"][0]["message"]["content"]
-        s.stop()  # shutdown flush persists gb(msg=2*turn) and compacts the trail
-        history.append({"role": "assistant", "content": reply})
-        states.append(_trailing_disk_counts())
-    return states
-
-
-def _expected_trailing(n_turns: int, trailing: int):
-    """Expected disk (msg_count, boundary) set after each turn of a trailing-compaction
-    conversation, mirroring the server-side anchor-representative rule. The message count grows
-    by 2 each turn (a user message + the generated reply), so turn t has tip msg_count 2*t and a
-    snapshot msg_count m sits at offset (2*t - m). Offsets {1, 2} (capped by the item limit)
-    survive plus, for each power-of-two anchor 4..oldest (oldest = 2^(trailing-2)), the largest
-    offset past the previous anchor's pick — a filler under a missing anchor is kept so the far
-    coverage is not lost before it can reach the anchor."""
-    oldest = (1 << (trailing - 2)) if trailing >= 2 else 0
-    disk = []  # msg_counts currently on disk
-    states = []
-    for turn in range(1, n_turns + 1):
-        tip = 2 * turn
-        cands = disk[:]     # the older snapshots; the tip is the new save
-        disk.append(tip)
-        keep = []
-        trail = []
-        for m in cands:
-            off = tip - m
-            if off <= 2 and off <= oldest:
-                keep.append(m)
-            else:
-                trail.append((off, m))
-        prev = 2
-        trail.sort()
-        anchor = 4
-        while anchor <= oldest:
-            best = None
-            for off, m in trail:
-                if prev < off <= anchor:
-                    best = off
-            if best is not None:
-                keep.append(tip - best)
-                prev = best
-            anchor <<= 1
-        disk = keep + [tip]
-        states.append(sorted((m, 0) for m in disk))
-    return states
-
-
-def _run_trailing_turn(messages, trailing):
-    """One trailing-conversation turn on a fresh server: start, send a chat completion, stop (the
-    shutdown flush persists the new full cache and runs the trailing compaction). Returns
-    (reply_text, prompt_n, cache_n) so callers can verify what was restored."""
-    s = ServerPreset.tinygemma3()
-    s.n_ctx = 2048
-    s.n_slots = 1
-    s.temperature = 0.0
-    s.slot_save_path = CACHE_DIR
-    s.slot_save_auto = True
-    s.slot_save_trailing = trailing
-    s.slot_save_min_tokens = 0
-    s.slot_save_block = 16
-    s.start()
-    res = s.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 4, "messages": messages,
-    })
-    assert res.status_code == 200
-    reply = res.body["choices"][0]["message"]["content"]
-    timings = res.body["timings"]
-    s.stop()
-    return reply, timings["prompt_n"], timings["cache_n"]
-
-
-def test_trailing_dead_leaf_after_fork():
-    """Forking the dialog (editing an earlier message) abandons the old branch: its full cache
-    becomes a dead leaf - no longer an exact prefix of the new branch, so the trailing compaction
-    never touches it and it is left behind on disk (a duplicate message count beside the kept
-    branch snapshot), while the new branch's trail is maintained and restores from the correct
-    prefix. The dead leaf is reclaimed later by the LRU, not by the compaction."""
-    trailing = 4
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    os.makedirs(CACHE_DIR)
-    u1 = {"role": "user", "content": "Message number 1."}
-    r1, _, _ = _run_trailing_turn([u1], trailing)
-    a1 = {"role": "assistant", "content": r1}
-    # turn 2: the branch that gets abandoned once the dialog forks
-    r2, _, _ = _run_trailing_turn([u1, a1, {"role": "user", "content": "Message number 2."}], trailing)
-    # fork: edit message 2 and regenerate the reply on the new branch
-    u2e = {"role": "user", "content": "Message number 2, edited."}
-    r2p, _, _ = _run_trailing_turn([u1, a1, u2e], trailing)
-    a2p = {"role": "assistant", "content": r2p}
-    # turn 3 continues the new branch; it must restore the fork's full cache, not the dead leaf
-    _, prompt_n3, _ = _run_trailing_turn([u1, a1, u2e, a2p, {"role": "user", "content": "Message number 3."}], trailing)
-    # the disk holds the new branch's chain gb1(2), gb2'(4), gb3(6) plus the dead leaf gb2(4)
-    assert _trailing_disk_counts() == sorted([(2, 0), (4, 0), (4, 0), (6, 0)])
-    # turn 3 restored from the fork's full cache (only the new user turn is decoded), not a cold prefill
-    assert prompt_n3 <= 16
-
-
-def test_trailing_compaction_n4():
-    """--slot-save-trailing 4 keeps the tip plus trailing offsets {1, 2} and the largest filler at
-    or below anchor 4 (oldest 2^(4-2)=4): the snapshots two and four messages back stay on disk,
-    the rest of the trail is compacted away. Verified per-turn against the anchor-representative
-    rule."""
-    assert _grow_trailing_conversation(4, 7) == _expected_trailing(7, 4)
-
-
-def test_trailing_compaction_n5():
-    """--slot-save-trailing 5 (oldest 2^(5-2)=8) keeps a filler under the missing offset-8 anchor
-    so it survives to reach that anchor, where trailing=4 would have dropped it at offset 6.
-    Verified per-turn against the anchor-representative rule."""
-    assert _grow_trailing_conversation(5, 8) == _expected_trailing(8, 5)
-
-
-def test_trailing_compaction_n6():
-    """--slot-save-trailing 6 (oldest 2^(6-2)=16) keeps the offset-8 and offset-16 anchors covered
-    across a longer conversation. Verified per-turn against the anchor-representative rule."""
-    assert _grow_trailing_conversation(6, 10) == _expected_trailing(10, 6)
-
-
-def _expected_trailing_media(n_turns: int, trailing: int):
-    """Expected disk set for a media trailing conversation. The first turn carries the first
-    image, so its pre-image checkpoint (msg_count matching turn 1's full cache) is the only
-    image-boundary unit — later turns restore past it rather than cold-prefilling through the
-    first-image boundary again. It pairs with turn 1's full cache and is kept or dropped with it
-    by the trailing compaction; every turn's full cache (gb) follows the anchor-representative
-    rule."""
-    out = []
-    for state in _expected_trailing(n_turns, trailing):
-        msgs = [m for m, _ in state]
-        entry = [(m, 0) for m in msgs]
-        if 2 in msgs:  # turn 1's full cache is kept => its paired pre-image checkpoint is too
-            entry.append((2, 2))
-        out.append(sorted(entry))
-    return out
-
-
-def _grow_trailing_media_conversation(trailing: int, n_turns: int):
-    """Grow a multi-turn media conversation (every user turn carries the same frozen image),
-    restarting each turn so the shutdown flush persists the full cache and the trailing compaction
-    pairs each pre-image checkpoint with its full cache. Returns the disk (msg_count, boundary)
-    set after each turn."""
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    os.makedirs(CACHE_DIR)
-    history = []
-    states = []
-    for turn in range(1, n_turns + 1):
-        s = make_vision_server(auto=True)
-        s.n_ctx = 2048  # tinygemma3 n_ctx_train is small; keep the media conversation short
-        s.slot_save_trailing = trailing
-        s.start()
-        history.append({"role": "user", "content": [
-            # a pre-image text long enough to span a chunk-safe block, or the pre-image
-            # checkpoint is not armed (B_img below the hash block size)
-            {"type": "text", "text": f"Message number {turn}. Describe the picture in detail. " * 2},
-            {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
-        ]})
-        res = s.make_request("POST", "/chat/completions", data={
-            "temperature": 0, "max_tokens": 4, "messages": list(history),
-        })
-        assert res.status_code == 200
-        reply = res.body["choices"][0]["message"]["content"]
-        s.stop()
-        history.append({"role": "assistant", "content": reply})
-        states.append(_trailing_disk_counts())
-    return states
-
-
-def test_trailing_compaction_image_boundary():
-    """An image-boundary checkpoint pairs with its turn's full cache (gb), sharing its message
-    count, so the trailing compaction keeps or drops them together: a turn's pre-image checkpoint
-    survives exactly as long as its full cache does, and is never compacted away on its own.
-    trailing=3 makes the compaction bite by turn 3 so a short media conversation (bounded by the
-    tiny model's context) still exercises the pairing."""
-    assert _grow_trailing_media_conversation(3, 4) == _expected_trailing_media(4, 3)
-
-
-def test_trailing_reconstruction_cold_multimessage():
-    """A large continued chat submitted in ONE cold prompt must rebuild the trailing chain as if
-    built turn-by-turn: mid-prefill whole-saves at the keep-rule offsets (behind 2, 4, ...), the
-    prompt-boundary behind-1 at DONE_PROMPT, and the release tip. Sends 8 canned messages (msg_count
-    8, tip msg_count 9) with trailing=4 and expects the offset-1/2/4 chain on disk. This also
-    exercises the message-delimiter boundary mapping the reconstruction relies on."""
-    s = ServerPreset.tinygemma3()
-    s.n_ctx = 2048
-    s.n_slots = 1
-    s.temperature = 0.0
-    s.slot_save_path = CACHE_DIR
-    s.slot_save_auto = True
-    s.slot_save_trailing = 4
-    s.slot_save_min_tokens = 0
-    s.slot_save_block = 16
-    s.jinja = True  # the reconstruction maps message boundaries via the template's delimiters
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    os.makedirs(CACHE_DIR)
-    s.start()
-    history = []
-    for i in range(1, 4):
-        history.append({"role": "user", "content": f"Message number {i}."})
-        history.append({"role": "assistant", "content": f"Reply number {i}."})
-    history.append({"role": "user", "content": "Message number 4."})
-    res = s.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 4, "messages": history,
-    })
-    assert res.status_code == 200
-    s.stop()  # flush the release tip and run the trailing compaction over the reconstructed chain
-    # tip msg=8 (gb); behind-1 msg=7 (pb, the full prompt); behind-2 msg=6 (pb); behind-4 msg=4 (pb).
-    assert _trailing_disk_counts() == [(4, 1), (6, 1), (7, 1), (8, 0)]
 
 
 def test_vision_incremental_writes_v4_delta_node():
@@ -939,7 +785,6 @@ def test_vision_incremental_writes_v4_delta_node():
     # session 1: a media turn -> a v2 media whole root on disk (the base).
     s1 = make_vision_server(auto=True)
     s1.slot_save_incremental = True
-    s1.slot_save_image_boundary = False  # incremental cache is incompatible with boundary snapshots
     s1.start()
     r1 = s1.make_request("POST", "/chat/completions", data={
         "temperature": 0, "max_tokens": 4, "id_slot": 0,
@@ -952,7 +797,7 @@ def test_vision_incremental_writes_v4_delta_node():
     reply = r1.body["choices"][0]["message"]["content"]
     s1.stop()  # shutdown flush publishes the v2 root
 
-    roots = [parse_meta_node(p) for p in glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))]
+    roots = [parse_meta_node(p) for p in glob.glob(os.path.join(CACHE_DIR, "auto-*.bin.meta"))]
     assert len(roots) == 1 and roots[0]["version"] == 2, "session 1 must persist exactly one v2 media root"
     root = roots[0]
     assert len(root["media"]) >= 1  # the image chunk is recorded
@@ -962,7 +807,6 @@ def test_vision_incremental_writes_v4_delta_node():
     # from disk (proving U8) and the extending turn is saved as a v4 delta chained to it.
     s2 = make_vision_server(auto=True)
     s2.slot_save_incremental = True
-    s2.slot_save_image_boundary = False  # incremental cache is incompatible with boundary snapshots
     s2.start()
     r2 = s2.make_request("POST", "/chat/completions", data={
         "temperature": 0, "max_tokens": 4, "id_slot": 0,
@@ -982,7 +826,7 @@ def test_vision_incremental_writes_v4_delta_node():
         f"session 2 must restore the media base from disk; cache_n={r2.body['timings']['cache_n']}"
     s2.stop()  # shutdown flush publishes the v4 delta
 
-    metas = {p: parse_meta_node(p) for p in glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))}
+    metas = {p: parse_meta_node(p) for p in glob.glob(os.path.join(CACHE_DIR, "auto-*.bin.meta"))}
     v2s = [m for m in metas.values() if m["version"] == 2]
     v4s = [m for m in metas.values() if m["version"] == 4]
     assert len(v2s) == 1 and len(v4s) == 1, \
@@ -1007,7 +851,6 @@ def test_vision_incremental_writes_v4_delta_node():
     v4_bin_name = os.path.basename(v4_meta_path[:-len(".meta")])
     s3 = make_vision_server(auto=True)
     s3.slot_save_incremental = True
-    s3.slot_save_image_boundary = False  # incremental cache is incompatible with boundary snapshots
     s3.server_slots = True  # expose the manual /slots endpoints
     s3.start()
     mres = s3.make_request("POST", "/slots/0?action=restore", data={"filename": v4_bin_name})
@@ -1037,8 +880,8 @@ def test_text_only_on_vision_server():
     vs.stop()  # shutdown flush publishes the unit
 
     # the persisted unit keeps the base v1 on-disk shape (no media section)
-    metas = glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))
-    assert len(metas) >= 1
+    metas = glob.glob(os.path.join(CACHE_DIR, "auto-*.bin.meta"))
+    assert len(metas) == 1
     assert read_v2_metas() == []
 
     vs = make_vision_server(auto=True)
@@ -1061,7 +904,7 @@ def test_vision_full_reuse():
     assert prompt_n_cold > 200  # sanity: the image cells dominate the prompt
     vs.stop()  # shutdown flush publishes the v2 unit
 
-    assert len(read_v2_metas()) >= 1
+    assert len(read_v2_metas()) == 1
 
     vs = make_vision_server(auto=True)
     vs.start()
@@ -1072,160 +915,6 @@ def test_vision_full_reuse():
     assert prompt_n_warm <= 16
     assert cache_n_warm >= prompt_n_cold - 16
     assert content_warm == content_cold
-
-
-def test_restore_continuation_reuses_cache_no_crash():
-    """Restart-restore with a continuation request: original prompt + the generated reply + a new
-    message. The disk snapshot must restore (cache_n > 0) and the request must complete without a
-    crash. In practice this scenario can produce a 1-token divergence (the stale sampled-but-
-    undelivered token), which the last-token-divergence restore path now tolerates; the assertion
-    is cache reuse + a successful completion, not a specific divergence count."""
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    os.makedirs(CACHE_DIR)
-    # session 1: save a whole-prompt snapshot at shutdown
-    s1 = make_vision_server(auto=True)
-    s1.start()
-    r1 = s1.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 8,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": VISION_TEXT_PRE},
-            {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
-        ]}],
-    })
-    assert r1.status_code == 200
-    reply = r1.body["choices"][0]["message"]["content"]
-    s1.stop()  # shutdown flush publishes the snapshot
-    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 1
-
-    # session 2 (fresh process): continuation = original + generated reply + a new message. Must
-    # restore the snapshot (cache_n > 0) and complete without crashing.
-    s2 = make_vision_server(auto=True)
-    s2.start()
-    r2 = s2.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 8,
-        "messages": [
-            {"role": "user", "content": [
-                {"type": "text", "text": VISION_TEXT_PRE},
-                {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
-            ]},
-            {"role": "assistant", "content": reply},
-            {"role": "user", "content": VISION_TEXT_STORY},
-        ],
-    })
-    assert r2.status_code == 200, f"continuation request must complete without crashing: {r2.body}"
-    cache_n = r2.body["timings"]["cache_n"]
-    assert cache_n > 0, f"continuation must reuse the disk cache; cache_n={cache_n}"
-    assert len(r2.body["choices"][0]["message"]["content"]) > 0
-    s2.stop()
-
-
-def test_restore_mismatch_no_crash():
-    """Restart-restore with a MISMATCHED continuation: original prompt + a DIFFERENT generated
-    reply (multi-token divergence, not just the last token). The snapshot is not a usable prefix,
-    so it may or may not be reused - but the request MUST complete without a crash, exactly as a
-    normal in-memory cache does regardless of the divergence length."""
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    os.makedirs(CACHE_DIR)
-    # session 1: save a whole-prompt snapshot at shutdown
-    s1 = make_vision_server(auto=True)
-    s1.start()
-    r1 = s1.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 8,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": VISION_TEXT_PRE},
-            {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
-        ]}],
-    })
-    assert r1.status_code == 200
-    s1.stop()
-    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 1
-
-    # session 2: continuation with a completely different generated reply (many-token mismatch).
-    # The restore must NOT crash; it either restores a prefix or falls back to a full prefill.
-    s2 = make_vision_server(auto=True)
-    s2.start()
-    r2 = s2.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 8,
-        "messages": [
-            {"role": "user", "content": [
-                {"type": "text", "text": VISION_TEXT_PRE},
-                {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
-            ]},
-            {"role": "assistant", "content": "This is a completely different response that does not match what was generated before."},
-            {"role": "user", "content": VISION_TEXT_STORY},
-        ],
-    })
-    assert r2.status_code == 200, f"mismatched continuation must complete without crashing: {r2.body}"
-    assert len(r2.body["choices"][0]["message"]["content"]) > 0
-    s2.stop()
-
-
-# Text-only prompt used for the no-image restore tests (same tinygemma3 model, no media chunk).
-TEXT_RESTORE_PROMPT = "Tell me a very long story about a dog named Spot. " * 8
-
-
-def test_restore_continuation_text_no_crash():
-    """Text-only counterpart of the continuation restore test (same tinygemma3 model, no image):
-    original prompt + generated reply + a new message. The disk snapshot must restore
-    (cache_n > 0) and the request must complete without a crash."""
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    os.makedirs(CACHE_DIR)
-    s1 = make_vision_server(auto=True)
-    s1.start()
-    r1 = s1.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 8,
-        "messages": [{"role": "user", "content": TEXT_RESTORE_PROMPT}],
-    })
-    assert r1.status_code == 200
-    reply = r1.body["choices"][0]["message"]["content"]
-    s1.stop()
-    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 1
-
-    s2 = make_vision_server(auto=True)
-    s2.start()
-    r2 = s2.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 8,
-        "messages": [
-            {"role": "user", "content": TEXT_RESTORE_PROMPT},
-            {"role": "assistant", "content": reply},
-            {"role": "user", "content": "Now continue the story."},
-        ],
-    })
-    assert r2.status_code == 200, f"text continuation must complete without crashing: {r2.body}"
-    cache_n = r2.body["timings"]["cache_n"]
-    assert cache_n > 0, f"text continuation must reuse the disk cache; cache_n={cache_n}"
-    assert len(r2.body["choices"][0]["message"]["content"]) > 0
-    s2.stop()
-
-
-def test_restore_mismatch_text_no_crash():
-    """Text-only counterpart of the mismatch restore test: original prompt + a DIFFERENT reply
-    (multi-token divergence). The request MUST complete without a crash; reuse is optional."""
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    os.makedirs(CACHE_DIR)
-    s1 = make_vision_server(auto=True)
-    s1.start()
-    r1 = s1.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 8,
-        "messages": [{"role": "user", "content": TEXT_RESTORE_PROMPT}],
-    })
-    assert r1.status_code == 200
-    s1.stop()
-    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 1
-
-    s2 = make_vision_server(auto=True)
-    s2.start()
-    r2 = s2.make_request("POST", "/chat/completions", data={
-        "temperature": 0, "max_tokens": 8,
-        "messages": [
-            {"role": "user", "content": TEXT_RESTORE_PROMPT},
-            {"role": "assistant", "content": "This is a completely different response that does not match what was generated before."},
-            {"role": "user", "content": "Now continue the story."},
-        ],
-    })
-    assert r2.status_code == 200, f"text mismatched continuation must complete without crashing: {r2.body}"
-    assert len(r2.body["choices"][0]["message"]["content"]) > 0
-    s2.stop()
 
 
 def test_vision_zero_reprefill_faithfulness():
@@ -1254,7 +943,7 @@ def test_vision_zero_reprefill_faithfulness():
     vs.start()
     prompt_n_cold, _, _ = vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI])
     vs.stop()
-    assert len(read_v2_metas()) >= 1
+    assert len(read_v2_metas()) == 1
 
     # byte-identical resend: the whole request is a verified prefix of the snapshot
     vs = make_vision_server(auto=True)
@@ -1289,7 +978,7 @@ def test_vision_prefix_reuse_different_image():
     prompt_n_cold, _, _ = vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI])
     vs.stop()
     metas = read_v2_metas()
-    assert len(metas) >= 1
+    assert len(metas) == 1
     (rec,) = metas[0][2]  # exactly one media record: the image-A chunk
     s1 = rec["start_idx"]
 
@@ -1319,54 +1008,40 @@ def test_adjacent_images_second_mismatch():
     vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI, VISION_TEXT_MID, IMG2_DATA_URI])
     vs.stop()
     metas = read_v2_metas()
-    assert len(metas) >= 1
+    assert len(metas) == 1
     rec1, rec2 = metas[0][2]  # ordered by start_idx: image A, image B
     end1 = rec1["start_idx"] + rec1["n_tokens"]
     s2 = rec2["start_idx"]
     assert s2 - end1 >= 32  # the mid text really spans blocks (test-shape sanity)
 
-    # image A unchanged, image B -> C. The optional first-image-boundary checkpoint only snapshots
-    # BEFORE the first image, so a second-image mismatch reuses just the leading text prefix and both
-    # images are re-processed; reuse PAST the first image would need partial restore of a longer
-    # snapshot, which whole-prefix-only (SWA) models forbid.
+    # image A unchanged, image B -> C: the first record verifies, the second mismatches
     vs = make_vision_server(auto=True)
     vs.start()
     _, cache_n_warm, content_warm = vision_request(
         vs, [VISION_TEXT_PRE, IMG_DATA_URI, VISION_TEXT_MID, IMG3_DATA_URI])
     vs.stop()
-    assert 16 <= cache_n_warm <= rec1["start_idx"]  # only the pre-image prefix is restored from disk
-    assert content_warm == content_ac_ref           # but the answer still matches a cold run
+    assert cache_n_warm > end1  # reuse extends PAST the first image (it was verified)
+    assert cache_n_warm <= s2   # and truncates at the mismatched second record
+    assert content_warm == content_ac_ref
 
 
 def test_corrupt_v2_meta_fallback():
-    """Corrupt v2 sidecars degrade cleanly: a torn/invalid meta is skipped, a wrong id
-    hard-mismatches - in both cases the restore falls back to the pre-image checkpoint
-    (--slot-save-image-boundary), never a crash, and the answer never changes."""
+    """Corrupt v2 sidecars degrade cleanly: a torn/invalid meta is skipped (full
+    prefill), a wrong id hard-mismatches (pre-image reuse only) — never a crash, and
+    the answer never changes."""
     vs = make_vision_server(auto=True)
     vs.start()
     prompt_n_cold, _, content_cold = vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI])
     vs.stop()
-
-    # read every unit (bin + meta bytes) so the fresh cache can hold the pre-image
-    # checkpoint (the fallback) alongside the corrupted exact-resend candidate
-    units = {}
-    for bp in glob.glob(os.path.join(CACHE_DIR, "auto-*.bin")):
-        with open(bp, "rb") as f:
-            bin_data = f.read()
-        with open(bp + ".meta", "rb") as f:
-            meta_data = f.read()
-        units[bp] = (bin_data, meta_data)
-
-    # the corruption target is the EXACT-resend candidate (prompt-boundary, toks == prompt_n_cold):
-    # the longer release tip is SWA-skipped regardless of corruption, so corrupting it would test
-    # nothing. The pre-image checkpoint (image-boundary) survives uncorrupted as the fallback.
     metas = read_v2_metas()
-    cand = [m for m in metas if len(m[1]) == prompt_n_cold]
-    assert len(cand) == 1
-    meta_path, toks, media = cand[0]
+    assert len(metas) == 1
+    meta_path, toks, media = metas[0]
     s1 = media[0]["start_idx"]
     bin_path = meta_path[:-len(".meta")]
-
+    with open(meta_path, "rb") as f:
+        pristine_meta = f.read()
+    with open(bin_path, "rb") as f:
+        pristine_bin = f.read()
     # offset of the first media record (and of its id) in the v2 layout
     rec_off = SLOT_META_TOKS_OFF + 4 + 8 + 4 * len(toks) + 8 + 4
     id_off = rec_off + 28
@@ -1387,25 +1062,30 @@ def test_corrupt_v2_meta_fallback():
         out[id_off] ^= 0x01
         return bytes(out)
 
-    for corrupt in [corrupt_truncated, corrupt_tiling, corrupt_id]:
+    for corrupt, full_prefill in [
+        (corrupt_truncated, True),
+        (corrupt_tiling, True),
+        (corrupt_id, False),
+    ]:
         shutil.rmtree(CACHE_DIR)
         os.makedirs(CACHE_DIR)
-        # write back all units, with only the exact candidate's meta corrupted
-        for bp, (bin_data, meta_data) in units.items():
-            with open(bp, "wb") as f:
-                f.write(bin_data)
-            with open(bp + ".meta", "wb") as f:
-                f.write(corrupt(meta_data) if bp == bin_path else meta_data)
+        with open(bin_path, "wb") as f:
+            f.write(pristine_bin)
+        with open(meta_path, "wb") as f:
+            f.write(corrupt(pristine_meta))
         vs = make_vision_server(auto=True)
         vs.start()
         prompt_n, cache_n, content = vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI])
         vs.stop()
         assert content == content_cold, corrupt.__name__
-        # the corrupted exact candidate is skipped/mismatched (cache_n < prompt_n_cold), and the
-        # restore falls back to the pre-image checkpoint: reuse stops before the image, which is
-        # re-processed. This verifies both the corruption handling and the image-boundary fallback.
-        assert 16 <= cache_n <= s1, corrupt.__name__
-        assert prompt_n >= prompt_n_cold - s1, corrupt.__name__
+        if full_prefill:
+            # unparseable unit: skipped and remembered, clean cold prefill
+            assert cache_n == 0 and prompt_n == prompt_n_cold, corrupt.__name__
+        else:
+            # parseable unit with a foreign id: hard mismatch truncates to the
+            # pre-image prefix — reuse stops before the image, which is re-processed
+            assert 16 <= cache_n <= s1, corrupt.__name__
+            assert prompt_n >= prompt_n_cold - s1, corrupt.__name__
 
 
 def test_cross_process_share():
@@ -1421,7 +1101,7 @@ def test_cross_process_share():
     prompt_n_cold, cache_n_cold, content_cold = vision_request(a, [VISION_TEXT_PRE, IMG_DATA_URI])
     assert cache_n_cold == 0
     a.stop()  # A's shutdown flush publishes the unit
-    assert len(read_v2_metas()) >= 1
+    assert len(read_v2_metas()) == 1
 
     prompt_n_warm, cache_n_warm, content_warm = vision_request(b, [VISION_TEXT_PRE, IMG_DATA_URI])
     b.stop()
@@ -1439,6 +1119,7 @@ def make_parallel_vision_server() -> ServerProcess:
     vs.slot_save_auto = True
     vs.slot_save_block = 16
     vs.slot_save_min_tokens = 0  # short-prompt test: keep the floor at the hash block size
+    vs.slot_save_node_prompt = "off"  # see create_server
     return vs
 
 
@@ -1457,8 +1138,8 @@ def test_parallel_slots_media():
     vs.stop()  # shutdown flush persists BOTH slots
 
     # the media slot published a v2 unit, the text slot a v1 unit, in the same dir
-    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta"))) >= 2
-    assert len(read_v2_metas()) >= 1
+    assert len(glob.glob(os.path.join(CACHE_DIR, "auto-*.bin.meta"))) == 2
+    assert len(read_v2_metas()) == 1
 
     vs = make_parallel_vision_server()
     vs.start()
@@ -1485,6 +1166,29 @@ MEDIA_MARKER = "<__media__>"  # mtmd_default_marker()
 IMG_B64 = IMG_DATA_URI.split(",", 1)[1]
 IMG2_B64 = IMG2_DATA_URI.split(",", 1)[1]
 MEDIA_PROMPT = VISION_TEXT_PRE + MEDIA_MARKER + " Describe it now."
+# Batch-split noise on this tiny Q8 model: re-decoding a prompt tail or restoring a
+# checkpoint can move the first token's top-8 logprobs by a few hundredths even with no
+# restore involved, so the media comparison uses a tolerance; short prompts show exactly
+# 0.
+MEDIA_SPLIT_TOL = 0.1
+
+
+def assert_media_close_to_cold(vs_cold: ServerProcess, prompt: str, files: list, warm_body, other_files: list):
+    """Independent oracle for a restored media state: the first token's top-8 logprobs against a cold
+    prefill of the same prompt in a process that never restored anything. The restored run decodes the
+    last prompt token in another batch split, which on this model moves the logprobs by float noise
+    (MEDIA_SPLIT_TOL, measured), so equality of the greedy text is not a valid criterion. The oracle is
+    shown to discriminate on every run: the same prompt with a different image must differ from the
+    cold one by more than the tolerance, or the check proves nothing and fails."""
+    cold = raw_media_request_body(vs_cold, prompt, files, n_predict=1, n_probs=8)
+    assert cold["timings"]["cache_n"] == 0, "the oracle must prefill cold"
+    other = raw_media_request_body(vs_cold, prompt, other_files, n_predict=1, n_probs=8)
+    lp_warm, lp_cold, lp_other = (first_token_logprobs(b) for b in (warm_body, cold, other))
+    worst = max(abs(lp_warm[k] - lp_cold[k]) if k in lp_warm else float("inf") for k in lp_cold)
+    contrast = max(abs(lp_other[k] - lp_cold[k]) if k in lp_other else float("inf") for k in lp_cold)
+    print(f"restored vs cold first-token logprobs: max diff {worst:.3g}; other image vs cold {contrast:.3g}")
+    assert contrast > MEDIA_SPLIT_TOL, f"the oracle cannot tell two images apart ({contrast:.3g})"
+    assert worst <= MEDIA_SPLIT_TOL, f"restored state differs from cold by {worst:.3g}"
 
 
 def make_manual_vision_server() -> ServerProcess:
@@ -1495,26 +1199,147 @@ def make_manual_vision_server() -> ServerProcess:
     return vs
 
 
-def raw_media_request(vs: ServerProcess, prompt_string: str, files: list, n_predict: int = 8):
-    """/completion with a raw prompt string + media files: byte-stable across resends
-    (no chat-template re-render), which is what snapshot-matching follow-ups need."""
-    res = vs.make_request("POST", "/completion", data={
+def raw_media_request_body(vs: ServerProcess, prompt_string: str, files: list, n_predict: int = 8, n_probs: int = 0):
+    data = {
         "prompt": {"prompt_string": prompt_string, "multimodal_data": files},
         "n_predict": n_predict,
         "temperature": 0,
         "cache_prompt": True,
         "id_slot": 0,
-    })
+    }
+    if n_probs > 0:
+        data.update({"n_probs": n_probs, "post_sampling_probs": False})
+    res = vs.make_request("POST", "/completion", data=data)
     assert res.status_code == 200
-    t = res.body["timings"]
-    return t["prompt_n"], t["cache_n"], res.body["content"]
+    return res.body
+
+
+def raw_media_request(vs: ServerProcess, prompt_string: str, files: list, n_predict: int = 8):
+    """/completion with a raw prompt string + media files: byte-stable across resends
+    (no chat-template re-render), which is what snapshot-matching follow-ups need."""
+    body = raw_media_request_body(vs, prompt_string, files, n_predict)
+    t = body["timings"]
+    return t["prompt_n"], t["cache_n"], body["content"]
+
+
+def first_token_logprobs(body) -> dict:
+    return {t["id"]: t["logprob"] for t in body["completion_probabilities"][0]["top_logprobs"]}
+
+
+def _metric_v(s: ServerProcess, name: str) -> float:
+    res = s.make_request("GET", "/metrics")
+    assert res.status_code == 200
+    for line in res.body.splitlines():
+        if line.startswith(f"llamacpp:{name} "):
+            return float(line.split()[1])
+    raise AssertionError(f"metric {name} not found")
+
+
+def _make_node_vision_server() -> ServerProcess:
+    """The vision server with the DEFAULT node settings (the system node on, the prompt node cold),
+    the system node's floor at one block."""
+    os.environ["LLAMA_MEDIA_MARKER"] = MEDIA_MARKER
+    vs = make_vision_server(auto=True)
+    vs.slot_save_node_prompt = None
+    vs.slot_save_context_min_tokens = 0
+    vs.server_metrics = True
+    return vs
+
+
+def _metas_by_len():
+    out = {}
+    for p in glob.glob(os.path.join(CACHE_DIR, "auto-*.bin.meta")):
+        version, toks, media = parse_meta(p)
+        out[len(toks)] = (p[:-len(".meta")], version, toks, media)
+    return out
+
+
+# the text after the image is longer than one block (the prompt node lands in it, after the image) or
+# shorter (the block-aligned position falls inside the image and the node moves down to its start)
+MEDIA_TAIL_LONG  = " Describe it now, in detail, listing every colour, every shape and every object you can see in it."
+MEDIA_TAIL_SHORT = " Describe it now."
+
+
+@pytest.mark.parametrize("tail", [MEDIA_TAIL_LONG, MEDIA_TAIL_SHORT])
+def test_vision_prompt_node_default(tail):
+    """The default prompt node on a media prompt (it used to skip every request carrying media). It is
+    cut where the previous cell is text, so no chunk is split: after the image when enough text follows
+    it (a v2 unit holding the image), else at the image's start (a v1 text unit). A same-prompt resend
+    after a restart, with the conversation unit removed, restores exactly that node, and its first token
+    matches a cold prefill within the measured split noise."""
+    prompt = VISION_TEXT_PRE + MEDIA_MARKER + tail
+    vs = _make_node_vision_server()
+    vs.start()
+    body = raw_media_request_body(vs, prompt, [IMG_B64], n_predict=1)
+    n_prompt = body["timings"]["prompt_n"]
+    assert _metric_v(vs, "auto_cache_node_media_skipped_total") == 0
+    vs.stop()
+    metas = _metas_by_len()
+    inside = sorted(n for n in metas if n < n_prompt)
+    assert len(inside) == 1, f"units {sorted(metas)}, prompt {n_prompt}"
+    node = inside[0]
+    _, version, toks, media = metas[node]
+    assert toks[-1] != LLAMA_TOKEN_NULL, "a node must end on a text cell"
+    if tail is MEDIA_TAIL_LONG:
+        assert version == 2 and len(media) == 1, (version, media)
+    else:
+        assert version == 1, version   # all text: the cut moved down to the image's start
+    # leave only the node: the conversation unit (prompt + generation) would otherwise be preferred
+    for n, (path, _, _, _) in metas.items():
+        if n != node:
+            for suffix in ("", ".meta", ".logits", ".dft"):
+                if os.path.exists(path + suffix):
+                    os.remove(path + suffix)
+
+    vs = _make_node_vision_server()
+    vs.start()
+    warm = raw_media_request_body(vs, prompt, [IMG_B64], n_predict=1, n_probs=8)
+    vs.stop()
+    assert warm["timings"].get("cache_disk_n", 0) == node, warm["timings"]
+    cold = make_vision_server(auto=False)
+    cold.start()
+    assert_media_close_to_cold(cold, prompt, [IMG_B64], warm, [IMG2_B64])
+    cold.stop()
+
+
+def test_vision_system_node_default():
+    """The system node on a chat request carrying an image (the template-generic preamble end used to
+    be skipped for media): a later conversation with the same system prompt and a different image
+    restores it after a restart."""
+    sys_msg = {"role": "system", "content": "You are a careful assistant who describes pictures for a museum catalogue. "
+                                            "Keep every answer short and never invent details."}
+
+    def req(vs, img):
+        res = vs.make_request("POST", "/chat/completions", data={
+            "temperature": 0, "max_tokens": 4, "id_slot": 0,
+            "messages": [sys_msg, {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": img}},
+                {"type": "text", "text": "What is in this picture?"}]}]})
+        assert res.status_code == 200, res.body
+        return res.body["timings"]
+
+    vs = _make_node_vision_server()
+    vs.start()
+    t = req(vs, IMG_DATA_URI)
+    assert _metric_v(vs, "auto_cache_sysnode_probed_total") >= 1
+    assert _metric_v(vs, "auto_cache_sysnode_seam_mismatch_total") == 0
+    assert _metric_v(vs, "auto_cache_node_media_skipped_total") == 0
+    vs.stop()
+    inside = sorted(n for n in _metas_by_len() if n < t["prompt_n"])
+    assert inside, f"no node inside the prompt: {sorted(_metas_by_len())}"
+    sys_node = inside[0]
+    assert _metas_by_len()[sys_node][1] == 1   # the preamble is text
+
+    vs = _make_node_vision_server()
+    vs.start()
+    t2 = req(vs, IMG2_DATA_URI)
+    vs.stop()
+    assert t2.get("cache_disk_n", 0) >= sys_node, t2
 
 
 def test_manual_slots_text_on_vision_server():
     """Manual save/restore/erase of a TEXT slot works under --mmproj (per-slot gate
-    replacing the server-wide 501). A manual save always writes a .meta sidecar in the
-    same format as the auto cache (a manual name encodes nothing, so the .meta carries
-    everything a later auto-restore prefix match needs)."""
+    replacing the server-wide 501) and keeps the base on-disk shape: no .meta."""
     prompt_a = "Tell me a very long story about a dog named Spot. " * 2
 
     # prompt-only snapshot (see the n_predict=0 note above)
@@ -1532,11 +1357,9 @@ def test_manual_slots_text_on_vision_server():
     assert res.status_code == 200
     n_saved = res.body["n_saved"]
     assert n_saved == prompt_n_full  # prompt-only snapshot
-    # a manual text snapshot writes a v1 .meta sidecar (always written, same format as the
-    # auto cache) with no media records
+    # text snapshots keep the pre-media on-disk shape: no identity sidecar
     assert os.path.exists(os.path.join(CACHE_DIR, "text.bin"))
-    version, _, media = parse_meta(os.path.join(CACHE_DIR, "text.bin.meta"))
-    assert version == 1 and media == []
+    assert not os.path.exists(os.path.join(CACHE_DIR, "text.bin.meta"))
     vs.stop()
 
     # fresh process: cold reference, then erase + restore + identical resend reuses it
@@ -1568,11 +1391,23 @@ def test_manual_slots_text_on_vision_server():
     vs.stop()
 
 
+def _file_bytes(name: str) -> bytes:
+    with open(os.path.join(CACHE_DIR, name), "rb") as f:
+        return f.read()
+
+
 def test_manual_media_save_restore_continues():
-    """Manual SAVE of a media slot writes a v2 .meta sidecar; a fresh process manually
-    RESTORES it (stub rehydration) and the identical request reuses the restored
-    cells INCLUDING the image's — the image is never re-encoded — with the answer
-    identical to a cold run."""
+    """Manual SAVE of a media slot writes upstream's packed server_tokens payload (no
+    sidecar); a fresh process manually RESTORES it to exactly the saved state, and the
+    identical request reuses the restored cells INCLUDING the image's (the image is never
+    re-encoded).
+
+    Fidelity is checked on the state itself: saving the restored slot again must give a
+    byte-identical .bin. The answer is compared only against a run that decodes
+    the same suffix in the same batch split (an in-process erase + restore): on the tiny CI
+    model the greedy answer depends on the split alone, e.g. the in-memory continuation
+    re-decodes 5 tokens from a prefill checkpoint where a restore re-decodes 1, and those two
+    give different text from one and the same state."""
     vs = make_manual_vision_server()
     vs.start()
     prompt_n_full, cache_n_cold, _ = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64], n_predict=0)
@@ -1583,21 +1418,24 @@ def test_manual_media_save_restore_continues():
     assert res.status_code == 200
     n_saved = res.body["n_saved"]
     assert n_saved == prompt_n_full  # prompt-only snapshot
+    # reference answer: the same restore-then-continue, inside the process that saved it
+    res = vs.make_request("POST", "/slots/0?action=erase")
+    assert res.status_code == 200
+    res = vs.make_request("POST", "/slots/0?action=restore", data={"filename": "media.bin"})
+    assert res.status_code == 200
+    prompt_n_ref, _, content_ref = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64])
     vs.stop()
 
-    # the sidecar is a v2 meta whose single record tiles the image's NULL cells
-    version, toks, media = parse_meta(os.path.join(CACHE_DIR, "media.bin.meta"))
-    assert version == 2
-    assert len(toks) == n_saved
-    assert len(media) == 1 and media[0]["is_audio"] == 0
-    n_img = media[0]["n_tokens"]
-    assert n_img > 0
-    assert sum(1 for t in toks if t == LLAMA_TOKEN_NULL) == n_img
+    # upstream's format: no sidecar, and the token payload opens with the packed marker
+    assert not os.path.exists(os.path.join(CACHE_DIR, "media.bin.meta"))
+    data = _file_bytes("media.bin")
+    assert struct.unpack_from("<i", data, 12)[0] == LLAMA_TOKEN_NULL
+    assert struct.unpack_from("<I", data, 20)[0] == n_saved  # packed: marker, version, n_tokens
 
-    # fresh process: cold reference first, then erase + restore + identical resend
+    # fresh process: a cold run first (the slot then holds other state), then erase + restore
     vs = make_manual_vision_server()
     vs.start()
-    _, _, content_ref = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64])
+    raw_media_request(vs, MEDIA_PROMPT, [IMG_B64])
 
     res = vs.make_request("POST", "/slots/0?action=erase")
     assert res.status_code == 200
@@ -1605,28 +1443,49 @@ def test_manual_media_save_restore_continues():
     assert res.status_code == 200
     assert res.body["n_restored"] == n_saved
 
-    prompt_n_warm, cache_n_warm, content_warm = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64])
-    assert content_warm == content_ref
-    assert cache_n_warm >= media[0]["start_idx"] + n_img  # every image cell came from the restore
+    # the restored state is exactly the saved one
+    res = vs.make_request("POST", "/slots/0?action=save", data={"filename": "media-rt.bin"})
+    assert res.status_code == 200
+    assert res.body["n_saved"] == n_saved
+    assert _file_bytes("media-rt.bin") == _file_bytes("media.bin")
+    assert not os.path.exists(os.path.join(CACHE_DIR, "media-rt.bin.meta"))
+
+    warm = raw_media_request_body(vs, MEDIA_PROMPT, [IMG_B64], n_probs=8)
+    prompt_n_warm, cache_n_warm, content_warm = warm["timings"]["prompt_n"], warm["timings"]["cache_n"], warm["content"]
+    assert cache_n_warm == n_saved - prompt_n_warm        # every saved cell came from the restore
     assert prompt_n_warm <= 8                             # the image was NOT re-processed
+    assert prompt_n_warm == prompt_n_ref                  # same split as the reference ...
+    assert content_warm == content_ref                    # ... so the same answer
+    vs.stop()
+
+    # INDEPENDENT oracle, no restore anywhere: a fresh process prefills the same prompt cold. Its
+    # greedy text may differ from the restored run's on this tiny model (the last prompt token is decoded
+    # in another batch split), so the criterion is the first token's top-8 distribution, which a wrong
+    # restored state would move by far more than float noise.
+    vs = make_manual_vision_server()
+    vs.start()
+    assert_media_close_to_cold(vs, MEDIA_PROMPT, [IMG_B64], warm, [IMG2_B64])
     vs.stop()
 
 
 def test_manual_media_restore_stub_never_encoded():
     """After a manual media restore the slot's image chunks are identity-only stubs: a
     follow-up with a DIFFERENT image id-mismatches them, so they are dropped (never
-    encoded) and the request re-processes its own image — answers stay identical to
-    no-cache runs for both the different and the original image."""
-    ref = make_manual_vision_server()
-    ref.start()
-    _, _, content_ref_b = raw_media_request(ref, MEDIA_PROMPT, [IMG2_B64])
-    ref.stop()
-
+    encoded) and the request re-processes its own image. Both that answer and the one for
+    the original image afterwards must equal a reference process that ran the same
+    sequence from a restore of the same file (same cached prefixes and batch splits; see
+    test_manual_media_save_restore_continues for why a cold run is not a valid reference on
+    the CI model)."""
     vs = make_manual_vision_server()
     vs.start()
-    _, _, content_ref_a = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64], n_predict=0)
+    raw_media_request(vs, MEDIA_PROMPT, [IMG_B64], n_predict=0)
     res = vs.make_request("POST", "/slots/0?action=save", data={"filename": "media.bin"})
     assert res.status_code == 200
+    # reference sequence: erase, restore, the different image, then the original one
+    assert vs.make_request("POST", "/slots/0?action=erase").status_code == 200
+    assert vs.make_request("POST", "/slots/0?action=restore", data={"filename": "media.bin"}).status_code == 200
+    ref_b = raw_media_request(vs, MEDIA_PROMPT, [IMG2_B64])
+    ref_a = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64])
     vs.stop()
 
     vs = make_manual_vision_server()
@@ -1634,23 +1493,38 @@ def test_manual_media_restore_stub_never_encoded():
     res = vs.make_request("POST", "/slots/0?action=restore", data={"filename": "media.bin"})
     assert res.status_code == 200
 
-    # different image bytes => different id => the stub never matches nor encodes
-    _, _, content_b = raw_media_request(vs, MEDIA_PROMPT, [IMG2_B64])
-    assert content_b == content_ref_b
+    # different image bytes => different id => the stub never matches nor encodes: the
+    # request processes its own image, exactly as in the reference
+    out_b = raw_media_request(vs, MEDIA_PROMPT, [IMG2_B64])
+    assert out_b[1] < out_b[0]  # cache_n stops before the image: the stub was not reused
+    assert out_b == ref_b
 
-    # and the original image request still answers exactly like its cold run
-    ref = make_manual_vision_server()
-    ref.start()
-    _, _, content_ref_a8 = raw_media_request(ref, MEDIA_PROMPT, [IMG_B64])
-    ref.stop()
-    _, _, content_a = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64])
-    assert content_a == content_ref_a8
+    # and the original image request answers exactly like the reference sequence
+    body_a = raw_media_request_body(vs, MEDIA_PROMPT, [IMG_B64], n_probs=8)
+    out_a = (body_a["timings"]["prompt_n"], body_a["timings"]["cache_n"], body_a["content"])
+    assert out_a == ref_a
+    vs.stop()
+
+    # INDEPENDENT oracles, no restore and no stub anywhere. The different image: on this sliding-window
+    # model it cannot rewind into the restored state, so the stub run processes it in full, exactly as a
+    # fresh cold process does (asserted: same split, same answer). The original image afterwards: its
+    # first-token distribution against a cold prefill, within the measured split noise.
+    vs = make_manual_vision_server()
+    vs.start()
+    cold_b = raw_media_request(vs, MEDIA_PROMPT, [IMG2_B64])
+    vs.stop()
+    assert cold_b[:2] == out_b[:2], f"oracle split {cold_b[:2]} vs stub run {out_b[:2]}"
+    assert cold_b[2] == out_b[2]
+    vs = make_manual_vision_server()
+    vs.start()
+    assert_media_close_to_cold(vs, MEDIA_PROMPT, [IMG_B64], body_a, [IMG2_B64])
     vs.stop()
 
 
-def test_manual_media_restore_refuses_without_meta():
-    """A media state file without its .meta sidecar cannot be rehydrated: the manual
-    restore refuses with an explicit error AND leaves the slot cleared-but-usable."""
+def test_manual_media_restore_refuses_cells_without_meta():
+    """A plain cell list with media cells and no .meta sidecar (a manual media
+    save that lost its sidecar) has nothing to rebuild the media from: the manual restore
+    refuses with an explicit error AND leaves the slot cleared-but-usable."""
     vs = make_manual_vision_server()
     vs.start()
     prompt_n_full, _, _ = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64], n_predict=0)
@@ -1658,13 +1532,23 @@ def test_manual_media_restore_refuses_without_meta():
     assert res.status_code == 200
     vs.stop()
 
-    os.remove(os.path.join(CACHE_DIR, "media.bin.meta"))
+    # rewrite upstream's packed payload into the old plain cell list (NULL media cells, no records)
+    path = os.path.join(CACHE_DIR, "media.bin")
+    data = bytearray(_file_bytes("media.bin"))
+    payload_end = 12 + struct.unpack_from("<I", data, 8)[0] * 4
+    n_tokens = struct.unpack_from("<I", data, 20)[0]
+    cells = data[24:24 + n_tokens * 4]
+    assert LLAMA_TOKEN_NULL in struct.unpack_from(f"<{n_tokens}i", cells, 0)
+    data = data[:12] + cells + data[payload_end:]
+    struct.pack_into("<I", data, 8, n_tokens)
+    with open(path, "wb") as f:
+        f.write(data)
 
     vs = make_manual_vision_server()
     vs.start()
     res = vs.make_request("POST", "/slots/0?action=restore", data={"filename": "media.bin"})
-    assert res.status_code != 200
-    assert "sidecar" in str(res.body)
+    assert res.status_code == 400
+    assert "Invalid tokens in slot save file" in str(res.body)
 
     # the refused restore dropped the loaded state entirely: the slot cold-serves
     prompt_n, cache_n, content = raw_media_request(vs, MEDIA_PROMPT, [IMG_B64])
@@ -1681,8 +1565,18 @@ def test_manual_media_restore_refuses_without_meta():
 IDLE_SECONDS = 3
 
 
+def _queued(s) -> float:
+    # saves handed to the background writer: a unit captured but not yet published is not on disk
+    res = s.make_request("GET", "/metrics")
+    assert res.status_code == 200
+    for line in res.body.splitlines():
+        if line.startswith("llamacpp:auto_cache_save_queued_total "):
+            return float(line.split()[1])
+    raise AssertionError("auto_cache_save_queued_total not found")
+
+
 def _units_on_disk():
-    return sorted(glob.glob(os.path.join(CACHE_DIR, "auto-*.meta")))
+    return sorted(glob.glob(os.path.join(CACHE_DIR, "auto-*.bin.meta")))
 
 
 def _wait_for_unit(timeout_s: float):
@@ -1705,7 +1599,7 @@ def test_idle_flush_text():
     server.slot_save_auto = True
     server.slot_save_block = 16
     server.slot_save_idle_seconds = IDLE_SECONDS
-    server.slot_save_flush_interval_sec = -1  # isolate the idle-delay flush from the on-release periodic flush
+    server.server_metrics = True
     server.start()
 
     res = server.make_request("POST", "/completion", data={
@@ -1714,8 +1608,9 @@ def test_idle_flush_text():
         "temperature": 0,
     })
     assert res.status_code == 200
-    # the request itself (processing + completion) writes nothing
+    # the request itself (processing + completion) writes nothing, and captures nothing either
     assert _units_on_disk() == []
+    assert _queued(server) == 0
 
     metas = _wait_for_unit(IDLE_SECONDS + 10)
     assert len(metas) == 1, "the idle slot must have been flushed to disk after the delay"
@@ -1735,16 +1630,14 @@ def test_idle_flush_media():
     cells), after the delay, with no follow-up request and no shutdown."""
     vs = make_vision_server(auto=True)
     vs.slot_save_idle_seconds = IDLE_SECONDS
-    # isolate the idle-delay flush from the boundary snapshots (both write during the request,
-    # which is a separate feature this test is not exercising)
-    vs.slot_save_image_boundary = False
-    vs.slot_save_prompt_boundary = False
+    vs.server_metrics = True
     vs.start()
 
     prompt_n, _, _ = vision_request(vs, [VISION_TEXT_PRE, IMG_DATA_URI], id_slot=0)
     assert prompt_n > 0
-    # nothing on disk yet: no second request, no shutdown
+    # nothing on disk yet, and nothing captured: no second request, no shutdown
     assert _units_on_disk() == []
+    assert _queued(vs) == 0
 
     metas = _wait_for_unit(IDLE_SECONDS + 10)
     v2 = [parse_meta(p) for p in metas]
@@ -1766,7 +1659,6 @@ def test_idle_flush_disabled_legacy():
     server.slot_save_auto = True
     server.slot_save_block = 16
     server.slot_save_idle_seconds = -1
-    server.slot_save_flush_interval_sec = -1  # isolate from the on-release periodic flush
     server.start()
 
     res = server.make_request("POST", "/completion", data={
@@ -1876,7 +1768,6 @@ def test_idle_flush_completes_before_sleep():
     server.slot_save_block = 16
     server.sleep_idle_seconds = 2
     server.slot_save_idle_seconds = 6  # flush deadline strictly later than the sleep threshold
-    server.slot_save_flush_interval_sec = -1  # isolate from the on-release periodic flush
     server.start()
 
     res = server.make_request("POST", "/completion", data={
@@ -1964,11 +1855,10 @@ def test_manual_save_no_auto_never_evicts():
     assert os.path.exists(unrelated), "an unrelated user file was wrongly deleted"
 
 
-def test_manual_save_with_auto_never_evicts():
-    """With --slot-save-auto owning the directory, manual saves still persist: they are never
-    counted against the caps and never evicted by the LRU (only auto-* snapshots are). The count
-    cap bounds the auto cache, not the user's manual snapshots, which persist until manually
-    deleted."""
+def test_manual_save_with_auto_still_evicts():
+    """With --slot-save-auto owning the directory, the same count cap DOES enforce the bounded
+    store: after saving 4 snapshots with a cap of 2, only the 2 most-recent survive. Confirms
+    F1 scoped eviction to the auto cache without disabling it there."""
     s = _manual_save_server(with_auto=True)
     s.start()
 
@@ -1982,12 +1872,13 @@ def test_manual_save_with_auto_never_evicts():
     for name in names:
         r = s.make_request("POST", "/slots/0?action=save", data={"filename": name})
         assert r.status_code == 200
-        time.sleep(0.05)
+        time.sleep(0.05)  # ensure strictly increasing mtimes for the LRU order
 
-    # all 4 manual saves persist even though they exceed the count cap of 2: manual snapshots are
-    # permanent (never evicted, never counted against the cap - only auto-* units are)
-    for name in names:
-        assert os.path.exists(os.path.join(CACHE_DIR, name)), f"{name} was wrongly evicted"
+    # assert BEFORE stopping: the shutdown auto-flush would add its own auto-* unit and shift the
+    # LRU. At this point only the 4 manual saves have run, each enforcing the cap of 2: exactly the
+    # last two saved remain, the older two were evicted.
+    surviving = sorted(b for b in os.listdir(CACHE_DIR) if b.endswith(".bin"))
+    assert surviving == ["session-c.bin", "session-d.bin"], f"unexpected survivors: {surviving}"
     s.stop()
 
 

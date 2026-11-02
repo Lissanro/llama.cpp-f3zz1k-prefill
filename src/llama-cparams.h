@@ -53,6 +53,9 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool pipeline_parallel;
+    bool training;           // set by llama_opt_init()
+
+    size_t moe_cache_size;
 
     // device indices (into the model's device list) to place the KV cache on, when offload_kqv is set
     std::vector<int32_t> kv_offload_devices;

@@ -8,7 +8,10 @@ llama_add_compile_flags()
 
 file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
 
+include(fork-sources.cmake) # fork
+
 set(LLAMA_CORE_SOURCES
+    ${LLAMA_CORE_FORK_SOURCES} # fork
     llama.cpp
     llama-adapter.cpp
     llama-arch.cpp
@@ -28,6 +31,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-msa.cpp
     llama-kv-cache-dsv4.cpp
     llama-memory.cpp
+    llama-moe-cache.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp
