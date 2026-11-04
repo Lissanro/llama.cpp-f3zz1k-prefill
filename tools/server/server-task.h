@@ -100,6 +100,24 @@ struct task_params {
     // system-node position; -1 when unknown (no chat template render, media, probe failure)
     int32_t preamble_end = -1;
 
+    // prefill (assistant continuation) state, parsed from the request's trailing assistant message;
+    // prefill_case: 0 = no prefill, 1-4 = reasoning/content cases (see docs/prefill-continuation.md)
+    int32_t prefill_case = 0;
+    bool prefill_with_reasoning = false;
+    std::string prefill_reasoning_content;
+    std::string prefill_content;
+    bool return_prefill = false;
+    bool prefill_has_tool_calls = false;
+    bool prefill_tool_calls_partial = false;
+    std::string prefill_tool_calls_raw;
+    std::vector<common_chat_tool_call> prefill_tool_calls_structured;
+    std::string prefill_assistant_prefix;
+    llama_tokens prefill_tokens; // reconstructed assistant-turn tokens, appended to the prompt
+    // per-token echo data for return_prefill (same size as prefill_tokens when attributable):
+    // the piece text of each prefill token and its echo section (see server_prefill_section)
+    std::vector<std::string> prefill_token_pieces;
+    std::vector<int8_t> prefill_token_sections;
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
@@ -128,6 +146,19 @@ struct task_result_state {
     const std::string oai_resp_message_id;
     std::string oai_resp_fc_id; // function call ID for current args delta
 
+    // Prefill state for reasoning/content handling
+    int32_t prefill_case = 0;  // 0 = no prefill, 1-4 = prefill cases
+    std::string prefill_reasoning_content;
+    std::string prefill_content;
+    bool return_prefill = false;
+
+    // Prefill state for tool-call handling
+    bool prefill_has_tool_calls = false;
+    bool prefill_tool_calls_partial = false;
+    std::string prefill_tool_calls_raw;
+    std::vector<common_chat_tool_call> prefill_tool_calls_structured;
+    size_t prefill_tool_calls_count = 0;  // number of tool calls in the initial prefill parse
+
     task_result_state(common_chat_session session = {});
 
     // parse partial tool calls and update the internal state
@@ -137,6 +168,29 @@ struct task_result_state {
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls = false);
 };
+
+// Helper to copy prefill state from result to state
+// Used by both final and partial result update() methods
+inline void copy_prefill_state_to_result(
+        task_result_state & state,
+        int32_t prefill_case,
+        const std::string & prefill_reasoning_content,
+        const std::string & prefill_content,
+        bool return_prefill,
+        bool prefill_has_tool_calls = false,
+        bool prefill_tool_calls_partial = false,
+        const std::string & prefill_tool_calls_raw = "",
+        const std::vector<common_chat_tool_call> & prefill_tool_calls_structured = {}) {
+    state.prefill_case = prefill_case;
+    state.prefill_reasoning_content = prefill_reasoning_content;
+    state.prefill_content = prefill_content;
+    state.return_prefill = return_prefill;
+    state.prefill_has_tool_calls = prefill_has_tool_calls;
+    state.prefill_tool_calls_partial = prefill_tool_calls_partial;
+    state.prefill_tool_calls_raw = prefill_tool_calls_raw;
+    state.prefill_tool_calls_structured = prefill_tool_calls_structured;
+    // prefill_tool_calls_count is set in task_result_state constructor from the initial parse
+}
 
 struct server_task {
     int id = -1; // to be filled by server_queue
@@ -277,6 +331,12 @@ struct server_task {
 
         chat_session_node_tool = session; // fork: auto disk cache
         session.apply_sampling(params.sampling);
+        if (params.prefill_tool_calls_partial) {
+            // a partial raw tool-call prefill must not be constrained by the tool-call grammar:
+            // the grammar assumes generated text starts fresh and would force the model to
+            // regenerate the prefill prefix instead of continuing it
+            params.sampling.grammar = common_grammar();
+        }
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
         params.message_spans = tokens.find_message_spans(session.message_delimiters());
@@ -407,6 +467,16 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
 
+    // prefill state copied from task.params for update()
+    int32_t prefill_case = 0;
+    std::string prefill_reasoning_content;
+    std::string prefill_content;
+    bool return_prefill = false;
+    bool prefill_has_tool_calls = false;
+    bool prefill_tool_calls_partial = false;
+    std::string prefill_tool_calls_raw;
+    std::vector<common_chat_tool_call> prefill_tool_calls_structured;
+
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
     }
@@ -415,7 +485,44 @@ struct server_task_result_cmpl_final : server_task_result {
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
+        // pass the prefill state to the state object before parsing
+        copy_prefill_state_to_result(state, prefill_case, prefill_reasoning_content, prefill_content, return_prefill,
+                                     prefill_has_tool_calls, prefill_tool_calls_partial, prefill_tool_calls_raw, prefill_tool_calls_structured);
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+
+        // the session was pre-fed with the prefill, so oaicompat_msg includes the prefilled
+        // reasoning/content/tool calls; when return_prefill is false the client must only see
+        // the newly generated part, so strip the prefill
+        if (!return_prefill && (prefill_case > 0 || prefill_has_tool_calls)) {
+            if (!prefill_reasoning_content.empty()) {
+                // tolerate whitespace between the thinking tag and the prefill start (the
+                // generation prompt's structure leaves e.g. a newline in the parsed reasoning)
+                const std::string & rc = oaicompat_msg.reasoning_content;
+                const size_t ws = rc.find_first_not_of(" \t\n");
+                if (ws != std::string::npos
+                    && rc.compare(ws, prefill_reasoning_content.size(), prefill_reasoning_content) == 0) {
+                    oaicompat_msg.reasoning_content.erase(0, ws + prefill_reasoning_content.size());
+                }
+            }
+            if (!prefill_content.empty()
+                && oaicompat_msg.content.find(prefill_content) == 0) {
+                oaicompat_msg.content.erase(0, prefill_content.size());
+            }
+            if (prefill_has_tool_calls && !prefill_tool_calls_partial) {
+                // drop the prefilled tool calls and keep only tool calls generated by the model
+                // beyond them; for structured prefill this is the exact count from the request,
+                // for raw prefill it is the count parsed from the initial prefill
+                size_t n_prefill = !prefill_tool_calls_structured.empty()
+                    ? prefill_tool_calls_structured.size()
+                    : state.prefill_tool_calls_count;
+                if (oaicompat_msg.tool_calls.size() > n_prefill) {
+                    oaicompat_msg.tool_calls.erase(oaicompat_msg.tool_calls.begin(),
+                                                   oaicompat_msg.tool_calls.begin() + n_prefill);
+                } else {
+                    oaicompat_msg.tool_calls.clear();
+                }
+            }
+        }
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
@@ -480,6 +587,18 @@ struct server_task_result_cmpl_partial : server_task_result {
 
     // for Anthropic API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;
+
+    // prefill state copied from task.params for update()
+    int32_t prefill_case = 0;
+    std::string prefill_reasoning_content;
+    std::string prefill_content;
+    bool return_prefill = false;
+    bool prefill_has_tool_calls = false;
+    bool prefill_tool_calls_partial = false;
+    std::string prefill_tool_calls_raw;
+    std::vector<common_chat_tool_call> prefill_tool_calls_structured;
+    std::vector<std::string> prefill_token_pieces;
+    std::vector<int8_t> prefill_token_sections;
 
     virtual bool is_stop() override {
         return false; // in stream mode, partial responses are not considered stop

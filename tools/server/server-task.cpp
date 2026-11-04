@@ -154,6 +154,9 @@ task_result_state::task_result_state(common_chat_session session)
     , oai_resp_id("resp_" + random_string())
     , oai_resp_reasoning_id("rs_" + random_string())
     , oai_resp_message_id("msg_" + random_string()) {
+    // the session was pre-fed with the prefill (see oaicompat_chat_params_parse), so chat_msg
+    // already includes the parsed prefill and streaming diffs naturally exclude it
+    prefill_tool_calls_count = chat_msg.tool_calls.size();
 }
 
 common_chat_msg task_result_state::update_chat_msg(
@@ -977,12 +980,77 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 //
 // server_task_result_cmpl_partial
 //
+
+// Build the synthetic diffs that echo the prefill to a return_prefill streaming client. When
+// the prefill token sections are attributable (one per token), the echo is per token,
+// indistinguishable from normal generation: each reasoning/content token becomes one diff
+// carrying its piece text. Structural tokens (assistant opener, thinking tags, tool-call
+// syntax) emit nothing - the client only ever sees reasoning/content categories. When the
+// sections are unattributable (structured tool-call render or the tag-based construction),
+// the echo keeps its coarse per-section shape.
+static void server_prefill_echo_diffs(
+        const std::vector<std::string> & prefill_token_pieces,
+        const std::vector<int8_t> & prefill_token_sections,
+        const std::string & prefill_reasoning_content,
+        const std::string & prefill_content,
+        const std::vector<common_chat_tool_call> & prefill_tool_calls_structured,
+        std::vector<common_chat_msg_diff> & diffs_out) {
+    if (!prefill_token_pieces.empty() && prefill_token_sections.size() == prefill_token_pieces.size()) {
+        for (size_t i = 0; i < prefill_token_pieces.size(); ++i) {
+            common_chat_msg_diff d;
+            if (prefill_token_sections[i] == SERVER_PREFILL_REASONING) {
+                d.reasoning_content_delta = prefill_token_pieces[i];
+            } else if (prefill_token_sections[i] == SERVER_PREFILL_CONTENT) {
+                d.content_delta = prefill_token_pieces[i];
+            } else {
+                continue; // structural: never reaches the client as text
+            }
+            diffs_out.push_back(std::move(d));
+        }
+        return;
+    }
+
+    if (!prefill_reasoning_content.empty()) {
+        common_chat_msg_diff d;
+        d.reasoning_content_delta = prefill_reasoning_content;
+        diffs_out.push_back(std::move(d));
+    }
+    if (!prefill_content.empty()) {
+        common_chat_msg_diff d;
+        d.content_delta = prefill_content;
+        diffs_out.push_back(std::move(d));
+    }
+    for (size_t i = 0; i < prefill_tool_calls_structured.size(); ++i) {
+        common_chat_msg_diff d;
+        d.tool_call_index = i;
+        d.tool_call_delta = prefill_tool_calls_structured[i];
+        diffs_out.push_back(std::move(d));
+    }
+}
+
 void server_task_result_cmpl_partial::update(task_result_state & state) {
     is_updated = true;
+    // pass the prefill state to the state object before parsing
+    copy_prefill_state_to_result(state, prefill_case, prefill_reasoning_content, prefill_content, return_prefill,
+                                 prefill_has_tool_calls, prefill_tool_calls_partial, prefill_tool_calls_raw, prefill_tool_calls_structured);
     if (is_begin) {
         return; // begin marker only flushes headers, skip parsing
     }
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
+
+    // The session was pre-fed with the prefill, so the initial chat_msg includes the parsed
+    // prefill and diffs naturally exclude it. When return_prefill is true the prefill is
+    // emitted as synthetic first deltas so the streaming client receives it.
+    if (return_prefill && n_decoded == 1 && (prefill_case > 0 || prefill_has_tool_calls)) {
+        std::vector<common_chat_msg_diff> prefill_diffs;
+        server_prefill_echo_diffs(prefill_token_pieces, prefill_token_sections,
+                                  prefill_reasoning_content, prefill_content,
+                                  prefill_tool_calls_structured, prefill_diffs);
+        if (!prefill_diffs.empty()) {
+            oaicompat_msg_diffs.insert(oaicompat_msg_diffs.begin(),
+                                       prefill_diffs.begin(), prefill_diffs.end());
+        }
+    }
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
     thinking_block_started = state.thinking_block_started;

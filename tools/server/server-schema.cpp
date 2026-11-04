@@ -309,6 +309,18 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             data.at("echo").get<bool>();
         }));
 
+    add((new field_json("return_prefill"))
+        ->set_desc("Whether the response should include the prefilled assistant text/calls (alias of echo for prefill)")
+        ->set_handler([&](field_eval_context &, const json & data) {
+            data.at("return_prefill").get<bool>();
+        }));
+
+    add((new field_json("tool_calls_raw"))
+        ->set_desc("Exact raw model-format tool-call tokens for a (partial) tool-call prefill in the trailing assistant message")
+        ->set_handler([&](field_eval_context &, const json & data) {
+            data.at("tool_calls_raw").get<std::string>();
+        }));
+
     //
     // Token-level fields (require vocab)
     //
@@ -496,6 +508,43 @@ task_params eval_llama_cmpl_schema(
     // eval all fields in the schema
     for (const auto & f : schema) {
         f->eval(ctx, data);
+    }
+
+    // prefill (assistant continuation) state, produced by oaicompat_chat_params_parse
+    params.prefill_case                 = json_value(data, "__prefill_case", 0);
+    params.prefill_with_reasoning       = json_value(data, "__prefill_has_reasoning", false);
+    params.prefill_reasoning_content    = json_value(data, "__prefill_reasoning", std::string());
+    params.prefill_content              = json_value(data, "__prefill_content", std::string());
+    params.return_prefill               = json_value(data, "__return_prefill", false);
+    params.prefill_has_tool_calls       = json_value(data, "__prefill_has_tool_calls", false);
+    params.prefill_tool_calls_partial   = json_value(data, "__prefill_tool_calls_partial", false);
+    params.prefill_tool_calls_raw       = json_value(data, "__prefill_tool_calls_raw", std::string());
+    params.prefill_assistant_prefix     = json_value(data, "__prefill_assistant_prefix", std::string());
+    if (data.contains("__prefill_tokens")) {
+        for (const auto & tok : data.at("__prefill_tokens")) {
+            params.prefill_tokens.push_back(tok.get<llama_token>());
+        }
+    }
+    if (data.contains("__prefill_token_pieces")) {
+        for (const auto & piece : data.at("__prefill_token_pieces")) {
+            params.prefill_token_pieces.push_back(piece.get<std::string>());
+        }
+    }
+    if (data.contains("__prefill_token_sections")) {
+        for (const auto & sec : data.at("__prefill_token_sections")) {
+            params.prefill_token_sections.push_back((int8_t) sec.get<int>());
+        }
+    }
+    if (data.contains("__prefill_tool_calls_structured")) {
+        for (const auto & jtc : data.at("__prefill_tool_calls_structured")) {
+            common_chat_tool_call tc;
+            tc.id = jtc.value("id", std::string());
+            const auto & fn = jtc.at("function");
+            tc.name = fn.at("name");
+            const auto & args = fn.at("arguments");
+            tc.arguments = args.is_string() ? args.get<std::string>() : args.dump();
+            params.prefill_tool_calls_structured.push_back(tc);
+        }
     }
 
     // debugging

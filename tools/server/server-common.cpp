@@ -1268,6 +1268,294 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
 }
 
+//
+// prefill (assistant continuation) token construction
+//
+// The template cannot render a partial assistant turn, so the turn's token structure is
+// recovered by rendering a dummy user+assistant exchange with alphanumeric placeholders in
+// place of the reasoning/content text, subtracting the user-only render, locating the
+// placeholder spans in the text, and tokenizing each fragment separately (so a boundary
+// BPE merge can never hide a placeholder from the search). The prefill tokens are then
+// spliced from those fragments.
+//
+
+// extract the assistant portion from formatted template output by subtracting the user portion
+static std::string server_prefill_extract_assistant_template(
+        const std::string & formatted_both,
+        const std::string & formatted_user) {
+    if (formatted_both.find(formatted_user) == 0) {
+        // user portion is at the start, return the remainder
+        return formatted_both.substr(formatted_user.length());
+    }
+    // fallback: user portion not at start, return whole thing (should not happen with standard templates)
+    SRV_WRN("Could not subtract user portion from template output, expected prefix: %s\n", formatted_user.c_str());
+    return formatted_both;
+}
+
+// fallback: inject the reasoning placeholder between empty think tags, for templates that output
+// <|think_start|><|think_end|> without a reasoning placeholder when the thinking context is not
+// properly passed
+static void server_prefill_fallback_inject_reasoning(
+        std::string & formatted_with_placeholders,
+        const std::string & reasoning_placeholder) {
+    const std::string empty_think_start = "<think>";
+    const std::string think_end = "</think>";
+
+    size_t think_start_pos = formatted_with_placeholders.find(empty_think_start);
+    if (think_start_pos != std::string::npos) {
+        size_t think_end_pos = formatted_with_placeholders.find(think_end, think_start_pos + empty_think_start.length());
+        if (think_end_pos != std::string::npos) {
+            // found empty think tags, inject the reasoning placeholder
+            std::string before = formatted_with_placeholders.substr(0, think_start_pos + empty_think_start.length());
+            std::string after = formatted_with_placeholders.substr(think_end_pos);
+            formatted_with_placeholders = before + reasoning_placeholder + after;
+
+            SRV_WRN("%s", "FALLBACK: injected reasoning placeholder between empty think tags\n");
+        }
+    }
+}
+
+// Build the prefill token sequence for reasoning/content/tool-call prefill cases, using
+// placeholder-based extraction to recover the template's assistant-turn structure.
+//
+// Prefill cases:
+//   1: reasoning_content only (content is null/missing) -> open reasoning block
+//   2: reasoning_content + non-empty content -> closed reasoning, continue message
+//   3: content only (no reasoning_content) -> regular assistant content prefill
+//   4: reasoning_content + empty content string -> closed reasoning, generate message
+//   0: no reasoning/content case - tool-call-only prefill (assistant prefix + raw tool tokens)
+//
+// Returns an empty vector when the template structure cannot be recovered.
+// prefill_sections receives the echo section of each returned token for the per-token prefill
+// echo; it stays empty (unattributable) for the tag-based fallback, which tokenizes jointly.
+static llama_tokens server_prefill_build_tokens(
+        const llama_vocab * vocab,
+        const common_chat_templates * tmpls,
+        int32_t prefill_case,
+        bool prefill_with_reasoning,
+        const std::string & prefill_reasoning_content,
+        const std::string & prefill_content,
+        const std::string & prefill_assistant_prefix,
+        const std::string & prefill_tool_calls_raw,
+        const std::string & thinking_start,
+        const std::string & thinking_end,
+        const std::string & generation_prompt,
+        std::vector<int8_t> & prefill_sections) {
+    llama_tokens result;
+    prefill_sections.clear();
+
+    // append tokens to the result and tag each with its echo section
+    const auto append = [&result, &prefill_sections](const llama_tokens & toks, int8_t section) {
+        result.insert(result.end(), toks.begin(), toks.end());
+        prefill_sections.insert(prefill_sections.end(), toks.size(), section);
+    };
+
+    // tool-call-only prefill: assistant opener + raw tool tokens, no case reconstruction
+    if (prefill_case == 0) {
+        if (!prefill_assistant_prefix.empty()) {
+            append(common_tokenize(vocab, prefill_assistant_prefix, false, true), SERVER_PREFILL_STRUCTURAL);
+        }
+        append(common_tokenize(vocab, prefill_tool_calls_raw, false, true), SERVER_PREFILL_STRUCTURAL);
+        return result;
+    }
+
+    // tag-based construction: when the template does not render reasoning_content/content as
+    // literal text (e.g. R1-style templates where reasoning lives in the generation prompt),
+    // the turn is built from the generation prompt and the thinking tags instead
+    const bool has_thinking = !thinking_start.empty() && generation_prompt.find(thinking_start) != std::string::npos;
+    const std::string thinking_start_suffix = has_thinking ? "" : thinking_start;
+    const auto build_from_tags = [&]() -> llama_tokens {
+        std::string text;
+        switch (prefill_case) {
+            case 1:
+                text = generation_prompt + thinking_start_suffix + prefill_reasoning_content;
+                break;
+            case 2:
+                text = generation_prompt + thinking_start_suffix + prefill_reasoning_content
+                     + thinking_end + prefill_content;
+                break;
+            case 3:
+                // the assistant prefix is the generation prompt without the thinking start
+                text = (has_thinking
+                    ? generation_prompt.substr(0, generation_prompt.find(thinking_start))
+                    : generation_prompt) + prefill_content;
+                break;
+            case 4:
+                text = generation_prompt + thinking_start_suffix + prefill_reasoning_content + thinking_end;
+                break;
+            default:
+                break;
+        }
+        if (!prefill_tool_calls_raw.empty()) {
+            if (prefill_case == 1) {
+                text += thinking_end;
+            }
+            text += prefill_tool_calls_raw;
+        }
+        SRV_INF("Prefill tokens constructed from generation prompt + thinking tags (case %d)\n", prefill_case);
+        return common_tokenize(vocab, text, false, true);
+    };
+
+    // use simple alphanumeric placeholders to avoid tokenization issues with special characters
+    const std::string reasoning_placeholder = "REASONINGBLOCKPLACEHOLDER";
+    const std::string content_placeholder = "MESSAGECONTENTPLACEHOLDER";
+
+    // create placeholder messages to extract the template structure
+    common_chat_msg user_placeholder;
+    user_placeholder.role = "user";
+    user_placeholder.content = "USERPLACEHOLDER";
+
+    common_chat_msg assistant_placeholder;
+    assistant_placeholder.role = "assistant";
+    // for reasoning cases (1, 2, 4), set the reasoning_content placeholder
+    if (prefill_with_reasoning) {
+        assistant_placeholder.reasoning_content = reasoning_placeholder;
+    }
+    // always set the content placeholder: needed by case 1 to extract the closing sequence
+    // (tokens between the reasoning and content placeholders), and by cases 2, 3, 4
+    assistant_placeholder.content = content_placeholder;
+
+    // format both messages together, then extract the assistant portion
+    common_chat_templates_inputs tmpl_inputs_both;
+    tmpl_inputs_both.messages = {user_placeholder, assistant_placeholder};
+    tmpl_inputs_both.add_generation_prompt = false;
+    tmpl_inputs_both.use_jinja = true;
+    tmpl_inputs_both.enable_thinking = true;  // enable to get the reasoning block structure
+    // for Kimi K2.5 and similar templates, explicitly pass thinking=true through
+    // chat_template_kwargs so the template includes reasoning_content
+    tmpl_inputs_both.chat_template_kwargs["thinking"] = "true";
+    // prefill case 1 (reasoning_content only) forces thinking_forced_open: some templates
+    // do not properly detect open reasoning blocks
+    if (prefill_case == 1) {
+        tmpl_inputs_both.force_thinking_open = true;
+    }
+
+    auto chat_params_both = common_chat_templates_apply(tmpls, tmpl_inputs_both);
+
+    // format just the user message for subtraction
+    common_chat_templates_inputs tmpl_inputs_user;
+    tmpl_inputs_user.messages = {user_placeholder};
+    tmpl_inputs_user.add_generation_prompt = false;
+    tmpl_inputs_user.use_jinja = true;
+
+    auto chat_params_user = common_chat_templates_apply(tmpls, tmpl_inputs_user);
+
+    std::string formatted_with_placeholders = server_prefill_extract_assistant_template(
+        chat_params_both.prompt.str(), chat_params_user.prompt.str());
+
+    // FALLBACK: inject the reasoning placeholder if the template didn't render it
+    server_prefill_fallback_inject_reasoning(formatted_with_placeholders, reasoning_placeholder);
+
+    SRV_DBG("Formatted template with placeholders (assistant only): %s\n", formatted_with_placeholders.c_str());
+
+    const auto tokenize = [&vocab](const std::string & s) {
+        return common_tokenize(vocab, s, false, true);
+    };
+
+    // extract the token sequences for the different template parts; each fragment is tokenized
+    // separately so its boundaries are exact (a BPE merge across a placeholder boundary cannot
+    // hide or displace it)
+    llama_tokens opening_tokens;          // before the first placeholder
+    llama_tokens between_tokens;          // between the reasoning and content placeholders
+    llama_tokens content_opening_tokens;  // after the content placeholder
+
+    if (prefill_with_reasoning) {
+        const size_t reasoning_pos = formatted_with_placeholders.find(reasoning_placeholder);
+        if (reasoning_pos == std::string::npos) {
+            SRV_DBG("Reasoning placeholder not in the template for case %d; using the generation prompt path\n"
+                    "Template output: '%s'\n",
+                    prefill_case, formatted_with_placeholders.c_str());
+            return build_from_tags();
+        }
+        const size_t reasoning_end = reasoning_pos + reasoning_placeholder.size();
+        const size_t content_pos = formatted_with_placeholders.find(content_placeholder);
+
+        // for cases 2, 3, 4 the content placeholder is required; for case 1 it is optional
+        if (prefill_case != 1 && content_pos == std::string::npos) {
+            SRV_ERR("Failed to find the content placeholder in the template for prefill case %d. "
+                    "Template output: '%s'",
+                    prefill_case, formatted_with_placeholders.c_str());
+            return {};
+        }
+
+        SRV_DBG("Placeholder positions: reasoning=%zu, content=%zu, prefill_case=%d, prefill_with_reasoning=%d\n",
+                reasoning_pos, content_pos, prefill_case, (int) prefill_with_reasoning);
+
+        // cases 1, 2, 4: opening tokens precede the reasoning placeholder
+        opening_tokens = tokenize(formatted_with_placeholders.substr(0, reasoning_pos));
+
+        if (content_pos != std::string::npos) {
+            // extract the tokens between the reasoning and content placeholders (the closing
+            // sequence of the reasoning block plus whatever opens the content)
+            if (content_pos < reasoning_end) {
+                SRV_ERR("Invalid placeholder positions: reasoning_end (%zu) > content (%zu), adjusting\n",
+                        reasoning_end, content_pos);
+            }
+            between_tokens = tokenize(formatted_with_placeholders.substr(
+                std::min(reasoning_end, content_pos), content_pos - std::min(reasoning_end, content_pos)));
+
+            const size_t content_end = content_pos + content_placeholder.size();
+            if (content_end < formatted_with_placeholders.size()) {
+                content_opening_tokens = tokenize(formatted_with_placeholders.substr(content_end));
+            }
+        }
+    } else if (prefill_case == 3) {
+        const size_t content_pos = formatted_with_placeholders.find(content_placeholder);
+        if (content_pos == std::string::npos) {
+            SRV_DBG("Content placeholder not in the template for case %d; using the generation prompt path\n", prefill_case);
+            return build_from_tags();
+        }
+
+        // case 3: opening tokens precede the content placeholder
+        opening_tokens = tokenize(formatted_with_placeholders.substr(0, content_pos));
+
+        const size_t content_end = content_pos + content_placeholder.size();
+        if (content_end < formatted_with_placeholders.size()) {
+            content_opening_tokens = tokenize(formatted_with_placeholders.substr(content_end));
+        }
+    }
+
+    // tokenize the actual prefill content
+    llama_tokens actual_reasoning_tokens = tokenize(prefill_reasoning_content);
+    llama_tokens actual_content_tokens = tokenize(prefill_content);
+
+    // construct the prefill token sequence based on the case
+    append(opening_tokens, SERVER_PREFILL_STRUCTURAL);
+
+    if (prefill_case != 3) {
+        // cases 1, 2, 4: add the reasoning content tokens
+        append(actual_reasoning_tokens, SERVER_PREFILL_REASONING);
+
+        // case 1: no closing tokens (the model continues reasoning)
+        // cases 2, 4: add the closing tokens and optionally the content
+        if (prefill_case == 2 || prefill_case == 4) {
+            append(between_tokens, SERVER_PREFILL_STRUCTURAL);
+
+            // case 2: add the content prefill tokens
+            if (prefill_case == 2) {
+                append(actual_content_tokens, SERVER_PREFILL_CONTENT);
+            }
+            // case 4: no content prefill (the model generates from scratch)
+        }
+    } else {
+        // case 3: content-only prefill
+        append(actual_content_tokens, SERVER_PREFILL_CONTENT);
+    }
+
+    // append the raw tool-call tokens at the end of the assistant prefill; a case-1 prefill left
+    // the reasoning block open, so close it with the extracted closing sequence first
+    if (!prefill_tool_calls_raw.empty()) {
+        if (prefill_case == 1 && !between_tokens.empty()) {
+            append(between_tokens, SERVER_PREFILL_STRUCTURAL);
+        }
+        append(tokenize(prefill_tool_calls_raw), SERVER_PREFILL_STRUCTURAL);
+    }
+
+    SRV_INF("Prefill tokens constructed: %zu tokens\n", result.size());
+
+    return result;
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
@@ -1340,8 +1628,8 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("All non-assistant messages must contain 'content'");
         }
         if (role == "assistant") {
-            if (!msg.contains("content") && !msg.contains("tool_calls")) {
-                throw std::invalid_argument("Assistant message must contain either 'content' or 'tool_calls'!");
+            if (!msg.contains("content") && !msg.contains("tool_calls") && !msg.contains("tool_calls_raw") && !msg.contains("reasoning_content")) {
+                throw std::invalid_argument("Assistant message must contain either 'content', 'tool_calls', 'tool_calls_raw', or 'reasoning_content'!");
             }
             if (!msg.contains("content")) {
                 continue; // avoid errors with no content
@@ -1381,6 +1669,84 @@ json oaicompat_chat_params_parse(
         inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
         inputs.add_generation_prompt  = false;
     }
+
+    // Prefill (assistant continuation): every trailing assistant message is continued by the
+    // reconstructed prefill path below, which reconstructs the turn's tokens from template
+    // fragments and pre-feeds the chat session so streaming diffs exclude the prefill. The
+    // upstream continuation cannot do any of this (and rejects tool calls), so it is fully
+    // superseded here: no prefill case ever falls back to it.
+    // Prefill cases: 1 = reasoning only (open block), 2 = reasoning+content, 3 = content only,
+    // 4 = reasoning + empty content (closed block, generate content).
+    bool prefill_assistant_message = opt.prefill_assistant && !inputs.messages.empty() && inputs.messages.back().role == "assistant";
+    int32_t prefill_case = 0;
+    bool prefill_with_reasoning = false;
+    std::string prefill_reasoning_text;
+    std::string prefill_content_text;
+    bool prefill_has_tool_calls = false;
+    bool prefill_tool_calls_is_structured = false;
+    std::string prefill_tool_calls_raw;
+    common_chat_msg prefill_last_message;
+    if (prefill_assistant_message) {
+        const json & last_json_msg = messages.at(messages.size() - 1);
+        prefill_last_message = inputs.messages.back();
+
+        if (last_json_msg.contains("tool_calls_raw") && !last_json_msg.at("tool_calls_raw").is_null()
+                && !last_json_msg.at("tool_calls_raw").get<std::string>().empty()) {
+            prefill_has_tool_calls = true;
+            prefill_tool_calls_raw = last_json_msg.at("tool_calls_raw").get<std::string>();
+            SRV_INF("%s", "Detected raw tool_calls prefill");
+        } else if (!prefill_last_message.tool_calls.empty()) {
+            prefill_has_tool_calls = true;
+            prefill_tool_calls_is_structured = true;
+            SRV_INF("Detected structured tool_calls prefill (%zu calls)\n", prefill_last_message.tool_calls.size());
+        }
+
+        if (last_json_msg.contains("reasoning_content") && !last_json_msg.at("reasoning_content").is_null()
+                && !last_json_msg.at("reasoning_content").get<std::string>().empty()) {
+            prefill_with_reasoning = true;
+            prefill_reasoning_text = prefill_last_message.reasoning_content;
+
+            const bool has_content_field = last_json_msg.contains("content");
+            const bool content_is_null = has_content_field && last_json_msg.at("content").is_null();
+            const std::string content_value = (has_content_field && !content_is_null && last_json_msg.at("content").is_string())
+                ? last_json_msg.at("content").get<std::string>() : "";
+            if (!has_content_field || content_is_null) {
+                prefill_case = 1;
+                prefill_content_text = "";
+            } else if (content_value.empty()) {
+                prefill_case = 4;
+                prefill_content_text = "";
+            } else {
+                prefill_case = 2;
+                prefill_content_text = content_value;
+            }
+            SRV_INF("Detected reasoning prefill case %d\n", prefill_case);
+
+            // the generated text must keep parsing as reasoning for the open cases
+            if (inputs.reasoning_format == COMMON_REASONING_FORMAT_NONE) {
+                inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            }
+        }
+
+        if (prefill_case == 0 && !prefill_with_reasoning && !prefill_has_tool_calls && !prefill_last_message.content.empty()) {
+            prefill_case = 3;
+            prefill_content_text = prefill_last_message.content;
+        }
+
+        if (prefill_case != 0 || prefill_has_tool_calls) {
+            // the prefill path reconstructs the assistant turn from template fragments; the
+            // upstream continuation cannot do that (and rejects tool calls), so disable it
+            inputs.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
+            inputs.add_generation_prompt = false;
+            inputs.messages.pop_back();
+        }
+
+        // prefill case 1 (reasoning_content only) keeps the reasoning block open
+        if (prefill_case == 1) {
+            inputs.force_thinking_open = true;
+        }
+    }
+
     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && inputs.add_generation_prompt) {
         throw std::invalid_argument("Cannot set both add_generation_prompt and continue_final_message to true.");
     }
@@ -1444,6 +1810,208 @@ json oaicompat_chat_params_parse(
     }
 
     llama_params["prompt"] = prompt_str;
+
+    // return_prefill (alias of echo for prefill): whether the response includes the prefilled part
+    llama_params["__return_prefill"] = json_value(body, "return_prefill", opt.return_prefill) || session_params.echo;
+
+    // prefill: serialize structured tool calls, pre-feed the session so streaming diffs exclude
+    // the prefill, and pass the prefill state to the task (prefill tokens are reconstructed from
+    // template fragments at the task level, see build_prefill_tokens)
+    bool prefill_tool_calls_partial = false;
+    std::string prefill_assistant_prefix;
+    if (prefill_case != 0 || prefill_has_tool_calls) {
+        const std::string & thinking_start = out_session.thinking_start_tag();
+        const std::string thinking_end = out_session.thinking_end_tags().empty() ? "" : out_session.thinking_end_tags().front();
+
+        std::string prefill_rendered;
+        if (prefill_has_tool_calls && prefill_tool_calls_is_structured) {
+            // render the trailing assistant message with its tool calls through the template
+            // itself (the uninterrupted-equivalent serialization): the full render minus the
+            // render without the trailing message, with the turn-closing marker dropped so the
+            // model continues the same turn after the calls
+            auto full_inputs = inputs;
+            full_inputs.messages.push_back(prefill_last_message);
+            const std::string full = common_chat_templates_apply(opt.tmpls.get(), full_inputs).prompt.str();
+            const std::string base = common_chat_templates_apply(opt.tmpls.get(), inputs).prompt.str();
+            if (full.size() > base.size() && full.compare(0, base.size(), base) == 0) {
+                prefill_rendered = full.substr(base.size());
+                // drop the turn-closing marker(s) and surrounding whitespace, so the model
+                // continues the same turn instead of starting a new one
+                static const char * closers[] = {
+                    "<|im_end|>", "<|eot_id|>", "<|message_end|>", "</message>", "<|end|>",
+                };
+                for (;;) {
+                    const auto ws_end = prefill_rendered.find_last_not_of(" \t\n");
+                    if (ws_end != std::string::npos) {
+                        prefill_rendered.erase(ws_end + 1);
+                    }
+                    bool stripped = false;
+                    for (const auto * closer : closers) {
+                        const size_t len = strlen(closer);
+                        if (prefill_rendered.size() >= len
+                            && prefill_rendered.compare(prefill_rendered.size() - len, len, closer) == 0) {
+                            prefill_rendered.erase(prefill_rendered.size() - len);
+                            stripped = true;
+                            break;
+                        }
+                    }
+                    if (!stripped) {
+                        break;
+                    }
+                }
+            }
+            bool renders_calls = !prefill_rendered.empty();
+            for (const auto & tc : prefill_last_message.tool_calls) {
+                if (prefill_rendered.find(tc.name) == std::string::npos) {
+                    renders_calls = false;
+                    break;
+                }
+            }
+            if (!renders_calls) {
+                SRV_WRN("%s", "Template does not render assistant tool_calls for prefill; structured prefill unavailable\n");
+                prefill_has_tool_calls = false;
+                prefill_rendered.clear();
+            }
+        }
+
+        // If the raw tool-call prefill does not end at a tool-call boundary, treat it as partial.
+        // The tool-call grammar is built for generated text that starts fresh, so it would force
+        // the model to regenerate the prefix: it is skipped at the task level for a partial prefill.
+        if (prefill_has_tool_calls && !prefill_tool_calls_raw.empty()) {
+            auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
+            const auto & raw = prefill_tool_calls_raw;
+            bool ends_at_call_boundary = false;
+            if (!chat_params.tool_per_call_end.empty()) {
+                ends_at_call_boundary = raw.size() >= chat_params.tool_per_call_end.size()
+                    && raw.compare(raw.size() - chat_params.tool_per_call_end.size(),
+                                   chat_params.tool_per_call_end.size(),
+                                   chat_params.tool_per_call_end) == 0;
+            } else if (!chat_params.tool_section_end.empty()) {
+                ends_at_call_boundary = raw.size() >= chat_params.tool_section_end.size()
+                    && raw.compare(raw.size() - chat_params.tool_section_end.size(),
+                                   chat_params.tool_section_end.size(),
+                                   chat_params.tool_section_end) == 0;
+            } else if (chat_params.tool_format_mode == 1) {
+                // JSON_NATIVE: raw prefill should be valid JSON if complete
+                try {
+                    auto j = json::parse(raw);
+                    ends_at_call_boundary = j.is_array();
+                } catch (...) {
+                    ends_at_call_boundary = false;
+                }
+            } else {
+                // no clear boundary markers; conservatively assume complete
+                ends_at_call_boundary = true;
+            }
+            prefill_tool_calls_partial = !ends_at_call_boundary;
+            if (prefill_tool_calls_partial) {
+                SRV_INF("%s", "Detected partial tool_calls_raw prefill; tool-call grammar will be skipped");
+            }
+        }
+
+        // the assistant opener from the template's generation prompt (tool-only prefill and
+        // the tag-based construction path); rendered over the same (popped) message list
+        std::string prefill_generation_prompt;
+        {
+            auto opener_inputs = inputs;
+            opener_inputs.add_generation_prompt = true;
+            auto opener_params = common_chat_templates_apply(opt.tmpls.get(), opener_inputs);
+            prefill_generation_prompt = opener_params.generation_prompt;
+        }
+        if (prefill_case == 0 && prefill_has_tool_calls) {
+            prefill_assistant_prefix = prefill_generation_prompt;
+        }
+
+        // build the prefill tokens from template fragments; on failure proceed WITHOUT the
+        // prefill: no session feed and no prefill state, so the model and the client both see
+        // a fresh assistant turn
+        llama_tokens prefill_tokens;
+        std::vector<int8_t> prefill_sections;
+        if (!prefill_rendered.empty()) {
+            // structured tool_calls: the template-rendered trailing turn (opener + reasoning +
+            // content + calls), tokenized as one piece; sections stay unattributable, so the
+            // prefill echo keeps its coarse per-section shape
+            prefill_tokens = common_tokenize(vocab, prefill_rendered, false, true);
+        } else {
+            prefill_tokens = server_prefill_build_tokens(
+                vocab, opt.tmpls.get(), prefill_case, prefill_with_reasoning,
+                prefill_reasoning_text, prefill_content_text,
+                prefill_assistant_prefix, prefill_tool_calls_raw,
+                thinking_start, thinking_end, prefill_generation_prompt, prefill_sections);
+        }
+        if (prefill_tokens.empty()) {
+            SRV_ERR("Failed to build prefill tokens, case=%d; continuing without prefill\n", prefill_case);
+        } else {
+            // feed the prefill through the session so the parser state includes it and streaming
+            // diffs start after it (return_prefill emits it as a synthetic first delta instead)
+            std::string prefill_feed;
+            if (!prefill_rendered.empty()) {
+                // structured tool_calls: the template-rendered trailing turn, opener included
+                prefill_feed = prefill_rendered;
+            } else {
+                // the feed mirrors what the model sees: the assistant opener (generation prompt)
+                // followed by the prefill pieces, so the parser grammar sees the exact turn
+                // structure; the thinking start comes from the generation prompt when it has one
+                const bool gen_has_thinking = !thinking_start.empty()
+                    && prefill_generation_prompt.find(thinking_start) != std::string::npos;
+                const std::string thinking_start_suffix = gen_has_thinking ? "" : thinking_start;
+                prefill_feed = prefill_generation_prompt;
+                switch (prefill_case) {
+                    case 1:
+                        prefill_feed = thinking_start_suffix + prefill_reasoning_text;
+                        break;
+                    case 2:
+                        prefill_feed = thinking_start_suffix + prefill_reasoning_text + thinking_end + prefill_content_text;
+                        break;
+                    case 3:
+                        prefill_feed = prefill_content_text;
+                        break;
+                    case 4:
+                        prefill_feed = thinking_start_suffix + prefill_reasoning_text + thinking_end;
+                        break;
+                    default:
+                        break;
+                }
+                if (prefill_has_tool_calls) {
+                    if (prefill_case == 1) {
+                        prefill_feed += thinking_end;
+                    }
+                    prefill_feed += prefill_tool_calls_raw;
+                }
+            }
+            if (!prefill_feed.empty()) {
+                out_session.feed(common_chat_input(prefill_feed));
+            }
+
+            llama_params["__prefill_case"] = prefill_case;
+            llama_params["__prefill_has_reasoning"] = prefill_with_reasoning;
+            llama_params["__prefill_reasoning"] = prefill_reasoning_text;
+            llama_params["__prefill_content"] = prefill_content_text;
+            llama_params["__prefill_has_tool_calls"] = prefill_has_tool_calls;
+            llama_params["__prefill_tool_calls_raw"] = prefill_tool_calls_raw;
+            llama_params["__prefill_tool_calls_partial"] = prefill_tool_calls_partial;
+            llama_params["__prefill_assistant_prefix"] = prefill_assistant_prefix;
+            llama_params["__prefill_tokens"] = json::array();
+            for (const auto tok : prefill_tokens) {
+                llama_params["__prefill_tokens"].push_back(tok);
+            }
+            // per-token echo data: the piece text of each token, only when the sections are
+            // attributable (otherwise the echo keeps its coarse per-section shape)
+            if (prefill_sections.size() == prefill_tokens.size()) {
+                llama_params["__prefill_token_pieces"] = json::array();
+                for (const auto tok : prefill_tokens) {
+                    llama_params["__prefill_token_pieces"].push_back(common_token_to_piece(vocab, tok, true));
+                }
+                llama_params["__prefill_token_sections"] = json::array();
+                for (const auto sec : prefill_sections) {
+                    llama_params["__prefill_token_sections"].push_back((int) sec);
+                }
+            }
+            if (prefill_tool_calls_is_structured && prefill_has_tool_calls) {
+                llama_params["__prefill_tool_calls_structured"] = common_chat_msgs_to_json_oaicompat({prefill_last_message}, false).at(0).at("tool_calls");
+            }
+        }
+    }
 
     // Reasoning budget: pass parameters through to sampling layer
     {

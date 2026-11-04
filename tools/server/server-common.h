@@ -40,6 +40,15 @@ using json = common_json;
 
 using raw_buffer = std::vector<uint8_t>;
 
+// echo section of a prefill token (task_params::prefill_token_sections): which response field
+// the token's piece belongs to, or structural for template syntax that never reaches the
+// client as text (assistant opener, thinking tags, tool-call syntax)
+enum server_prefill_section {
+    SERVER_PREFILL_STRUCTURAL = 0,
+    SERVER_PREFILL_REASONING  = 1,
+    SERVER_PREFILL_CONTENT    = 2,
+};
+
 template <typename T>
 static T json_value(const json & body, const std::string & key, const T & default_value) {
     // Fallback null to default value
@@ -362,6 +371,7 @@ server_tokens tokenize_input_subprompt(
 struct server_chat_params {
     bool use_jinja;
     bool prefill_assistant;
+    bool return_prefill = false; // default for the per-request return_prefill option
     common_reasoning_format reasoning_format;
     std::map<std::string, std::string> chat_template_kwargs; // mapping key --> json value
     common_chat_templates_ptr tmpls;

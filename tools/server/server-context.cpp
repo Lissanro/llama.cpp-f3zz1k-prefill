@@ -1649,6 +1649,7 @@ private:
             chat_params = {
                 /* use_jinja             */ params_base.use_jinja,
                 /* prefill_assistant     */ params_base.prefill_assistant,
+                /* return_prefill        */ params_base.return_prefill,
                 /* reasoning_format      */ params_base.reasoning_format,
                 /* chat_template_kwargs  */ params_base.default_template_kwargs,
                 /* tmpls                 */ std::move(chat_templates),
@@ -2262,6 +2263,18 @@ private:
         res->oaicompat_model   = slot.task->params.oaicompat_model;
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
 
+        // prefill state for update()
+        res->prefill_case                  = slot.task->params.prefill_case;
+        res->prefill_reasoning_content     = slot.task->params.prefill_reasoning_content;
+        res->prefill_content               = slot.task->params.prefill_content;
+        res->return_prefill                = slot.task->params.return_prefill;
+        res->prefill_has_tool_calls        = slot.task->params.prefill_has_tool_calls;
+        res->prefill_tool_calls_partial    = slot.task->params.prefill_tool_calls_partial;
+        res->prefill_tool_calls_raw        = slot.task->params.prefill_tool_calls_raw;
+        res->prefill_tool_calls_structured = slot.task->params.prefill_tool_calls_structured;
+        res->prefill_token_pieces          = slot.task->params.prefill_token_pieces;
+        res->prefill_token_sections        = slot.task->params.prefill_token_sections;
+
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
             res->prob_output = tkn; // copy the token probs
@@ -2282,6 +2295,16 @@ private:
         res->id_slot = slot.id;
 
         res->index = slot.task->index;
+
+        // prefill state for update()
+        res->prefill_case                  = slot.task->params.prefill_case;
+        res->prefill_reasoning_content     = slot.task->params.prefill_reasoning_content;
+        res->prefill_content               = slot.task->params.prefill_content;
+        res->return_prefill                = slot.task->params.return_prefill;
+        res->prefill_has_tool_calls        = slot.task->params.prefill_has_tool_calls;
+        res->prefill_tool_calls_partial    = slot.task->params.prefill_tool_calls_partial;
+        res->prefill_tool_calls_raw        = slot.task->params.prefill_tool_calls_raw;
+        res->prefill_tool_calls_structured = slot.task->params.prefill_tool_calls_structured;
 
         // keep copy of last generated text for debugging purposes
         if (slots_debug) {
@@ -4936,7 +4959,6 @@ void server_context::set_state_callback(server_state_callback_t callback) {
 //
 // server_routes
 //
-
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -4998,6 +5020,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
 
             task.apply_chat_session(chat_session);
+
+            // prefill: append the reconstructed assistant-turn tokens (built at request level
+            // in oaicompat_chat_params_parse from template fragments)
+            if (!task.params.prefill_tokens.empty()) {
+                task.tokens.insert(task.params.prefill_tokens);
+            }
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
