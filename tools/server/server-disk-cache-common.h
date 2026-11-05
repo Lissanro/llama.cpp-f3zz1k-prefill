@@ -64,39 +64,72 @@ static constexpr uint32_t SLOT_META_VERSION_MEDIA_NODE = 4u;        // v1 header
 // slot_meta_features_for (read) below, so the writer and reader can never disagree, and a future
 // format is a contained edit to those two helpers rather than scattered version compares. See
 // docs/kv-cache on the longer-term migration to capability flags / sections.
+
+// boundary type recorded in the msg-meta tail (the trailing cache's per-snapshot classification).
+// GENERATED (gb) is the 0-behind full cache (prompt + newest generated reply) and the implicit
+// value of every pre-msg-meta (v1-v4) file; PROMPT (pb) is the 1-behind prompt state (without the
+// newest generated reply); IMAGE (ib) is the pre-image checkpoint of a media prompt (same message
+// count as the prompt, images cut from the last message).
+static constexpr uint32_t SLOT_BOUNDARY_GENERATED = 0u;
+static constexpr uint32_t SLOT_BOUNDARY_PROMPT    = 1u;
+static constexpr uint32_t SLOT_BOUNDARY_IMAGE     = 2u;
+// CONTEXT (cb) is the shared system-prompt base (the mid-prefill context checkpoint). It is a
+// special case the trailing compaction never removes: the shared preamble stays reusable no
+// matter how far behind the tip it falls.
+static constexpr uint32_t SLOT_BOUNDARY_CONTEXT   = 3u;
+
+// msg-meta tail: v5-v8 carry a message count + boundary type appended after any media/node tail.
+// A chat completion's snapshot carries it (msg_count > 0, or a non-default boundary such as the
+// CONTEXT base); a text completion passes msg_count 0 + GENERATED and keeps the byte-frozen v1-v4
+// base layout. The tail bumps the base version by a fixed offset so the (is_node, has_media)
+// feature decode below stays a single -offset subtraction.
+static constexpr uint32_t SLOT_META_VERSION_MSG_OFFSET = 4u;
+static constexpr uint32_t SLOT_META_VERSION_MSG            = SLOT_META_VERSION            + SLOT_META_VERSION_MSG_OFFSET; // v5: text whole + msg tail
+static constexpr uint32_t SLOT_META_VERSION_MEDIA_MSG      = SLOT_META_VERSION_MEDIA      + SLOT_META_VERSION_MSG_OFFSET; // v6: media whole + msg tail
+static constexpr uint32_t SLOT_META_VERSION_NODE_MSG       = SLOT_META_VERSION_NODE       + SLOT_META_VERSION_MSG_OFFSET; // v7: text node + msg tail
+static constexpr uint32_t SLOT_META_VERSION_MEDIA_NODE_MSG = SLOT_META_VERSION_MEDIA_NODE + SLOT_META_VERSION_MSG_OFFSET; // v8: media node + msg tail
 static constexpr uint32_t SLOT_META_MEDIA_MAX     = 4096u;       // cap: media records per snapshot
 static constexpr uint32_t SLOT_META_ID_MAX        = 256u;        // cap: bytes per media-record id (0 invalid)
 
 // The on-disk feature set a version byte selects: an optional v2-style media tail (fp_mmproj +
 // records, with real LLAMA_TOKEN_NULL cells) and/or an optional v3-style delta-node tail
-// (parent_id + range_lo + range_hi), always written media-then-node. `valid` is false for an
-// unknown version byte. has_media_tail also governs the text/media split the reader keys on:
-// media formats read fp_mmproj for real and permit NULL cells; text formats backfill fp_mmproj
-// from the live value and reject any NULL cell.
+// (parent_id + range_lo + range_hi), always written media-then-node, and/or an optional msg-meta
+// tail (msg_count + boundary, v5-v8), always written last. `valid` is false for an unknown version
+// byte. has_media_tail also governs the text/media split the reader keys on: media formats read
+// fp_mmproj for real and permit NULL cells; text formats backfill fp_mmproj from the live value
+// and reject any NULL cell.
 struct slot_meta_features {
     bool has_media_tail = false;
     bool has_node_tail  = false;
+    bool has_msg_tail   = false;
     bool valid          = false;
 };
 
-// (is_node, has_media) -> version byte. The single write-side mapping point (used by
-// slot_meta_write). Keep in lock-step with slot_meta_features_for.
-static inline uint32_t slot_meta_version_for(bool is_node, bool has_media) {
-    return is_node ? (has_media ? SLOT_META_VERSION_MEDIA_NODE : SLOT_META_VERSION_NODE)
-                   : (has_media ? SLOT_META_VERSION_MEDIA       : SLOT_META_VERSION);
+// (is_node, has_media, has_msg_meta) -> version byte. The single write-side mapping point (used
+// by slot_meta_write). Keep in lock-step with slot_meta_features_for.
+static inline uint32_t slot_meta_version_for(bool is_node, bool has_media, bool has_msg_meta) {
+    const uint32_t base = is_node ? (has_media ? SLOT_META_VERSION_MEDIA_NODE : SLOT_META_VERSION_NODE)
+                                  : (has_media ? SLOT_META_VERSION_MEDIA       : SLOT_META_VERSION);
+    return has_msg_meta ? base + SLOT_META_VERSION_MSG_OFFSET : base;
 }
 
 // version byte -> feature set. The single read-side mapping point (used by slot_meta_read to
 // both whitelist the version and drive which tails/validation apply). Keep in lock-step with
 // slot_meta_version_for.
 static inline slot_meta_features slot_meta_features_for(uint32_t version) {
-    switch (version) {
-        case SLOT_META_VERSION:            return { /*media*/false, /*node*/false, /*valid*/true };
-        case SLOT_META_VERSION_MEDIA:      return { /*media*/true,  /*node*/false, /*valid*/true };
-        case SLOT_META_VERSION_NODE:       return { /*media*/false, /*node*/true,  /*valid*/true };
-        case SLOT_META_VERSION_MEDIA_NODE: return { /*media*/true,  /*node*/true,  /*valid*/true };
-        default:                           return { /*media*/false, /*node*/false, /*valid*/false };
+    // a v5-v8 msg-tail version decodes as its (is_node, has_media) base plus the msg flag
+    const bool msg = version >= SLOT_META_VERSION_MSG && version <= SLOT_META_VERSION_MEDIA_NODE_MSG;
+    const uint32_t base = msg ? version - SLOT_META_VERSION_MSG_OFFSET : version;
+    slot_meta_features f;
+    switch (base) {
+        case SLOT_META_VERSION:            f.has_media_tail = false; f.has_node_tail = false; f.valid = true; break;
+        case SLOT_META_VERSION_MEDIA:      f.has_media_tail = true;  f.has_node_tail = false; f.valid = true; break;
+        case SLOT_META_VERSION_NODE:       f.has_media_tail = false; f.has_node_tail = true;  f.valid = true; break;
+        case SLOT_META_VERSION_MEDIA_NODE: f.has_media_tail = true;  f.has_node_tail = true;  f.valid = true; break;
+        default:                           f.valid = false; break;
     }
+    f.has_msg_tail = msg && f.valid;
+    return f;
 }
 
 // Model/quant/context fingerprint that MUST match for a restore to be sound. All
@@ -298,7 +331,9 @@ bool slot_meta_write(const std::string & state_filepath,
                      bool     is_node   = false, // true => v3 delta-node meta (with parent + range)
                      uint64_t parent_id = 0,     // parent node's chain_hash (0 = root)
                      uint32_t range_lo  = 0,     // this node's .bin holds KV cells [range_lo,
-                     uint32_t range_hi  = 0);    // range_hi); ignored for a whole snapshot
+                     uint32_t range_hi  = 0,     // range_hi); ignored for a whole snapshot
+                     uint32_t msg_count = 0,     // message count for the msg-meta tail (v5-v8); 0 = no tail
+                     uint32_t boundary  = SLOT_BOUNDARY_GENERATED); // SLOT_BOUNDARY_*, forces the tail when != GENERATED
 
 // Read a .meta sidecar (version-aware: v1, v2, v3 and v4). Returns true and fills the
 // outputs iff a valid sidecar exists; any short read / bad magic / unknown version /
@@ -323,7 +358,9 @@ bool slot_meta_read(const std::string & state_filepath,
                     std::vector<server_media_record> & media_out,
                     uint64_t * parent_out   = nullptr,
                     uint32_t * range_lo_out = nullptr,
-                    uint32_t * range_hi_out = nullptr);
+                    uint32_t * range_hi_out = nullptr,
+                    uint32_t * msg_count_out = nullptr, // msg-meta tail (v5-v8); 0 when absent (v1-v4)
+                    uint32_t * boundary_out  = nullptr); // SLOT_BOUNDARY_*, GENERATED when absent
 
 //
 // auto disk cache block chain hashing
