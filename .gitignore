@@ -145,6 +145,7 @@ flake.lock
 # Local working (never commit)
 
 /plans/
+/reference/
 /patches*
 /patche*
 
