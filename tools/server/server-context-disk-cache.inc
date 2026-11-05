@@ -3231,6 +3231,318 @@
         }
     }
 
+    // trailing compaction (--slot-save-trailing N): runs after a GENERATED tip publishes (the caller
+    // gates on boundary/msg_count). Keeps the N most recent trailing snapshots of the chain (the new
+    // tip plus the next N-1 longest smaller exact prefixes) and removes the rest, for ALL model types
+    // (the dense-only gate of the deprecated --slot-save-compact was a design mistake: it left
+    // FULL/recurrent/hybrid and SWA models, the very class that most needs the mid-range coverage,
+    // without any). N == 1 keeps only the tip (= the old compaction). Delta nodes (parent_id != 0),
+    // pinned snapshots, live delta parents and the system-prompt CONTEXT base are never compacted.
+    void auto_compact_trailing_after_save(const std::string & new_path,
+                                          const llama_tokens & new_toks,
+                                          const std::vector<server_media_record> & new_media,
+                                          uint32_t new_msg_count) {
+        if (params_base.slot_save_incremental || params_base.slot_save_trailing < 1 || new_toks.empty()) {
+            return;
+        }
+        // only auto-cache files are candidates; manual filenames are user-owned and never compacted
+        const std::string new_fname = std::filesystem::path(new_path).filename().string();
+        if (new_fname.rfind("auto-", 0) != 0) {
+            return;
+        }
+
+        struct compact_entry {
+            std::string path;
+            llama_tokens toks;
+            std::vector<server_media_record> media;
+            uint64_t parent_id = 0;
+            uint32_t range_lo  = 0;
+            uint32_t msg_count = 0;
+            uint32_t boundary  = SLOT_BOUNDARY_GENERATED;
+            bool     has_children = false;
+        };
+
+        std::error_code ec;
+        std::vector<compact_entry> all;
+        std::map<std::pair<uint64_t, uint32_t>, size_t> node_by_key;
+
+        for (std::filesystem::directory_iterator it(params_base.slot_save_path, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) {
+                continue;
+            }
+            const std::string p = it->path().string();
+            const std::string fname = it->path().filename().string();
+            if (fname.rfind("auto-", 0) != 0) {
+                continue; // manual saves are never auto-compacted
+            }
+            if (p.size() < 4 || p.compare(p.size() - 4, 4, ".bin") != 0) {
+                continue;
+            }
+            if (p == new_path) {
+                continue; // skip the just-written snapshot
+            }
+            model_fp fp;
+            llama_tokens meta_toks;
+            std::vector<server_media_record> meta_media;
+            uint64_t parent_id = 0;
+            uint32_t range_lo = 0, range_hi = 0;
+            uint32_t msg_count = 0, boundary = SLOT_BOUNDARY_GENERATED;
+            if (!slot_meta_read(p, cur_fp.fp_mmproj, fp, meta_toks, meta_media,
+                                &parent_id, &range_lo, &range_hi, &msg_count, &boundary)) {
+                continue;
+            }
+            if (!(fp == cur_fp)) {
+                continue; // different model/geometry: not a prefix of this prompt
+            }
+            compact_entry e;
+            e.path = p;
+            e.toks = std::move(meta_toks);
+            e.media = std::move(meta_media);
+            e.parent_id = parent_id;
+            e.range_lo  = range_lo;
+            e.msg_count = msg_count;
+            e.boundary  = boundary;
+            all.push_back(std::move(e));
+        }
+
+        // Build the on-disk node identity map so we can protect parents of live delta chains.
+        for (size_t i = 0; i < all.size(); ++i) {
+            uint64_t node_id = 0;
+            uint32_t n_tokens = 0;
+            if (slot_save_parse_node_id(all[i].path, node_id, n_tokens)) {
+                node_by_key[{node_id, n_tokens}] = i;
+            }
+        }
+        for (size_t i = 0; i < all.size(); ++i) {
+            if (all[i].parent_id != 0) {
+                auto it = node_by_key.find({all[i].parent_id, all[i].range_lo});
+                if (it != node_by_key.end()) {
+                    all[it->second].has_children = true;
+                }
+            }
+        }
+
+        // compaction candidates with their token length + message count; the trailing keep picks
+        // the allowed trailing offsets of the chain
+        struct cand {
+            size_t n_tokens = 0;
+            std::string path;
+            uint32_t msg_count = 0;
+            uint32_t boundary  = SLOT_BOUNDARY_GENERATED;
+        };
+        std::vector<cand> candidates;
+        for (const auto & e : all) {
+            // only WHOLE-ROOT snapshots are compaction candidates. A delta node (parent_id != 0)
+            // is part of an incremental checkpoint tree and is never compacted here - its space
+            // is reclaimed by the tree-aware LRU, never by prefix compaction. This also keeps a
+            // previous --slot-save-incremental run safe when the server is later restarted without
+            // incremental mode: its delta nodes are left untouched.
+            if (e.parent_id != 0) {
+                continue;
+            }
+            if (e.has_children) {
+                continue; // a live delta still depends on this whole root
+            }
+            // a pinned snapshot is user-reserved and must survive compaction like it survives LRU
+            std::error_code pec;
+            if (std::filesystem::exists(e.path + ".pin", pec) && !pec) {
+                continue;
+            }
+            if (e.toks.size() >= new_toks.size()) {
+                continue; // only shorter prefixes are superseded
+            }
+            // exact cell-token prefix match (media cells are LLAMA_TOKEN_NULL on both sides)
+            if (!std::equal(e.toks.begin(), e.toks.end(), new_toks.begin())) {
+                continue;
+            }
+            // media records inside the shared prefix must also match byte-for-byte
+            bool media_ok = true;
+            for (const auto & rec : e.media) {
+                if ((size_t) rec.start_idx >= e.toks.size()) {
+                    break; // record starts outside the shared prefix
+                }
+                const auto it = std::lower_bound(new_media.begin(), new_media.end(), rec.start_idx,
+                    [](const server_media_record & r, uint32_t s) { return r.start_idx < s; });
+                const bool match = it != new_media.end()             &&
+                                   it->start_idx == rec.start_idx    &&
+                                   it->id        == rec.id           &&
+                                   it->n_tokens  == rec.n_tokens     &&
+                                   it->n_pos     == rec.n_pos        &&
+                                   it->nx        == rec.nx           &&
+                                   it->ny        == rec.ny           &&
+                                   it->is_audio  == rec.is_audio;
+                if (!match) {
+                    media_ok = false;
+                    break;
+                }
+            }
+            if (!media_ok) {
+                continue;
+            }
+            candidates.push_back({e.toks.size(), e.path, e.msg_count, e.boundary});
+        }
+
+        // trailing-offset keep (--slot-save-trailing N): a candidate's offset is the tip's message
+        // count minus its own, and the allowed offsets are {1, 2} plus powers of two up to the
+        // oldest the item limit permits (2^(N-2): N=4 keeps {1,2,4}, N=5 {1,2,4,8}, ...). Old/text
+        // units with no message count cannot be placed in the trailing hierarchy and are pushed
+        // away. The system-prompt CONTEXT base is never compacted. A text tip (no message count)
+        // falls back to keeping the N-1 longest exact prefixes (the pre-msg-meta behaviour).
+        const int N = params_base.slot_save_trailing;
+        const uint32_t oldest_allowed = N >= 2 ? (uint32_t) (1u << (N - 2)) : 0u;
+        std::unordered_set<std::string> to_delete;
+
+        // per-candidate keep/drop decision for the trailing-cache log: the N-behind offset, whether
+        // the snapshot survives, the keep-rule slot it fills (its own offset for {1,2}, the
+        // power-of-two anchor for a representative, 0 otherwise), and a one-line reason. Collected
+        // so the resulting cache state is inspectable at a glance (one candidate per line).
+        struct trail_decision {
+            uint32_t offset = 0;
+            uint32_t msg_count = 0;
+            uint32_t boundary = SLOT_BOUNDARY_GENERATED;
+            std::string path;
+            bool     kept = false;
+            uint32_t slot = 0;
+            const char * reason = "";
+        };
+        std::vector<trail_decision> decisions;
+
+        if (new_msg_count > 0) {
+            // trailing-offset keep: offsets {1, 2} (capped by the item limit) always survive; for
+            // each power-of-two anchor 4..oldest (oldest = 2^(N-2)) the largest offset past the
+            // previous anchor's pick survives, so a filler under a missing anchor is not dropped
+            // before it can reach a far anchor (a powers-only rule would lose that coverage).
+            // Everything else on the trail is compacted away. CONTEXT and non-placeable old/text
+            // units are handled out of band.
+            std::vector<std::pair<uint32_t, std::string>> trail; // (offset, path) past the {1,2} cap
+            std::map<std::string, const cand *> by_path;
+            for (const auto & c : candidates) {
+                by_path[c.path] = &c;
+            }
+            for (const auto & c : candidates) {
+                if (c.boundary == SLOT_BOUNDARY_CONTEXT) {
+                    continue; // system-prompt base: never compacted
+                }
+                // image-boundary pairing: a pre-image checkpoint's main is its turn's full cache
+                // (gb), which shares its message count. The current turn's checkpoint (same count
+                // as the new tip) is kept with the tip; an older one shares its gb's offset below
+                // and is kept or dropped with it - never removed on its own.
+                if (c.boundary == SLOT_BOUNDARY_IMAGE && c.msg_count == new_msg_count) {
+                    decisions.push_back({0, c.msg_count, c.boundary, c.path, true, 0, "image-boundary of the tip"});
+                    continue; // kept with its full cache (the new tip)
+                }
+                const bool placeable = c.msg_count > 0 && c.msg_count < new_msg_count;
+                if (!placeable) {
+                    to_delete.insert(c.path); // old/text unit: cannot be placed, pushed away
+                    decisions.push_back({0, c.msg_count, c.boundary, c.path, false, 0, "no message count (old/text unit)"});
+                    continue;
+                }
+                const uint32_t offset = new_msg_count - c.msg_count;
+                if (offset <= 2 && offset <= oldest_allowed) {
+                    decisions.push_back({offset, c.msg_count, c.boundary, c.path, true, offset, "keep offset"});
+                    continue; // {1, 2} within the item limit always survive
+                }
+                trail.push_back({offset, c.path});
+            }
+            std::sort(trail.begin(), trail.end()); // offset ascending
+            std::unordered_set<uint32_t> keep_offsets;
+            std::map<uint32_t, uint32_t> off_to_anchor; // representative offset -> the anchor slot it fills
+            uint32_t prev = 2;
+            for (uint32_t anchor = 4; anchor <= oldest_allowed; anchor <<= 1) {
+                uint32_t best = 0;
+                for (const auto & t : trail) {
+                    if (t.first > prev && t.first <= anchor) {
+                        best = t.first; // ascending scan: last in-range is the largest
+                    }
+                }
+                if (best != 0) {
+                    keep_offsets.insert(best);
+                    off_to_anchor[best] = anchor;
+                    prev = best;
+                }
+            }
+            for (const auto & t : trail) {
+                const cand & c = *by_path[t.second];
+                if (keep_offsets.count(t.first)) {
+                    decisions.push_back({t.first, c.msg_count, c.boundary, c.path, true, off_to_anchor[t.first], "anchor representative"});
+                } else {
+                    to_delete.insert(t.second);
+                    decisions.push_back({t.first, c.msg_count, c.boundary, c.path, false, 0, "not a keep offset"});
+                }
+            }
+        } else {
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const cand & a, const cand & b) { return a.n_tokens > b.n_tokens; });
+            const int keep = std::max(0, N - 1);
+            int kept = 0;
+            for (const auto & c : candidates) {
+                if (c.boundary == SLOT_BOUNDARY_CONTEXT) {
+                    continue;
+                }
+                if (kept < keep) {
+                    ++kept;
+                    continue; // this candidate survives as a trailing item
+                }
+                to_delete.insert(c.path);
+            }
+        }
+
+        for (const auto & path : to_delete) {
+            std::error_code dec;
+            std::filesystem::remove(path, dec);
+            std::filesystem::remove(slot_meta_sidecar_path(path), dec);
+            std::filesystem::remove(slot_logits_sidecar_path(path), dec);
+            std::filesystem::remove(slot_draft_sidecar_path(path), dec);
+        }
+        // remove now-stale index entries immediately so a concurrent restore does not try to use a
+        // compacted-away file (it would fail safely anyway, but avoiding the attempt is cleaner).
+        if (!to_delete.empty()) {
+            std::lock_guard<std::mutex> lk(auto_idx.mtx);
+            auto_index_drop_missing_locked();
+        }
+        // Clear trailing-cache state log (INFO, visible without verbose): the N-behind array showing
+        // which keep-rule slots hold a snapshot ([0]=tip, [1]/[2] the {1,2} offsets, [4]/[8]/... the
+        // power-of-two anchors - an anchor filled by a smaller-offset representative shows its real
+        // offset), then each kept/compacted candidate on its own line with its offset and reason.
+        if (new_msg_count > 0) {
+            std::vector<uint32_t> slots;
+            for (uint32_t s = 1; s <= 2 && s <= oldest_allowed; ++s) { slots.push_back(s); }
+            for (uint32_t a = 4; a <= oldest_allowed; a <<= 1) { slots.push_back(a); }
+            std::string array;
+            {
+                char tmp[40];
+                snprintf(tmp, sizeof tmp, "[0]=msg%u(tip)", new_msg_count);
+                array = tmp;
+            }
+            for (uint32_t s : slots) {
+                const trail_decision * d = nullptr;
+                for (const auto & dec : decisions) {
+                    if (dec.kept && dec.slot == s) { d = &dec; break; }
+                }
+                char tmp[80];
+                if (d == nullptr) {
+                    snprintf(tmp, sizeof tmp, " [%u]=None", s);
+                } else if (d->offset != s) {
+                    snprintf(tmp, sizeof tmp, " [%u]=msg%u(off%u)", s, d->msg_count, d->offset);
+                } else {
+                    snprintf(tmp, sizeof tmp, " [%u]=msg%u", s, d->msg_count);
+                }
+                array += tmp;
+            }
+            SRV_INF("auto cache: trailing tip msg=%u gb (trailing=%d, oldest=%u); N-behind%s\n",
+                    new_msg_count, N, oldest_allowed, array.c_str());
+            for (const auto & dec : decisions) {
+                const char * b = dec.boundary == SLOT_BOUNDARY_IMAGE ? "ib" : dec.boundary == SLOT_BOUNDARY_PROMPT ? "pb" : "gb";
+                const std::string fname = std::filesystem::path(dec.path).filename().string();
+                SRV_INF("auto cache:   %s [off %3u] msg=%-6u %s %s (%s)\n",
+                        dec.kept ? "keep" : "drop", dec.offset, dec.msg_count, b, fname.c_str(), dec.reason);
+            }
+            SRV_INF("auto cache: compacted %zu file(s)\n", to_delete.size());
+        }
+    }
+
     void aw_publish(aw_job & job) {
         const int64_t t_start = ggml_time_us();
         int64_t t_write = 0, t_sync = 0, t_pub = 0, t_evict = 0;
@@ -3462,6 +3774,13 @@
         }
         t_evict = ggml_time_us() - t_e0;
         published_ok = published;
+        // trailing compaction: after a GENERATED tip (the 0-behind full cache) publishes, bound the
+        // chain to the N most recent trailing snapshots. The tip's msg_count is the offset reference;
+        // running it on a prompt-boundary or CONTEXT save would take the wrong count and shift every
+        // older snapshot's offset by one, mis-placing the chain, so it is gated to the tip here.
+        if (published && !job.is_node && job.boundary == SLOT_BOUNDARY_GENERATED && job.msg_count > 0) {
+            auto_compact_trailing_after_save(fname, *job.toks, job.media, job.msg_count);
+        }
         if (published) {
             aw_cnt.site_published[job.site]++;
             (job.is_node ? aw_cnt.delta : aw_cnt.root)++;
