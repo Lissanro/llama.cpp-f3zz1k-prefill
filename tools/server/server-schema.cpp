@@ -510,6 +510,9 @@ task_params eval_llama_cmpl_schema(
         f->eval(ctx, data);
     }
 
+    // request message count for the trailing compaction's msg-meta tail (from oaicompat parse)
+    params.msg_count                    = json_value(data, "message_count", 0);
+
     // prefill (assistant continuation) state, produced by oaicompat_chat_params_parse
     params.prefill_case                 = json_value(data, "__prefill_case", 0);
     params.prefill_with_reasoning       = json_value(data, "__prefill_has_reasoning", false);

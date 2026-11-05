@@ -1687,6 +1687,22 @@
     // prompts publish v2 sidecars carrying per-chunk identity records (the KV state file already
     // holds the embeddings, so identity metadata is all the disk side needs).
     // The callers skip redundant writes (an equal-or-longer snapshot already covers this prefix). This is
+    // The rendered message count (the template's message boundaries) is the authoritative count for
+    // the trailing cache's msg_count offsets. The raw request message count and the span count can
+    // disagree in both directions: the spans may include one priming span (the template's generation
+    // prompt), so spans.size() can be raw + 1; or the raw count can exceed the spans (the template
+    // merges tool-call messages or omits the continuation-target span). The count that maps cleanly
+    // onto the spans is the smaller of the two; use it, falling back to the raw count when no spans
+    // were parsed. It increments by one per turn either way, so trailing offsets stay comparable.
+    static int32_t eff_msg_count(const server_task & task) {
+        const auto & spans = task.params.message_spans.spans;
+        const int32_t raw = task.params.msg_count;
+        if (spans.empty()) {
+            return raw;
+        }
+        return std::min(raw, (int32_t) spans.size());
+    }
+
     // the CAPTURE half shared by every save site: the capacity pre-flight, the delta probe and both
     // fallbacks, the copy of the state into host memory, then the hand-off to the background writer
     // (aw_publish), which writes the state + .logits + .dft + .meta temps, syncs them, renames them with
@@ -1779,6 +1795,30 @@
         job->kb      = kb;
         job->fp      = fp;
         job->media   = media;
+        // msg-meta tail: classify the snapshot for the trailing compaction. The CONTEXT base (the
+        // mid-prefill system-prompt checkpoint) is protected from compaction regardless of count; a
+        // prompt-boundary node is the 1-behind prompt state (no generated reply yet, so no +1); a
+        // generated tip is the 0-behind full cache (prompt + newest reply, +1). A text completion
+        // (msg_count 0, GENERATED) writes no tail and keeps the byte-frozen v1-v4 layout.
+        {
+            const auto & wtask = slot.task ? slot.task : slot.task_prev;
+            const int32_t eff = wtask ? eff_msg_count(*wtask) : 0;
+            switch (site) {
+                case AUTO_SAVE_SITE_SYSTEM_NODE:
+                    job->boundary  = SLOT_BOUNDARY_CONTEXT;
+                    job->msg_count = 0;
+                    break;
+                case AUTO_SAVE_SITE_PROMPT_NODE:
+                case AUTO_SAVE_SITE_PREFILL_CKPT:
+                    job->boundary  = SLOT_BOUNDARY_PROMPT;
+                    job->msg_count = (uint32_t) std::max(0, eff);
+                    break;
+                default:
+                    job->boundary  = SLOT_BOUNDARY_GENERATED;
+                    job->msg_count = eff <= 0 ? 0u : (uint32_t) (eff + 1);
+                    break;
+            }
+        }
 
         // Sizes, the delta probe and the U6 check, all from the size query: no state is copied and nothing
         // is written until the unit is known to be publishable.
@@ -2100,6 +2140,8 @@
         bool        is_node   = false;
         uint64_t    parent_id = 0;
         uint32_t    parent_hi = 0;
+        uint32_t    msg_count = 0;                 // msg-meta tail: request message count (+reply for a tip)
+        uint32_t    boundary  = SLOT_BOUNDARY_GENERATED; // msg-meta tail: the snapshot's boundary type
         std::vector<float> logits;                 // empty: no .logits sidecar
         int32_t     n_vocab   = 0;
         bool        has_dft   = false;
@@ -3261,8 +3303,11 @@
             const int64_t t0 = ggml_time_us();
             const bool meta_ok = job.is_node
                 ? slot_meta_write(job.tmp, job.fp, *job.toks, job.hash, job.media, /*is_node=*/true,
-                                  job.parent_id, job.parent_hi, (uint32_t) job.toks->size())
-                : slot_meta_write(job.tmp, job.fp, *job.toks, job.hash, job.media);
+                                  job.parent_id, job.parent_hi, (uint32_t) job.toks->size(),
+                                  job.msg_count, job.boundary)
+                : slot_meta_write(job.tmp, job.fp, *job.toks, job.hash, job.media, /*is_node=*/false,
+                                  /*parent_id=*/0, /*range_lo=*/0, /*range_hi=*/0,
+                                  job.msg_count, job.boundary);
             if (!meta_ok || !aw_sync_path(slot_meta_sidecar_path(job.tmp), false)) {
                 aw_fail(job, ".meta sidecar write failed");
                 finish();

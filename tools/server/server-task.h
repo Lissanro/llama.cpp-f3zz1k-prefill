@@ -100,6 +100,11 @@ struct task_params {
     // system-node position; -1 when unknown (no chat template render, media, probe failure)
     int32_t preamble_end = -1;
 
+    // number of chat messages in the request (0 for a text completion); the trailing compaction
+    // uses it to compute how many messages behind each auto-cache snapshot is. Robust (the request
+    // message count), unlike the delimiter-based message_spans which can come up empty.
+    int32_t msg_count = 0;
+
     // prefill (assistant continuation) state, parsed from the request's trailing assistant message;
     // prefill_case: 0 = no prefill, 1-4 = reasoning/content cases (see docs/prefill-continuation.md)
     int32_t prefill_case = 0;
