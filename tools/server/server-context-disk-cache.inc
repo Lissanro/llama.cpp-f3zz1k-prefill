@@ -1703,6 +1703,106 @@
         return std::min(raw, (int32_t) spans.size());
     }
 
+    // Trailing-cache chain reconstruction (--slot-save-trailing N): compute the checkpoints at each
+    // trailing offset behind 2, 4, 8, ... up to the oldest the item limit permits (2^(N-2)) whose
+    // message boundary lies inside the prefill range [n_past, N). behind-k state = the prompt of
+    // (msg_count + 1 - k) messages; its boundary is the start of the next message (0-indexed span
+    // msg_count - k + 1), block-aligned down and cut to a text boundary. Points are sorted ascending;
+    // the exact-prefix dedup at the save removes any a node or an earlier point already covers. The
+    // behind-1 prompt state is the prompt node (prompt_save_pos), so k starts at 2.
+    std::vector<server_slot::trailing_save_point> compute_trailing_save_points(server_slot & slot, int32_t n_past) {
+        std::vector<server_slot::trailing_save_point> out;
+        if (!auto_cache_enabled() || params_base.slot_save_trailing < 1 || params_base.slot_save_incremental) {
+            return out;
+        }
+        if (!slot.task || !slot.task->need_sampling() || slot.task->params.msg_count <= 0) {
+            return out;
+        }
+        if (slot.prompt.tokens.has_media()) {
+            return out; // text-only: media makes the block-hash chain sparse; media prompts keep behind-1 via the prompt node
+        }
+        const auto & spans = slot.task->params.message_spans.spans;
+        const int32_t num_messages = (int32_t) spans.size();
+        if (num_messages == 0) {
+            return out; // no message boundaries -> cannot map msg_counts to positions
+        }
+        const int32_t msg_count = eff_msg_count(*slot.task);
+        const int32_t prompt_end = slot.task->n_tokens();
+        const int N = params_base.slot_save_trailing;
+        const uint32_t oldest = N >= 2 ? (1u << (N - 2)) : 0u;
+        const int B = params_base.slot_save_block;
+        const int32_t floor_len = std::max(B, params_base.slot_save_min_tokens);
+        for (uint32_t k = 2; k <= oldest; k <<= 1) {
+            const int32_t msg_idx = msg_count - (int32_t) k + 1;
+            if (msg_idx < 1 || msg_idx >= num_messages) {
+                continue; // offset reaches past the first message or past the rendered spans
+            }
+            int32_t pos = spans[msg_idx].pos;
+            pos -= B > 0 ? pos % B : 0; // block-align down
+            if (pos < floor_len || pos <= n_past || pos >= prompt_end) {
+                continue;
+            }
+            out.push_back({pos, (uint32_t) msg_idx});
+        }
+        std::sort(out.begin(), out.end(), [](const auto & a, const auto & b) { return a.pos < b.pos; });
+        for (const auto & pt : out) {
+            SLT_INF(slot, "trailing reconstruction: candidate point msg_count=%u pos=%d (n_past=%d prompt_end=%d oldest=%u)\n",
+                    pt.msg_count, pt.pos, n_past, prompt_end, oldest);
+        }
+        return out;
+    }
+
+    // Fire one armed trailing-reconstruction point (slot.trailing_saves[trailing_save_idx]) at the
+    // instant a cold-prefilling slot is resident at exactly point.pos (clamped there, this batch
+    // decoded). The resident sequence IS the true whole state at point.pos, so the whole-save is
+    // sound for dense, SWA and recurrent/hybrid - the same argument as the mid-prefill base save.
+    // Text-only, block-aligned, exact-prefix dedup; the index advances on fire and on every skip.
+    void auto_save_trailing_point(server_slot & slot) {
+        if (!auto_cache_enabled() || params_base.slot_save_incremental) {
+            slot.trailing_saves.clear();
+            slot.trailing_save_idx = 0;
+            return;
+        }
+        if (slot.trailing_save_idx >= slot.trailing_saves.size()) {
+            return;
+        }
+        if (slot.prompt.tokens.has_media() || !are_lora_equal(slot.lora, params_base.lora_adapters)) {
+            slot.trailing_saves.clear();
+            slot.trailing_save_idx = 0;
+            return;
+        }
+        const auto point = slot.trailing_saves[slot.trailing_save_idx];
+        const int32_t pos = point.pos;
+        if (!slot.task || pos <= 0 || pos >= slot.task->n_tokens()) {
+            return; // defensive: the firing loop advances past the point
+        }
+        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
+        if ((int32_t) toks.size() != pos) {
+            return; // defensive: the hook must fire with the slot resident at exactly pos
+        }
+        const int B = params_base.slot_save_block;
+        if (B <= 0 || (pos % B) != 0) {
+            return;
+        }
+        uint64_t unit_id = 0;
+        const auto bhs = auto_block_hashes(toks, {}, B, cur_fp.fp_model, cur_fp.fp_mmproj, &unit_id);
+        const size_t kb = (size_t) (pos / B) - 1;
+        if (kb >= bhs.size()) {
+            return;
+        }
+        const uint64_t ckpt_hash = bhs[kb];
+        {
+            std::lock_guard<std::mutex> lk(auto_idx.mtx);
+            if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) pos, unit_id)) {
+                return; // dedup: an exact-prefix snapshot already covers this boundary
+            }
+        }
+        SLT_INF(slot, "trailing reconstruction: save msg_count=%u pos=%d\n", point.msg_count, pos);
+        auto_publish_snapshot(slot, AUTO_SAVE_SITE_PROMPT_NODE, ctx_tgt, toks, /*lo=*/0, /*hi=*/pos,
+                              ckpt_hash, bhs, /*kb=*/kb, cur_fp,
+                              /*media=*/{}, /*parent_id=*/0, /*msg_count_override=*/(int32_t) point.msg_count);
+    }
+
     // the CAPTURE half shared by every save site: the capacity pre-flight, the delta probe and both
     // fallbacks, the copy of the state into host memory, then the hand-off to the background writer
     // (aw_publish), which writes the state + .logits + .dft + .meta temps, syncs them, renames them with
@@ -1730,7 +1830,11 @@
                                size_t kb,
                                const model_fp & fp,
                                const std::vector<server_media_record> & media = {},
-                               uint64_t parent_id = 0) {
+                               uint64_t parent_id = 0,
+                               // trailing reconstruction only: the snapshot's msg-meta count differs from the
+                               // site's default (a behind-k prompt boundary, not the current request's count).
+                               // -1 = derive msg_count from the site and the slot's task, as every other site does.
+                               int32_t msg_count_override = -1) {
         aw_cnt.site_requested[site]++;
         bool     is_node   = lo > 0;      // lo > 0 <=> a delta parented at parent_hi == lo
         uint32_t parent_hi = (uint32_t) lo; // both cleared below if the U6 delta cell-count check fails
@@ -1817,6 +1921,9 @@
                     job->boundary  = SLOT_BOUNDARY_GENERATED;
                     job->msg_count = eff <= 0 ? 0u : (uint32_t) (eff + 1);
                     break;
+            }
+            if (msg_count_override >= 0) {
+                job->msg_count = (uint32_t) msg_count_override; // trailing reconstruction's behind-k count
             }
         }
 
@@ -4877,6 +4984,14 @@
                 }
                 slot.ckpt_save_idx++;
             }
+            // trailing-cache reconstruction points: the same mechanism at each behind-2/4/8... boundary
+            while (slot.trailing_save_idx < slot.trailing_saves.size() &&
+                   slot.trailing_saves[slot.trailing_save_idx].pos <= slot.prompt.n_tokens()) {
+                if (slot.trailing_saves[slot.trailing_save_idx].pos == slot.prompt.n_tokens()) {
+                    auto_save_trailing_point(slot);
+                }
+                slot.trailing_save_idx++;
+            }
             if (aw.test_prefill_delay_ms > 0) {
                 // test hook (LLAMA_TEST_SLOT_SAVE_PREFILL_DELAY_MS): slow every prefill batch down so a test can
                 // interrupt a prefill between two checkpoints
@@ -5239,6 +5354,8 @@
         slot.ckpt_save_pos.clear();
         slot.ckpt_save_idx   = 0;
         slot.ckpt_prev_whole.clear();
+        slot.trailing_saves.clear();
+        slot.trailing_save_idx = 0;
         const bool cold_prefill_was_open = slot.cold_prefill_open;
         slot.cold_prefill_open = false;
         if (auto_cache_enabled() &&
@@ -5381,6 +5498,19 @@
                             resumed ? ", resuming an interrupted prefill" : "");
                 }
             }
+
+            // --- TRAILING-CACHE chain reconstruction (--slot-save-trailing) ---
+            // Rebuild the trailing chain as if the chat had been built turn-by-turn: a checkpoint at
+            // each trailing offset (behind 2, 4, 8, ...) whose message boundary lies inside this
+            // prefill's range [n_past, N). Without it a large cold-prefilled session has only the
+            // tip: editing a message or compacting the context cuts the tail and leaves no behind-N
+            // checkpoint to restore, so the whole KV is lost. Text-only, same clamp/save mechanism
+            // as the nodes above.
+            slot.trailing_saves = compute_trailing_save_points(slot, n_past);
+            if (!slot.trailing_saves.empty()) {
+                SLT_INF(slot, "auto-save: trailing reconstruction armed %zu point(s), first at %d (reuse %d of %d)\n",
+                        slot.trailing_saves.size(), slot.trailing_saves.front().pos, n_past, n_prompt);
+            }
         }
         // ===== end ARM =============================================================
     }
@@ -5401,6 +5531,11 @@
         // the same for the periodic prefill checkpoints (empty unless --slot-save-prefill-interval)
         if (slot.ckpt_save_idx < slot.ckpt_save_pos.size() &&
             slot.prompt.n_tokens() == slot.ckpt_save_pos[slot.ckpt_save_idx]) {
+            return true;
+        }
+        // and for the trailing-cache reconstruction points (empty unless --slot-save-trailing)
+        if (slot.trailing_save_idx < slot.trailing_saves.size() &&
+            slot.prompt.n_tokens() == slot.trailing_saves[slot.trailing_save_idx].pos) {
             return true;
         }
         return false;

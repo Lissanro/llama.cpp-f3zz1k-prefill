@@ -192,6 +192,21 @@ struct server_slot_disk_cache {
     // delta on the previous one under --slot-save-incremental and the true whole state there for every class.
     std::vector<int32_t> ckpt_save_pos;
     size_t               ckpt_save_idx = 0;
+    // --- trailing-cache chain reconstruction (--slot-save-trailing) ---
+    // On a MULTI-MESSAGE prefill (continuing a large chat in one prompt, returning to a fork, a
+    // scripted batch), the trailing chain is rebuilt as if the chat had been built turn-by-turn: a
+    // checkpoint at each trailing offset (behind 2, 4, 8, ...) whose message boundary lies inside the
+    // prefill range [n_past, N). Armed once at prompt start, sorted ascending by pos. The prefill
+    // loop clamps the batch at the next boundary (front), and the post-decode hook whole-saves
+    // [0, front.pos) with front.msg_count the instant the slot is resident there (sound for
+    // dense/SWA/RS/FULL, the same argument as ctx_save_pos), then advances the index. The behind-1
+    // prompt state is the prompt node (prompt_save_pos), not in this list.
+    struct trailing_save_point {
+        int32_t  pos;        // block-aligned, chunk-safe token boundary (the prompt-of-msg_count state)
+        uint32_t msg_count;  // the trailing offset's message count (the prompt's, without the reply)
+    };
+    std::vector<trailing_save_point> trailing_saves;
+    size_t                           trailing_save_idx = 0;
     // the last periodic checkpoint of this prefill that was published WHOLE (a class without deltas, or
     // --slot-save-incremental off): the next whole checkpoint replaces it, so one prefill keeps one whole checkpoint
     // (its deepest) instead of N, 2N, 3N, ... whose bytes would grow with the square of the prompt
