@@ -477,6 +477,7 @@ def test_unknown_meta_version_skipped():
     server.slot_save_auto = True
     server.cache_ram = 0    # reuse below could then only come from the disk unit
     server.server_slots = True  # for the slot erase below
+    server.slot_save_flush_interval_sec = -1  # a completion flush would add a snapshot the immutability assertions below do not expect
     server.start()
 
     # skipped cleanly: full prefill, unchanged output, no crash
@@ -1610,6 +1611,7 @@ def test_idle_flush_text():
     server.slot_save_auto = True
     server.slot_save_block = 16
     server.slot_save_idle_seconds = IDLE_SECONDS
+    server.slot_save_flush_interval_sec = -1  # isolate the idle flush: the periodic on-completion flush is a separate feature
     server.server_metrics = True
     server.start()
 
@@ -1641,6 +1643,7 @@ def test_idle_flush_media():
     cells), after the delay, with no follow-up request and no shutdown."""
     vs = make_vision_server(auto=True)
     vs.slot_save_idle_seconds = IDLE_SECONDS
+    vs.slot_save_flush_interval_sec = -1  # isolate the idle flush from the periodic on-completion flush
     vs.server_metrics = True
     vs.start()
 
@@ -1670,6 +1673,7 @@ def test_idle_flush_disabled_legacy():
     server.slot_save_auto = True
     server.slot_save_block = 16
     server.slot_save_idle_seconds = -1
+    server.slot_save_flush_interval_sec = -1  # legacy means no timed flush at all: disable the periodic on-completion flush too
     server.start()
 
     res = server.make_request("POST", "/completion", data={
@@ -1779,6 +1783,7 @@ def test_idle_flush_completes_before_sleep():
     server.slot_save_block = 16
     server.sleep_idle_seconds = 2
     server.slot_save_idle_seconds = 6  # flush deadline strictly later than the sleep threshold
+    server.slot_save_flush_interval_sec = -1  # isolate the idle flush from the periodic on-completion flush
     server.start()
 
     res = server.make_request("POST", "/completion", data={

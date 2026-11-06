@@ -1469,6 +1469,28 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 queue_tasks.pop_deferred_task(id_slot);
+
+                // Periodic disk flush (--slot-save-flush-interval): at the end of each generated
+                // response, if the slot's KV was last known on disk more than the interval ago, flush
+                // it now. This is the only auto-save site that fires when no new task arrives to
+                // reassign the slot: without it, a slot that finishes generating and then sits idle is
+                // not persisted until the next request (or shutdown), so a crash in between loses the
+                // entire response. The callee's "already exists" check makes a redundant call (unchanged
+                // content) a cheap no-op, and last_disk_save_time bounds the write rate. Trailing governs:
+                // the trailing compaction already flushes every turn, so this is disabled under it. 0 =
+                // flush on every completion.
+                if (auto_cache_enabled() && params_base.slot_save_flush_interval_sec >= 0 &&
+                    params_base.slot_save_trailing < 1) {
+                    server_slot * s = get_slot_by_id(id_slot);
+                    if (s) {
+                        const int64_t now = ggml_time_us();
+                        const int64_t interval_us =
+                            (int64_t) params_base.slot_save_flush_interval_sec * 1000000;
+                        if (s->last_disk_save_time < 0 || now - s->last_disk_save_time >= interval_us) {
+                            auto_save_slot_if_useful(*s, AUTO_SAVE_SITE_PERIODIC_FLUSH);
+                        }
+                    }
+                }
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {

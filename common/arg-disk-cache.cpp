@@ -348,6 +348,12 @@ void common_params_validate_disk_cache(const common_params & params) {
     if (params.slot_save_trailing > 0 && params.slot_save_incremental) {
         throw std::invalid_argument("--slot-save-trailing is not compatible with --slot-save-incremental");
     }
+    // the trailing compaction flushes every turn (on the shutdown/idle/reclaim save sites), so the
+    // periodic on-completion flush is redundant with it: trailing governs and the periodic flush is
+    // disabled in behaviour. Explicitly setting both is an error.
+    if (params.slot_save_trailing >= 1 && params.slot_save_flush_interval_sec_set && params.slot_save_flush_interval_sec >= 0) {
+        throw std::invalid_argument("--slot-save-flush-interval is not compatible with --slot-save-trailing (the trailing compaction already flushes every turn)");
+    }
     if (params.slot_save_image_boundary && params.slot_save_incremental) {
         throw std::invalid_argument("--slot-save-image-boundary is not compatible with --slot-save-incremental");
     }

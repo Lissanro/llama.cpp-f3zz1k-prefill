@@ -1699,6 +1699,34 @@
     // prompts publish v2 sidecars carrying per-chunk identity records (the KV state file already
     // holds the embeddings, so identity metadata is all the disk side needs).
     // The callers skip redundant writes (an equal-or-longer snapshot already covers this prefix). This is
+    // Total bytes of every regular file in the store (state files + all sidecars), excluding
+    // in-flight temps. Used by the auto-clean capacity pre-flight to size an eviction that frees
+    // the bytes a save needs; approximates slot_save_enforce_limits' per-unit total, which counts
+    // every regular file as a unit.
+    static uintmax_t auto_store_bytes(const std::string & dir) {
+        uintmax_t total = 0;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) {
+                continue;
+            }
+            const std::string p = it->path().string();
+            // in-flight temps are not counted (a concurrent save owns them)
+            if ((p.size() >= 4  && p.compare(p.size() - 4,  4,  ".tmp")        == 0) ||
+                (p.size() >= 11 && p.compare(p.size() - 11, 11, ".tmp.logits") == 0) ||
+                (p.size() >= 9  && p.compare(p.size() - 9,  9,  ".tmp.meta")   == 0) ||
+                (p.size() >= 8  && p.compare(p.size() - 8,  8,  ".tmp.dft")    == 0)) {
+                continue;
+            }
+            const auto b = std::filesystem::file_size(p, fec);
+            if (!fec) {
+                total += b;
+            }
+        }
+        return total;
+    }
+
     // The rendered message count (the template's message boundaries) is the authoritative count for
     // the trailing cache's msg_count offsets. The raw request message count and the span count can
     // disagree in both directions: the spans may include one priming span (the template's generation
@@ -1870,24 +1898,67 @@
         // .logits/.meta sidecars, plus what the writer still has queued. An unanswerable space
         // query skips too (conservative; invariant 4: a skipped save never affects generation).
         // The writer checks nothing again: ENOSPC there fails the write cleanly.
+        // capacity pre-flight (statvfs via std::filesystem::space): never START a multi-GB write
+        // the filesystem cannot hold (on btrfs an ENOSPC mid-write can flip the whole filesystem
+        // read-only). A snapshot worth saving MUST be saved - never skipped silently: a lost cache
+        // for a large model means re-prefilling from scratch (hours for K3), longer than the
+        // remaining tasks, which is silent session loss. On insufficient free space the save first
+        // evicts oldest auto-cache snapshots (--slot-save-auto-clean, LRU tree-aware, pin-respect),
+        // then HALTS and retries until the operator frees disk space. Halting blocks this save on
+        // purpose: proceeding without saving is exactly the silent data loss this path exists to
+        // prevent. The writer checks nothing again: ENOSPC there fails the write cleanly.
         {
             const size_t sz_state = llama_state_seq_get_size(ctx, slot.id);
             // the .dft draft sidecar (when a draft context exists) is written beside the state file and
             // counts against the same filesystem; its whole draft state bounds it from above
             const size_t sz_dft   = ctx_dft ? llama_state_seq_get_size(ctx_dft, slot.id) : 0;
-            size_t sz_queued = 0;
-            {
-                std::lock_guard<std::mutex> lk(aw.mtx);
-                sz_queued = aw.queued_bytes;
-            }
-            const size_t sz_need  = sz_state + sz_dft + snap_toks.size() * sizeof(llama_token) + sz_queued;
-            std::error_code sec;
-            const auto sinfo = std::filesystem::space(params_base.slot_save_path, sec);
-            if (sec || sinfo.available < sz_need + sz_need / 10) {
-                SLT_DBG(slot, "auto-save: skipped, insufficient free space (need %zu bytes + 10%% slack, available %zu)\n",
-                        sz_need, sec ? 0 : (size_t) sinfo.available);
-                auto_save_note_failure(slot, sec ? "free-space query failed" : "insufficient free space", snap_toks.size());
-                return false;
+            bool wait_warned = false;
+            for (;;) {
+                size_t sz_queued = 0;
+                {
+                    std::lock_guard<std::mutex> lk(aw.mtx);
+                    sz_queued = aw.queued_bytes;
+                }
+                const size_t sz_need  = sz_state + sz_dft + snap_toks.size() * sizeof(llama_token) + sz_queued;
+                std::error_code sec;
+                const auto sinfo = std::filesystem::space(params_base.slot_save_path, sec);
+                if (!sec && sinfo.available >= sz_need + sz_need / 10) {
+                    break;
+                }
+                const size_t avail = sec ? 0 : (size_t) sinfo.available;
+                if (params_base.slot_save_auto_clean) {
+                    // free sz_need (+ slack) from the store: evict oldest until the store shrinks by
+                    // that much, so the filesystem gains the space this save needs. just_written is
+                    // not on disk yet, so nothing is protected and every other unit is a candidate.
+                    const uintmax_t store = auto_store_bytes(params_base.slot_save_path);
+                    const uintmax_t want  = (uintmax_t) sz_need + sz_need / 10;
+                    const int64_t target  = store > want ? (int64_t) (store - want) : 0;
+                    bool oversized = false;
+                    uint64_t n_evicted = 0, n_bound = 0;
+                    bool chain_rejected = false;
+                    slot_save_enforce_limits(params_base.slot_save_path, 0, target,
+                                             auto_state_filename(hash, snap_toks.size()),
+                                             oversized, &n_evicted, &n_bound, &chain_rejected);
+                    if (n_evicted > 0) {
+                        SLT_WRN(slot, "auto-save: low disk space (need %zu bytes + 10%% slack, available %zu); "
+                                      "evicted %llu snapshot(s) of old cache, retrying\n",
+                                sz_need, avail, (unsigned long long) n_evicted);
+                        continue;
+                    }
+                }
+                if (!wait_warned) {
+                    wait_warned = true;
+                    SLT_ERR(slot, "auto-save: insufficient free space (need %zu bytes + 10%% slack, available %zu%s)%s; "
+                                  "halting until space is freed (retrying every 5 s; free disk space or press Ctrl+C twice to abandon the save)\n",
+                            sz_need, avail, sec ? " (space query failed)" : "",
+                            params_base.slot_save_auto_clean
+                                ? " and no evictable cache snapshots remain (all pinned or parents of live deltas)"
+                                : " and --no-slot-save-auto-clean is set");
+                } else {
+                    SLT_WRN(slot, "auto-save: still waiting for free space (need %zu bytes, available %zu)\n",
+                            sz_need, avail);
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(5));
             }
         }
 
@@ -4193,6 +4264,7 @@
                     // trailing partial block when the two differ there.)
                     const bool same = c.n_tokens == toks.size() && c.id == unit_id;
                     if (restore_is_whole_prefix_only() ? same : (same || c.n_tokens > toks.size())) {
+                        slot.last_disk_save_time = ggml_time_us(); // content already on disk: counts as a save for the flush rate-limit
                         return false; // a usable snapshot for this exact prefix already exists
                     }
                 }
@@ -4261,6 +4333,7 @@
                 cover.reset();
             }
             if (cover) {
+                slot.last_disk_save_time = ggml_time_us(); // the covering unit is queued to disk
                 cover->shadowed.emplace_back(slot.id, site); // accounted for (and re-armed) if that unit fails
                 return false; // queued already
             }
@@ -4392,6 +4465,7 @@
         // three-file temp->rename (meta last) with orphan cleanup, per-boundary index insert + LRU.
         // Whole root: lo=0, hi=N => byte-identical save_file path. Delta (have_parent): lo=parent_hi>0
         // => v3 node cells [parent_hi, N). Both index every boundary (kb = bhs.size()-1).
+        slot.last_disk_save_time = ggml_time_us(); // a save is being published: stamp for the flush rate-limit
         return auto_publish_snapshot(slot, site, ctx_tgt, toks,
                               /*lo=*/ have_parent ? (int32_t) parent_hi : 0,
                               /*hi=*/ (int32_t) toks.size(),

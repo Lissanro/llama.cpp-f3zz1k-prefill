@@ -154,6 +154,12 @@ struct server_slot_disk_cache {
     // the writer is idle) instead of being given up for the idle period. Cleared when the slot is released.
     bool    auto_idle_deferred = false;
     int64_t auto_idle_retry_ms = -1;
+    // the last time (us) this slot's state was known to be on disk (a save attempt, a queued cover, or an
+    // already-existing usable snapshot), used by the periodic on-completion flush (--slot-save-flush-interval)
+    // to avoid re-attempting a save more often than the interval. -1 = never. Stamped on the covered points
+    // of auto_save_slot_if_useful. NOT reset in reset_disk_cache: it tracks physical disk state, which persists
+    // across task boundaries on the same slot.
+    int64_t last_disk_save_time = -1;
     // a new task whose prefix the background writer still holds waits for its publish without blocking the
     // other slots: the task stays STARTED, and this is when its wait began (us), -1 when not waiting
     int64_t aw_pending_t0_us = -1;
