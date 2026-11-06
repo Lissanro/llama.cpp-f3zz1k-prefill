@@ -1477,6 +1477,18 @@
                 break;
             }
         }
+        // per-candidate restore diagnostic (INFO): each candidate's tail and the common prefix, so a
+        // restore miss (or an unexpected short match) shows exactly what it was matched against - the
+        // in-memory cache length and last two tokens, and each disk candidate's, make a last-token or
+        // template divergence directly visible instead of a silent cold prefill.
+        {
+            const size_t dn = disk_toks.size(), rn = req_cells.size();
+            SLT_INF(slot, "auto-restore: cand %s: disk %zu tokens (last2=%d,%d), req %zu tokens (last2=%d,%d), common prefix v=%zu\n",
+                    std::filesystem::path(cand.state_path).filename().string().c_str(),
+                    dn, dn >= 2 ? (int) disk_toks[dn-2] : -1, dn >= 1 ? (int) disk_toks[dn-1] : -1,
+                    rn, rn >= 2 ? (int) req_cells[rn-2] : -1, rn >= 1 ? (int) req_cells[rn-1] : -1,
+                    v);
+        }
         // Only WHOLE-block prefixes are valid reuse lengths (hash boundaries).
         const int B = params_base.slot_save_block;
         int n_keep_disk;
