@@ -1935,3 +1935,200 @@ def test_concurrent_publish_temps_not_reaped():
     assert os.path.exists(peer_logits_tmp), "in-flight sidecar temp .logits was wrongly reaped"
     assert os.path.exists(peer_meta_tmp), "in-flight sidecar temp .meta was wrongly reaped"
     assert not os.path.exists(true_orphan), "a genuinely orphaned final-named sidecar should be reaped"
+
+
+def _read_msg_boundary(path: str):
+    """Read the msg-meta tail (message count + boundary type) of a v5-v8 sidecar, (0, GENERATED)
+    for a pre-msg-meta file. The tail is always the last 8 bytes of the sidecar."""
+    with open(path, "rb") as f:
+        data = f.read()
+    version = struct.unpack_from("<I", data, 4)[0]
+    if 5 <= version <= 8:
+        return struct.unpack_from("<II", data, len(data) - 8)
+    return 0, 0
+
+
+def _trailing_disk_counts():
+    """Sorted (msg_count, boundary) of every auto-cache unit currently on disk."""
+    out = []
+    for f in glob.glob(os.path.join(CACHE_DIR, "*.bin.meta")):
+        out.append(_read_msg_boundary(f))
+    return sorted(out)
+
+
+def _make_trailing_server(trailing: int) -> ServerProcess:
+    """A text trailing-conversation server. node_prompt is off: with trailing set the behind-1 is
+    just another trail item (the previous turn's full cache), so a separate prompt node would only
+    add a PROMPT-boundary unit the per-turn compaction model below does not track."""
+    s = ServerPreset.tinygemma3()
+    s.n_ctx = 2048
+    s.n_slots = 1
+    s.temperature = 0.0
+    s.slot_save_path = CACHE_DIR
+    s.slot_save_auto = True
+    s.slot_save_trailing = trailing
+    s.slot_save_min_tokens = 0
+    s.slot_save_block = 16
+    s.slot_save_node_prompt = "off"
+    return s
+
+
+def _grow_trailing_conversation(trailing: int, n_turns: int):
+    """Drive a chat conversation that grows by one user+reply per turn, restarting the server each
+    turn so the shutdown flush persists the new full (gb) snapshot and the trailing compaction runs
+    on it. The reply is fed back into the history so consecutive snapshots are exact prefixes of
+    each other. Returns the disk (msg_count, boundary) set after each turn."""
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    history = []
+    states = []
+    for turn in range(1, n_turns + 1):
+        s = _make_trailing_server(trailing)
+        s.start()
+        history.append({"role": "user", "content": f"Message number {turn}."})
+        res = s.make_request("POST", "/chat/completions", data={
+            "temperature": 0, "max_tokens": 4, "messages": list(history),
+        })
+        assert res.status_code == 200
+        reply = res.body["choices"][0]["message"]["content"]
+        s.stop()  # shutdown flush persists gb(msg=2*turn) and compacts the trail
+        history.append({"role": "assistant", "content": reply})
+        states.append(_trailing_disk_counts())
+    return states
+
+
+def _expected_trailing(n_turns: int, trailing: int):
+    """Expected disk (msg_count, boundary) set after each turn of a trailing-compaction
+    conversation, mirroring the server-side anchor-representative rule. The message count grows
+    by 2 each turn (a user message + the generated reply), so turn t has tip msg_count 2*t and a
+    snapshot msg_count m sits at offset (2*t - m). Offsets {1, 2} (capped by the item limit)
+    survive plus, for each power-of-two anchor 4..oldest (oldest = 2^(trailing-2)), the largest
+    offset past the previous anchor's pick - a filler under a missing anchor is kept so the far
+    coverage is not lost before it can reach the anchor."""
+    oldest = (1 << (trailing - 2)) if trailing >= 2 else 0
+    disk = []  # msg_counts currently on disk
+    states = []
+    for turn in range(1, n_turns + 1):
+        tip = 2 * turn
+        cands = disk[:]     # the older snapshots; the tip is the new save
+        disk.append(tip)
+        keep = []
+        trail = []
+        for m in cands:
+            off = tip - m
+            if off <= 2 and off <= oldest:
+                keep.append(m)
+            else:
+                trail.append((off, m))
+        prev = 2
+        trail.sort()
+        anchor = 4
+        while anchor <= oldest:
+            best = None
+            for off, m in trail:
+                if prev < off <= anchor:
+                    best = off
+            if best is not None:
+                keep.append(tip - best)
+                prev = best
+            anchor <<= 1
+        disk = keep + [tip]
+        states.append(sorted((m, 0) for m in disk))
+    return states
+
+
+def _run_trailing_turn(messages, trailing):
+    """One trailing-conversation turn on a fresh server: start, send a chat completion, stop (the
+    shutdown flush persists the new full cache and runs the trailing compaction). Returns
+    (reply_text, prompt_n, cache_n) so callers can verify what was restored."""
+    s = _make_trailing_server(trailing)
+    s.start()
+    res = s.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": messages,
+    })
+    assert res.status_code == 200
+    reply = res.body["choices"][0]["message"]["content"]
+    timings = res.body["timings"]
+    s.stop()
+    return reply, timings["prompt_n"], timings["cache_n"]
+
+
+def test_trailing_dead_leaf_after_fork():
+    """Forking the dialog (editing an earlier message) abandons the old branch: its full cache
+    becomes a dead leaf - no longer an exact prefix of the new branch, so the trailing compaction
+    never touches it and it is left behind on disk (a duplicate message count beside the kept
+    branch snapshot), while the new branch's trail is maintained and restores from the correct
+    prefix. The dead leaf is reclaimed later by the LRU, not by the compaction."""
+    trailing = 4
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    u1 = {"role": "user", "content": "Message number 1."}
+    r1, _, _ = _run_trailing_turn([u1], trailing)
+    a1 = {"role": "assistant", "content": r1}
+    # turn 2: the branch that gets abandoned once the dialog forks
+    r2, _, _ = _run_trailing_turn([u1, a1, {"role": "user", "content": "Message number 2."}], trailing)
+    # fork: edit message 2 and regenerate the reply on the new branch
+    u2e = {"role": "user", "content": "Message number 2, edited."}
+    r2p, _, _ = _run_trailing_turn([u1, a1, u2e], trailing)
+    a2p = {"role": "assistant", "content": r2p}
+    # turn 3 continues the new branch; it must restore the fork's full cache, not the dead leaf
+    _, prompt_n3, _ = _run_trailing_turn([u1, a1, u2e, a2p, {"role": "user", "content": "Message number 3."}], trailing)
+    # the disk holds the new branch's chain gb1(2), gb2'(4), gb3(6) plus the dead leaf gb2(4)
+    assert _trailing_disk_counts() == sorted([(2, 0), (4, 0), (4, 0), (6, 0)])
+    # turn 3 restored from the fork's full cache (only the new user turn is decoded), not a cold prefill
+    assert prompt_n3 <= 16
+
+
+def test_trailing_compaction_n4():
+    """--slot-save-trailing 4 keeps the tip plus trailing offsets {1, 2} and the largest filler at
+    or below anchor 4 (oldest 2^(4-2)=4): the snapshots two and four messages back stay on disk,
+    the rest of the trail is compacted away. Verified per-turn against the anchor-representative
+    rule."""
+    assert _grow_trailing_conversation(4, 7) == _expected_trailing(7, 4)
+
+
+def test_trailing_compaction_n5():
+    """--slot-save-trailing 5 (oldest 2^(5-2)=8) keeps a filler under the missing offset-8 anchor
+    so it survives to reach that anchor, where trailing=4 would have dropped it at offset 6.
+    Verified per-turn against the anchor-representative rule."""
+    assert _grow_trailing_conversation(5, 8) == _expected_trailing(8, 5)
+
+
+def test_trailing_compaction_n6():
+    """--slot-save-trailing 6 (oldest 2^(6-2)=16) keeps the offset-8 and offset-16 anchors covered
+    across a longer conversation. Verified per-turn against the anchor-representative rule."""
+    assert _grow_trailing_conversation(6, 10) == _expected_trailing(10, 6)
+
+
+def test_trailing_reconstruction_cold_multimessage():
+    """A large continued chat submitted in ONE cold prompt must rebuild the trailing chain as if
+    built turn-by-turn: mid-prefill whole-saves at the keep-rule offsets (behind 2, 4, ...), the
+    prompt node behind-1 (the full prompt), and the release tip. Sends 7 canned messages (tip
+    msg_count 8) with trailing=4 and expects the offset-1/2/4 chain on disk. This also exercises
+    the message-delimiter boundary mapping the reconstruction relies on. node_prompt stays at its
+    default (cold): the behind-1 prompt node is what a regenerate or an edit of the reply restores."""
+    s = ServerPreset.tinygemma3()
+    s.n_ctx = 2048
+    s.n_slots = 1
+    s.temperature = 0.0
+    s.slot_save_path = CACHE_DIR
+    s.slot_save_auto = True
+    s.slot_save_trailing = 4
+    s.slot_save_min_tokens = 0
+    s.slot_save_block = 16
+    s.jinja = True  # the reconstruction maps message boundaries via the template's delimiters
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    s.start()
+    history = []
+    for i in range(1, 4):
+        history.append({"role": "user", "content": f"Message number {i}."})
+        history.append({"role": "assistant", "content": f"Reply number {i}."})
+    history.append({"role": "user", "content": "Message number 4."})
+    res = s.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": history,
+    })
+    assert res.status_code == 200
+    s.stop()  # flush the release tip and run the trailing compaction over the reconstructed chain
+    # tip msg=8 (gb); behind-1 msg=7 (pb, the prompt node); behind-2 msg=6 (pb); behind-4 msg=4 (pb).
+    assert _trailing_disk_counts() == [(4, 1), (6, 1), (7, 1), (8, 0)]
