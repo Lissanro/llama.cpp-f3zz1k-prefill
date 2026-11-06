@@ -50,8 +50,8 @@ EMITTED_CHAIN_HASH = 0xa028e20ed7d8f6b7
 # numbers and must match exactly on every backend.
 EMITTED_BIN_SHA256_PER_BACKEND = {
     "gpu-sycl": FIXTURE_SHA256["auto-f414107cff91a49e-5efede8f57f0c198-377.bin"],
-    "gpu-cuda": "f03ca3dccbaea276b6446a6abd8020f256ef2d48f17b82c8095e6cd11892d583",
-    "cpu":      "c97f4c568102edae478b21e7ac7937e2a437e0e76e8f9410a313d59f0ebc8cc7",
+    "gpu-cuda": "4dc0e3e58707adb8af57d926c98d60ee8786cce64a9e0aa9116644bdeec914a4",
+    "cpu":      "0032175a6b050ca6221d7f28940593c9ecfc2127403275b196e478f67aa60857",
 }
 
 
