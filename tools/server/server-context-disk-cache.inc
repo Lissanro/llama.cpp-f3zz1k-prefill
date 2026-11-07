@@ -1377,8 +1377,8 @@
         }
         int32_t best = 0;
         for (const auto & cp : slot.prompt.checkpoints) {
-            if (cp.pos_max <= pos_next && (cp.pos_min == 0 || cp.pos_min < thold)) {
-                best = std::max<int32_t>(best, std::min<int32_t>(n_past, (int32_t) cp.n_tokens));
+            if (cp->pos_max <= pos_next && (cp->pos_min == 0 || cp->pos_min < thold)) {
+                best = std::max<int32_t>(best, std::min<int32_t>(n_past, (int32_t) cp->n_tokens));
             }
         }
         return best;
@@ -5021,7 +5021,7 @@
     // an appendix that was ignored) gets the checkpoint synthesised at the restored position, which stands
     // in for the ones it could not carry.
     void manual_restore_finish(server_slot * slot, const std::string & filepath, bool has_saved_ckpts) {
-        std::list<common_prompt_checkpoint> saved;
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> saved;
         if (has_saved_ckpts) {
             saved = std::move(slot->prompt.checkpoints);
         }

@@ -184,3 +184,4 @@ n_ctx = read_metadata("context_length", 1024);
 - [common/jinja/README.md](common/jinja/README.md) - the Jinja engine
 - [README-FORK.md](README-FORK.md) - the KV-cache fork: flags, usage, branches, upstream tracking
 - [docs/prefill-continuation.md](docs/prefill-continuation.md) - the prefill feature
+- [skills/slice-model/SKILL.md](skills/slice-model/SKILL.md) - slice a big HF model for testing (upstream skill; the other files under skills/ target upstream contributors)
