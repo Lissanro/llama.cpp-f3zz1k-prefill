@@ -10,11 +10,17 @@ from utils import *
 
 server = ServerPreset.tinyllama2()
 
-# Frozen golden fixture: an auto-cache unit (.bin state + v1 .meta sidecar) captured from
-# the current (LLAMA_STATE_SEQ_VERSION 3) build with the server flags below and
-# GOLDEN_PROMPT. It must stay bit-frozen: re-emitting it under every future binary is the
-# regression lock for the on-disk format (a v1 .meta carries no fp_mmproj — the reader
-# backfills it — and the state bytes must not drift).
+# Frozen golden fixture: an auto-cache unit (.bin state + v1 .meta sidecar) captured with the
+# server flags below and GOLDEN_PROMPT. It locks the on-disk format: the v1 .meta layout (a
+# v1 .meta carries no fp_mmproj, the reader backfills it) and the cell-record handling, so
+# units written by older builds keep indexing and restoring unmodified.
+#
+# The .bin cannot be locked across a change of LLAMA_STATE_SEQ_VERSION (include/llama.h):
+# that word is the first thing llama_state_seq_load_file checks and a mismatch refuses the
+# file, so on an upstream bump the pair must be recaptured (same flags, same GOLDEN_PROMPT,
+# graceful stop) and FIXTURE_SHA256, EMITTED_SHA256 and fixtures/golden-v1/SHA256SUMS
+# updated with it. The version word is asserted in the checks below so a bump reports
+# itself instead of surfacing as an opaque sha mismatch.
 FIXTURE_DIR = "./fixtures/golden-v1"
 FIXTURE_SHA256 = {
     "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin":
@@ -23,13 +29,11 @@ FIXTURE_SHA256 = {
         "ecbac54e17454e180c4b50abe0845822996cbca207df95719f6e0a9328f54f90",
 }
 
-# The SAME frozen unit under the name THIS binary emits for it. F4 widened the auto-snapshot
-# filename PREFIX from fp_model alone to a full-identity hash (model_fp::identity_hash — every
-# operator== field) so mixed-geometry peers sharing one dir get disjoint names instead of
-# clobbering. The block chain keeps its fp_model salt, so the chain-hash/token-count tail
-# (5efede8f57f0c198-377) is unchanged; the prefix is the current identity hash. The fixture
-# above is what the restore tests feed in, and it indexes and restores (the scan verifies
-# fp == cur_fp after reading the sidecar and never parses the prefix).
+# The same frozen unit under the filename the current build emits for it: the unit is
+# named by its identity over every token, so the name tracks the build's identity hash,
+# while the .bin/.meta content stays byte-identical to the fixture above. The restore
+# tests feed the fixture under its stored name, which still indexes and restores (the
+# scan verifies fp after reading the sidecar and never parses the prefix).
 EMITTED_SHA256 = {
     "auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin":
         FIXTURE_SHA256["auto-e9aa227c5c44df46-5efede8f57f0c198-377.bin"],
@@ -79,10 +83,9 @@ def verify_and_copy_fixture(dst: str, names=None):
 
 def test_text_only_meta_byte_identical():
     """The current binary re-emits the golden unit for the capture prompt with byte-identical
-    contents (invariant 0: text-only on-disk BYTES are frozen at the pre-media base build's).
-    Since F4 the filename PREFIX is the full-identity hash rather than fp_model alone, so the
-    emitted name is EMITTED_SHA256's (the block-chain-hash/token-count tail and the file bytes
-    are unchanged — see the EMITTED_SHA256 comment)."""
+    contents (text-only on-disk bytes are frozen). The emitted name is EMITTED_SHA256's: the
+    name tracks the current build's identity hash, while the .bin bytes are unchanged and the
+    .meta at most differs in its chain-hash field (see the EMITTED_SHA256 comment)."""
     global server
     server.slot_save_path = CACHE_DIR
     server.slot_save_auto = True
@@ -181,7 +184,7 @@ def _golden_completion(s: ServerProcess):
 
 
 def test_mixed_geometry_peers_get_disjoint_filenames():
-    """G3/F4: two peers sharing one --slot-save-path that agree on the token prefix but
+    """Two peers sharing one --slot-save-path that agree on the token prefix but
     differ in a geometry field absent from the block-chain salt used to mint the SAME
     filename and atomically rename over each other (destructive clobber -> one peer can
     never restore). The full-identity filename prefix gives them disjoint names so both
@@ -442,7 +445,7 @@ def parse_meta(path: str):
 def test_vision_save_writes_v2_unit():
     """A media turn on a vision server persists a v2 unit (cell-aligned tokens + identity
     records tiling the NULL cells); a text-only turn on the same server stays a
-    byte-layout v1 unit (invariant 0)."""
+    byte-layout v1 unit."""
     vserver = ServerPreset.tinygemma3()
     vserver.slot_save_path = CACHE_DIR
     vserver.slot_save_auto = True
@@ -505,7 +508,7 @@ def test_vision_save_writes_v2_unit():
 
 def test_vision_save_persists_generation():
     """A media turn that GENERATES tokens persists the generated tail, not just the prompt
-    prefix — media saves on the same terms as text (F7).
+    prefix — media saves on the same terms as text.
 
     An earlier build gated the media save path so that, on a FULL-seq-rm model, a snapshot
     was refused once generation had appended tokens (only prompt-prefix media states saved).
@@ -1473,19 +1476,11 @@ def test_parallel_slots_media():
 
 
 # --- manual /slots endpoints (per-slot media gate) --------------------------------
-# a server-wide check_no_mtmd guard used to 501 EVERY manual save/restore/erase as
-# soon as --mmproj was loaded. The gate is per-slot now: text slots keep the exact
-# pre-media behaviour (state file + optional .logits, no sidecar), media slots write
-# a v2 .meta and restore by rehydrating identity-only STUB chunks from it — stubs
-# verify and count positions like live chunks but can never be re-encoded (any path
-# that would need to refuses and clears the slot instead).
-#
-# Snapshots here are taken with n_predict=0 (prompt-only): on an SWA model a snapshot
-# that extends PAST the follow-up request (e.g. by generated tokens) invalidates the
-# restored checkpoint (pos_max > pos_next) and forces a cold re-process, so the
-# identical resend below could not demonstrate reuse. Prompt-only manual snapshots
-# are exactly the restorable artifact class (mirroring the FULL-model finding).
-
+# Snapshots here are taken with n_predict=0 (prompt-only): on an SWA model a snapshot that
+# extends past the follow-up request (e.g. by generated tokens) invalidates the restored
+# checkpoint (pos_max > pos_next) and forces a cold re-process, so the identical resend
+# below could not demonstrate reuse. Prompt-only manual snapshots are the restorable
+# artifact class.
 MEDIA_MARKER = "<__media__>"  # mtmd_default_marker()
 IMG_B64 = IMG_DATA_URI.split(",", 1)[1]
 IMG2_B64 = IMG2_DATA_URI.split(",", 1)[1]
@@ -1678,13 +1673,11 @@ def test_manual_media_restore_refuses_without_meta():
     vs.stop()
 
 
-# -- idle-delay flush (C9) -----------------------------------------------------------------
-# The two legacy save sites only fire on next-task-arrival (get_available_slot reclaim) or on
-# a graceful shutdown, so a lone request's warm KV stays crash-volatile and invisible to peer
-# instances until more traffic lands. --slot-save-idle-seconds closes that window: a slot idle
-# for N seconds is flushed like any other site (v2 for media), on the main-loop thread, with no
-# second request and no shutdown.
-
+# -- idle-delay flush ------------------------------------------------------------
+# The legacy save sites only fire on next-task-arrival or graceful shutdown, so a lone
+# request's warm KV stays crash-volatile until more traffic lands;
+# --slot-save-idle-seconds closes that window by flushing an idle slot like any other
+# site.
 IDLE_SECONDS = 3
 
 
@@ -1792,7 +1785,7 @@ def test_idle_flush_disabled_legacy():
     assert len(_units_on_disk()) == 1
 
 
-# -- idle-delay flush robustness (F3: G1/G2/G4) --------------------------------------------
+# -- idle-delay flush robustness --------------------------------------------
 
 def _wait_for_units(n: int, timeout_s: float):
     deadline = time.time() + timeout_s
@@ -1918,11 +1911,10 @@ def test_idle_flush_completes_before_sleep():
 
 
 # --- bounded-store eviction is opt-in (scoped to --slot-save-auto) ---------------------------
-# Regression for the M1/D1/D2 finding: the LRU bounded store must NOT touch a plain
-# --slot-save-path directory (upstream manual-save semantics = never deletes anything). It runs
-# ONLY when --slot-save-auto owns the directory as its cache. The pair below toggles nothing but
-# the --slot-save-auto flag with identical caps and identical manual saves to prove the gate.
-
+# The LRU bounded store must NOT touch a plain --slot-save-path directory (upstream
+# manual-save semantics = never deletes anything). It runs only when --slot-save-auto owns
+# the directory as its cache: the pair below toggles nothing but that flag with identical
+# caps and identical manual saves to prove the gate.
 def _manual_save_server(with_auto: bool):
     s = ServerPreset.tinyllama2()
     s.n_ctx = 512
@@ -1940,7 +1932,7 @@ def _manual_save_server(with_auto: bool):
 
 
 def test_manual_save_no_auto_never_evicts():
-    """M1/D1/D2: with a cap set but WITHOUT --slot-save-auto, manual /slots saves of more files
+    """With a cap set but WITHOUT --slot-save-auto, manual /slots saves of more files
     than the cap delete NOTHING — including unrelated user files in the directory. Plain
     --slot-save-path keeps upstream's non-destructive behaviour."""
     s = _manual_save_server(with_auto=False)
