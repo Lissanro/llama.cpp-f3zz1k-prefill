@@ -11,7 +11,7 @@
 > See **[README-FORK.md](README-FORK.md)** for what it does, the new flags, and how to
 > use/test/update it. Everything below is stock upstream.
 
-![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
+![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
 
