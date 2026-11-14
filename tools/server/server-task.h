@@ -226,6 +226,20 @@ inline void copy_prefill_state_to_result(
     // prefill_tool_calls_count is set in task_result_state constructor from the initial parse
 }
 
+// build the synthetic prefill echo diffs for return_prefill: one diff per prefill token when the
+// per-token section attribution is available (pieces aligned with prefill_tokens), else the
+// coarse reasoning/content/tool-call blobs; diff_tokens_out receives the ids to emit per diff,
+// aligned with the diffs appended to diffs_out
+void server_prefill_echo_diffs(
+        const llama_tokens & prefill_tokens,
+        const std::vector<std::string> & prefill_token_pieces,
+        const std::vector<int8_t> & prefill_token_sections,
+        const std::string & prefill_reasoning_content,
+        const std::string & prefill_content,
+        const std::vector<common_chat_tool_call> & prefill_tool_calls_structured,
+        std::vector<common_chat_msg_diff> & diffs_out,
+        std::vector<llama_tokens> & diff_tokens_out);
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -526,6 +540,7 @@ struct server_task_result_cmpl_final : server_task_result {
     bool prefill_tool_calls_partial = false;
     std::string prefill_tool_calls_raw;
     std::vector<common_chat_tool_call> prefill_tool_calls_structured;
+    llama_tokens prefill_tokens; // echo ids for return_prefill (non-streaming tokens field)
 
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
@@ -648,8 +663,19 @@ struct server_task_result_cmpl_partial : server_task_result {
     bool prefill_tool_calls_partial = false;
     std::string prefill_tool_calls_raw;
     std::vector<common_chat_tool_call> prefill_tool_calls_structured;
+    // prefill echo data (return_prefill), aligned with prefill_tokens
+    llama_tokens prefill_tokens;
     std::vector<std::string> prefill_token_pieces;
     std::vector<int8_t> prefill_token_sections;
+
+    // per oaicompat_msg_diffs entry: token ids to emit on that chunk's `tokens` field
+    // (empty = none); synthetic prefill diffs carry their prefill token, the first real diff
+    // carries the ids decoded in this chunk
+    std::vector<llama_tokens> diff_tokens;
+    // whether the chunk's decoded ids (tokens) are emitted on a diff chunk; when false and
+    // tokens is non-empty, to_json_oaicompat_chat emits them on an extra empty-delta chunk
+    // (decode step that produced no text diffs)
+    bool step_ids_sent = false;
 
     virtual bool is_stop() override {
         return false; // in stream mode, partial responses are not considered stop

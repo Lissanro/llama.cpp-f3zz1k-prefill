@@ -443,6 +443,12 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         {"id", oaicompat_cmpl_id}
     };
 
+    // raw token ids of the generation; with return_prefill the prefilled ids come first,
+    // matching what a streaming client would have received
+    llama_tokens res_tokens = return_prefill ? prefill_tokens : llama_tokens{};
+    res_tokens.insert(res_tokens.end(), tokens.begin(), tokens.end());
+    res["tokens"] = res_tokens;
+
     // extra fields for debugging purposes
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
@@ -493,6 +499,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
         {"system_fingerprint", std::string(llama_build_info())},
         {"object",             "chat.completion.chunk"},
     });
+    // ids deferred past the last partial (trailing incomplete UTF-8 step) ride the finish chunk
+    if (!tokens.empty()) {
+        deltas.back()["tokens"] = tokens;
+    }
 
     if (include_usage) {
         // OpenAI API spec for chat.completion.chunks specifies an empty `choices` array for the last chunk when including usage
@@ -995,19 +1005,22 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 // Build the synthetic diffs that echo the prefill to a return_prefill streaming client. When
 // the prefill token sections are attributable (one per token), the echo is per token,
 // indistinguishable from normal generation: each reasoning/content token becomes one diff
-// carrying its piece text. Structural tokens (assistant opener, thinking tags, tool-call
-// syntax) emit nothing - the client only ever sees reasoning/content categories. When the
-// sections are unattributable (structured tool-call render or the tag-based construction),
-// the echo keeps its coarse per-section shape.
-static void server_prefill_echo_diffs(
+// carrying its piece text and its id. Structural tokens (assistant opener, thinking tags,
+// tool-call syntax) emit nothing - the client only ever sees reasoning/content categories.
+// When the sections are unattributable (structured tool-call render or the tag-based
+// construction), the echo keeps its coarse per-section shape.
+void server_prefill_echo_diffs(
+        const llama_tokens & prefill_tokens,
         const std::vector<std::string> & prefill_token_pieces,
         const std::vector<int8_t> & prefill_token_sections,
         const std::string & prefill_reasoning_content,
         const std::string & prefill_content,
         const std::vector<common_chat_tool_call> & prefill_tool_calls_structured,
-        std::vector<common_chat_msg_diff> & diffs_out) {
-    if (!prefill_token_pieces.empty() && prefill_token_sections.size() == prefill_token_pieces.size()) {
-        for (size_t i = 0; i < prefill_token_pieces.size(); ++i) {
+        std::vector<common_chat_msg_diff> & diffs_out,
+        std::vector<llama_tokens> & diff_tokens_out) {
+    if (prefill_token_sections.size() == prefill_tokens.size() && !prefill_token_pieces.empty()) {
+        // per-token echo: one diff per prefill text token, carrying its piece and its id
+        for (size_t i = 0; i < prefill_tokens.size(); ++i) {
             common_chat_msg_diff d;
             if (prefill_token_sections[i] == SERVER_PREFILL_REASONING) {
                 d.reasoning_content_delta = prefill_token_pieces[i];
@@ -1017,25 +1030,36 @@ static void server_prefill_echo_diffs(
                 continue; // structural: never reaches the client as text
             }
             diffs_out.push_back(std::move(d));
+            diff_tokens_out.push_back({prefill_tokens[i]});
         }
         return;
     }
 
+    // coarse echo (structured tool-call render or missing attribution): the blob diffs keep
+    // their historical shape and the first diff carries the full prefill id array
+    bool first = true;
+    const auto tag = [&]() {
+        diff_tokens_out.push_back(first ? prefill_tokens : llama_tokens{});
+        first = false;
+    };
     if (!prefill_reasoning_content.empty()) {
         common_chat_msg_diff d;
         d.reasoning_content_delta = prefill_reasoning_content;
         diffs_out.push_back(std::move(d));
+        tag();
     }
     if (!prefill_content.empty()) {
         common_chat_msg_diff d;
         d.content_delta = prefill_content;
         diffs_out.push_back(std::move(d));
+        tag();
     }
     for (size_t i = 0; i < prefill_tool_calls_structured.size(); ++i) {
         common_chat_msg_diff d;
         d.tool_call_index = i;
         d.tool_call_delta = prefill_tool_calls_structured[i];
         diffs_out.push_back(std::move(d));
+        tag();
     }
 }
 
@@ -1051,16 +1075,29 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
 
     // The session was pre-fed with the prefill, so the initial chat_msg includes the parsed
     // prefill and diffs naturally exclude it. When return_prefill is true the prefill is
-    // emitted as synthetic first deltas so the streaming client receives it.
+    // emitted as synthetic first deltas so the streaming client receives it, per token with
+    // its id when the echo sections are attributable, else as the coarse blobs.
+    size_t n_echo = 0;
     if (return_prefill && n_decoded == 1 && (prefill_case > 0 || prefill_has_tool_calls)) {
-        std::vector<common_chat_msg_diff> prefill_diffs;
-        server_prefill_echo_diffs(prefill_token_pieces, prefill_token_sections,
+        std::vector<common_chat_msg_diff> echo_diffs;
+        std::vector<llama_tokens> echo_ids;
+        server_prefill_echo_diffs(prefill_tokens, prefill_token_pieces, prefill_token_sections,
                                   prefill_reasoning_content, prefill_content,
-                                  prefill_tool_calls_structured, prefill_diffs);
-        if (!prefill_diffs.empty()) {
-            oaicompat_msg_diffs.insert(oaicompat_msg_diffs.begin(),
-                                       prefill_diffs.begin(), prefill_diffs.end());
-        }
+                                  prefill_tool_calls_structured, echo_diffs, echo_ids);
+        oaicompat_msg_diffs.insert(oaicompat_msg_diffs.begin(), echo_diffs.begin(), echo_diffs.end());
+        diff_tokens = std::move(echo_ids);
+        n_echo = diff_tokens.size();
+    }
+
+    // the first real diff carries the ids decoded in this chunk (incomplete UTF-8 steps defer
+    // theirs to the partial that sends the text); a chunk with no real diffs emits them as an
+    // extra empty-delta chunk in to_json_oaicompat_chat
+    diff_tokens.resize(oaicompat_msg_diffs.size());
+    step_ids_sent = true;
+    if (!tokens.empty() && oaicompat_msg_diffs.size() > n_echo) {
+        diff_tokens[n_echo] = tokens;
+    } else if (!tokens.empty()) {
+        step_ids_sent = false;
     }
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
@@ -1209,8 +1246,17 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
         });
     }
 
-    for (const auto & diff : oaicompat_msg_diffs) {
-        add_delta(server_chat_msg_diff_to_json_oaicompat(diff));
+    for (size_t i = 0; i < oaicompat_msg_diffs.size(); i++) {
+        add_delta(server_chat_msg_diff_to_json_oaicompat(oaicompat_msg_diffs[i]));
+        if (i < diff_tokens.size() && !diff_tokens[i].empty()) {
+            deltas.back()["tokens"] = diff_tokens[i];
+        }
+    }
+    if (!step_ids_sent && !tokens.empty()) {
+        // decode step that produced no text diffs (structural or parser-buffered token): emit
+        // its ids on an empty delta so the stream carries every generated id exactly once
+        add_delta(json::object());
+        deltas.back()["tokens"] = tokens;
     }
 
     if (!deltas.empty()) {

@@ -2075,6 +2075,7 @@ json oaicompat_chat_params_parse(
         // a fresh assistant turn
         llama_tokens prefill_tokens;
         std::vector<int8_t> prefill_sections;
+        std::vector<std::string> prefill_token_pieces;
         if (!prefill_rendered.empty()) {
             // structured tool_calls: the template-rendered trailing turn (opener + reasoning +
             // content + calls), tokenized as one piece; sections stay unattributable, so the
@@ -2146,10 +2147,10 @@ json oaicompat_chat_params_parse(
             // per-token echo data: the piece text of each token, only when the sections are
             // attributable (otherwise the echo keeps its coarse per-section shape)
             if (prefill_sections.size() == prefill_tokens.size()) {
-                llama_params["__prefill_token_pieces"] = json::array();
                 for (const auto tok : prefill_tokens) {
-                    llama_params["__prefill_token_pieces"].push_back(common_token_to_piece(vocab, tok, true));
+                    prefill_token_pieces.push_back(common_token_to_piece(vocab, tok, true));
                 }
+                llama_params["__prefill_token_pieces"] = prefill_token_pieces;
                 llama_params["__prefill_token_sections"] = json::array();
                 for (const auto sec : prefill_sections) {
                     llama_params["__prefill_token_sections"].push_back((int) sec);

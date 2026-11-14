@@ -324,6 +324,9 @@ struct server_slot : server_slot_disk_cache { // fork: auto disk cache state
     common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
+    // ids decoded since the last sent partial: an incomplete UTF-8 character defers its token's
+    // partial to the next step, so the ids ride the partial that carries their text
+    llama_tokens pending_tokens;
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
@@ -444,6 +447,7 @@ struct server_slot : server_slot_disk_cache { // fork: auto disk cache state
             spec_ckpt.clear();
         }
         generated_tokens.clear();
+        pending_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
 
@@ -2208,9 +2212,10 @@ private:
         slot.sampled = result.tok;
 
         slot.generated.append(token_str, result.tok);
-        if (slot.task->params.return_tokens) {
-            slot.generated_tokens.push_back(result.tok);
-        }
+        // every sampled id: responses carry them in their tokens field (return_tokens is legacy
+        // and no longer gates anything)
+        slot.generated_tokens.push_back(result.tok);
+        slot.pending_tokens.push_back(result.tok);
         slot.has_next_token = true;
 
         // check if there is incomplete UTF-8 character at the end
@@ -2432,9 +2437,12 @@ private:
         }
         if (is_begin) {
             res->is_begin = true;
+        } else if (is_progress) {
+            // progress chunks carry no text and no token ids
         } else {
             res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
-            res->tokens.assign(1, tkn.tok);
+            res->tokens = std::move(slot.pending_tokens);
+            slot.pending_tokens.clear();
         }
 
         res->n_decoded             = slot.stats.n_gen;
@@ -2456,6 +2464,7 @@ private:
         res->prefill_tool_calls_partial    = slot.task->params.prefill_tool_calls_partial;
         res->prefill_tool_calls_raw        = slot.task->params.prefill_tool_calls_raw;
         res->prefill_tool_calls_structured = slot.task->params.prefill_tool_calls_structured;
+        res->prefill_tokens                = slot.task->params.prefill_tokens;
         res->prefill_token_pieces          = slot.task->params.prefill_token_pieces;
         res->prefill_token_sections        = slot.task->params.prefill_token_sections;
 
@@ -2501,16 +2510,19 @@ private:
         res->prefill_tool_calls_partial    = slot.task->params.prefill_tool_calls_partial;
         res->prefill_tool_calls_raw        = slot.task->params.prefill_tool_calls_raw;
         res->prefill_tool_calls_structured = slot.task->params.prefill_tool_calls_structured;
+        res->prefill_tokens                = slot.task->params.prefill_tokens;
 
         // keep copy of last generated text for debugging purposes
         if (slots_debug) {
             slot.debug_generated_text = slot.generated.text;
         }
 
-        // in stream mode, content and tokens are already in last partial chunk
+        // in stream mode, content and tokens are already in last partial chunk; pending holds the
+        // ids of a trailing incomplete UTF-8 step that never sent a partial (usually empty)
         if (slot.task->params.stream) {
             res->content     = {};
-            res->tokens      = llama_tokens{};
+            res->tokens      = std::move(slot.pending_tokens);
+            slot.pending_tokens.clear();
         } else {
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
