@@ -975,6 +975,13 @@
             if (out_token_count) { *out_token_count = 0; }
             return false;
         }
+        // save-before-load: the chain load below clears this slot's sequence and its prompt tokens.
+        // Persist the slot's current state first (dedup skips an already-saved state): a restore must
+        // never discard unsaved work silently - a mid-prefill cancellation, a failed prior flush, or
+        // a manual load into a busy slot must not lose the resident KV. The capture hands the state to
+        // the writer before any clear runs; if space is short the save halts until it is freed, which
+        // blocks the restore too - proceeding without saving is exactly the loss this prevents.
+        auto_save_slot_if_useful(slot, AUTO_SAVE_SITE_RECLAIM);
         // Reset the draft first. Whatever ctx_dft holds for this seq belongs to the PREVIOUS prompt, and
         // the suffix prefill that follows a restore only removes cells at or above its own start, so a
         // leftover draft would attend over another conversation's cells. After the target chain loads,
