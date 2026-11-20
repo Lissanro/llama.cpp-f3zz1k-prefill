@@ -381,6 +381,14 @@ void slot_save_enforce_limits(const std::string & dir,
 
         for (const std::string & p : all_files) {
             std::error_code fec;
+            // manual/foreign files (anything not an auto-*.bin snapshot or one of its sidecars)
+            // are never counted, evicted, or orphan-reaped: they are the operator's domain and
+            // immune by naming convention - a manually saved cache must stick forever, and its
+            // sidecars are never reaped as orphans even when the state file is renamed or moved
+            // (the restore path rejects non-auto .bin files by name for the same reason).
+            if (std::filesystem::path(p).filename().string().rfind("auto-", 0) != 0) {
+                continue;
+            }
             // in-flight temp files are never counted or evicted (a concurrent save owns them). A
             // save streams its state to "<fname>.<pid>.<nonce>.tmp", then renames the ".logits"/
             // ".meta" sidecar temps to their final names AFTER renaming that state temp to <fname>;

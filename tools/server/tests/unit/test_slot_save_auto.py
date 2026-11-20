@@ -1871,10 +1871,11 @@ def test_manual_save_no_auto_never_evicts():
     assert os.path.exists(unrelated), "an unrelated user file was wrongly deleted"
 
 
-def test_manual_save_with_auto_still_evicts():
-    """With --slot-save-auto owning the directory, the same count cap DOES enforce the bounded
-    store: after saving 4 snapshots with a cap of 2, only the 2 most-recent survive. Confirms
-    F1 scoped eviction to the auto cache without disabling it there."""
+def test_auto_store_bounded_but_manual_immune():
+    """With --slot-save-auto owning the directory, the bounded store evicts auto-*.bin
+    snapshots under the count cap, but hand-named manual saves (non-auto files) are immune by
+    naming convention and are NEVER evicted - a manually saved cache must stick forever. Also,
+    unrelated user files in the directory are never touched."""
     s = _manual_save_server(with_auto=True)
     s.start()
 
@@ -1884,17 +1885,37 @@ def test_manual_save_with_auto_still_evicts():
     })
     assert res.status_code == 200
 
+    # an unrelated user file living in the same directory must survive untouched
+    unrelated = os.path.join(CACHE_DIR, "notes.txt")
+    with open(unrelated, "w") as f:
+        f.write("keep me")
+
+    # save 4 hand-named snapshots — far over the count cap of 2; NONE may be evicted
     names = ["session-a.bin", "session-b.bin", "session-c.bin", "session-d.bin"]
     for name in names:
         r = s.make_request("POST", "/slots/0?action=save", data={"filename": name})
         assert r.status_code == 200
-        time.sleep(0.05)  # ensure strictly increasing mtimes for the LRU order
+        time.sleep(0.05)
 
-    # assert BEFORE stopping: the shutdown auto-flush would add its own auto-* unit and shift the
-    # LRU. At this point only the 4 manual saves have run, each enforcing the cap of 2: exactly the
-    # last two saved remain, the older two were evicted.
-    surviving = sorted(b for b in os.listdir(CACHE_DIR) if b.endswith(".bin"))
-    assert surviving == ["session-c.bin", "session-d.bin"], f"unexpected survivors: {surviving}"
+    # phase 2: produce auto-*.bin snapshots with distinct prompts; the idle flush auto-saves
+    # each released slot's state, and the cap applies to those auto units only
+    for i in range(3):
+        res = s.make_request("POST", "/completion", data={
+            "prompt": f"The value of pi is approximately {i + 3}.14. " * 4,
+            "n_predict": 4, "temperature": 0, "cache_prompt": True, "id_slot": 0,
+        })
+        assert res.status_code == 200
+        time.sleep(0.5)
+    time.sleep(1.0)  # let the deferred writer publish the last flush
+
+    # the count cap bounded the AUTO store: at most 2 auto-*.bin snapshots survive
+    autos = sorted(b for b in os.listdir(CACHE_DIR) if b.startswith("auto-") and b.endswith(".bin"))
+    assert len(autos) <= 2, f"auto store was not bounded: {autos}"
+
+    # every hand-named snapshot AND the unrelated user file survived untouched
+    for name in names:
+        assert os.path.exists(os.path.join(CACHE_DIR, name)), f"{name} was wrongly evicted"
+    assert os.path.exists(unrelated), "an unrelated user file was wrongly deleted"
     s.stop()
 
 
