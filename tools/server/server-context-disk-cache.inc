@@ -1806,6 +1806,7 @@
     // Text-only, block-aligned, exact-prefix dedup; the index advances on fire and on every skip.
     void auto_save_trailing_point(server_slot & slot) {
         if (!auto_cache_enabled() || params_base.slot_save_incremental) {
+            SLT_INF(slot, "%s", "trailing reconstruction: skip, auto cache disabled or incremental saves enabled\n");
             slot.trailing_saves.clear();
             slot.trailing_save_idx = 0;
             return;
@@ -1814,6 +1815,7 @@
             return;
         }
         if (slot.prompt.tokens.has_media() || !are_lora_equal(slot.lora, params_base.lora_adapters)) {
+            SLT_INF(slot, "%s", "trailing reconstruction: skip, media prompt or per-request LoRA override (text-only snapshots)\n");
             slot.trailing_saves.clear();
             slot.trailing_save_idx = 0;
             return;
@@ -1821,14 +1823,18 @@
         const auto point = slot.trailing_saves[slot.trailing_save_idx];
         const int32_t pos = point.pos;
         if (!slot.task || pos <= 0 || pos >= slot.task->n_tokens()) {
+            SLT_INF(slot, "trailing reconstruction: skip, armed pos %d out of task range\n", pos);
             return; // defensive: the firing loop advances past the point
         }
         const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
         if ((int32_t) toks.size() != pos) {
+            SLT_INF(slot, "trailing reconstruction: skip, resident %zu tokens != armed pos %d (a later n_past clamp moved the slot)\n",
+                    toks.size(), pos);
             return; // defensive: the hook must fire with the slot resident at exactly pos
         }
         const int B = params_base.slot_save_block;
         if (B <= 0 || (pos % B) != 0) {
+            SLT_INF(slot, "trailing reconstruction: skip, armed pos %d not block-aligned (block %d)\n", pos, B);
             return;
         }
         uint64_t unit_id = 0;
@@ -1841,6 +1847,7 @@
         {
             std::lock_guard<std::mutex> lk(auto_idx.mtx);
             if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) pos, unit_id)) {
+                SLT_DBG(slot, "trailing reconstruction: skip, an exact-prefix snapshot already covers pos %d\n", pos);
                 return; // dedup: an exact-prefix snapshot already covers this boundary
             }
         }
@@ -4940,13 +4947,25 @@
                 uint32_t tip_range_lo  = 0;
                 uint32_t tip_range_hi  = 0;
                 if (slot_meta_read(filepath, cur_fp.fp_mmproj, tip_fp, tip_toks, tip_media,
-                                   &tip_parent_id, &tip_range_lo, &tip_range_hi) &&
-                    (tip_parent_id != 0 || tip_range_lo != 0)) {
-                    if (!auto_build_restore_chain(filepath, tip_toks, tip_parent_id, tip_range_lo,
-                                                  restore_chain)) {
-                        send_error(task, "Unable to restore slot: the delta snapshot's parent "
-                                         "chain is missing or inconsistent", ERROR_TYPE_INVALID_REQUEST);
+                                   &tip_parent_id, &tip_range_lo, &tip_range_hi)) {
+                    // a manual load must explain a mismatch, never silently discard: print the
+                    // snapshot's identity against the live one before refusing (or loading).
+                    if (!tip_fp.restore_compatible(cur_fp, !tip_media.empty())) {
+                        SLT_WRN(*slot, "manual restore refused: fingerprint mismatch (snapshot fp_model=%016llx fp_mmproj=%016llx fp_rope_type=%u fp_block=%u fp_n_ctx=%u fp_n_layer=%u; live fp_model=%016llx fp_mmproj=%016llx fp_rope_type=%u fp_block=%u fp_n_ctx=%u fp_n_layer=%u)\n",
+                                (unsigned long long) tip_fp.fp_model, (unsigned long long) tip_fp.fp_mmproj,
+                                tip_fp.fp_rope_type, tip_fp.fp_block, tip_fp.fp_n_ctx, tip_fp.fp_n_layer,
+                                (unsigned long long) cur_fp.fp_model, (unsigned long long) cur_fp.fp_mmproj,
+                                cur_fp.fp_rope_type, cur_fp.fp_block, cur_fp.fp_n_ctx, cur_fp.fp_n_layer);
+                        send_error(task, "Unable to restore slot: snapshot fingerprint mismatch (see log)", ERROR_TYPE_INVALID_REQUEST);
                         return true;
+                    }
+                    if (tip_parent_id != 0 || tip_range_lo != 0) {
+                        if (!auto_build_restore_chain(filepath, tip_toks, tip_parent_id, tip_range_lo,
+                                                      restore_chain)) {
+                            send_error(task, "Unable to restore slot: the delta snapshot's parent "
+                                             "chain is missing or inconsistent", ERROR_TYPE_INVALID_REQUEST);
+                            return true;
+                        }
                     }
                 }
             }
@@ -5149,7 +5168,7 @@
                 SLT_DBG(slot, "auto-restore: the slot matches %d tokens but can keep only %d of them\n",
                         (int) n_past, n_usable);
             }
-            for (const auto & cand : auto_index_lookup(input_tokens)) {
+            for (const auto & cand : auto_index_lookup(input_tokens, SIZE_MAX)) {
                 // auto_restore_into_slot may CLEAR the slot
                 // (KV seq + prompt.tokens) and then have do_slot_restore FAIL
                 // (corrupt/short .bin, KV-capacity exceeded, racing LRU eviction
@@ -5195,8 +5214,8 @@
                     }
                     if (cover >= n_usable + params_base.slot_save_block) {
                         metrics.n_auto_restore_miss_identity++;
-                        SLT_WRN(slot, "auto-restore: miss, a unit of this model covers %d tokens of the prefix but was written under another identity (%s); it is never restored here\n",
-                                cover, why.c_str());
+                        SLT_WRN(slot, "auto-restore: miss, a unit of this model covers %d tokens of the prefix but was written under another identity (%s); it is never restored here (in-memory reuse = %d tokens)\n",
+                                cover, why.c_str(), n_past);
                     }
                 }
                 if (auto_not_prefix_skips > 0) {
@@ -5204,8 +5223,16 @@
                     // and this class cannot rewind (FULL, RS, NO, or SWA past one window):
                     // only a node at or before the divergence could have served it
                     metrics.n_auto_restore_not_prefix++;
-                    SLT_WRN(slot, "auto-restore: miss, %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence is needed\n",
-                            auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem);
+                    // a DISK-not-restored is NOT a miss: the in-memory prefix may still cover most
+                    // of the prompt. Only a request with NO in-memory reuse at all is a true miss
+                    // (cold prefill from zero).
+                    if (n_past > 0) {
+                        SLT_INF(slot, "auto-restore: disk not restored, %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence would extend them (in-memory reuse = %d tokens)\n",
+                                auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem, n_past);
+                    } else {
+                        SLT_WRN(slot, "auto-restore: miss, %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence is needed\n",
+                                auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem);
+                    }
                 }
             }
         }
