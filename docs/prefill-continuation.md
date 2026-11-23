@@ -70,9 +70,30 @@ section.
 | `message.content` | `choices[0].message` | Content text (prefill + generated when `return_prefill=true`). |
 | `message.tool_calls` | `choices[0].message` | Structured tool calls. |
 | `tool_calls[i].__raw` | each tool call object | Exact raw model-format tokens for this call. Non-streaming: full call. Streaming: delta of raw tokens. |
+| `tokens` | top-level | Raw token ids behind the text. Non-streaming: the generated ids, prefill ids first with `return_prefill=true`. Streaming: the ids each chunk carries. |
 
 The `__raw` field is the key to continuation: a client that was interrupted
 can save the cumulative `__raw` string and send it back as `tool_calls_raw`.
+
+### Token ids
+
+Every OAI chat response carries a top-level `tokens` array, so clients can
+account tokens exactly without re-tokenizing text.
+
+- Non-streaming: the full generated id array. With `return_prefill=true` the
+  prefilled ids come first, matching what a streaming client would have
+  received.
+- Streaming: each chunk carries the ids of its decode step (one id normally,
+  more with speculative decoding). A step that produces no text diff
+  (structural tokens: the assistant opener, thinking tags, tool-call syntax)
+  emits its ids on an empty delta, so concatenating chunk `tokens` over a
+  stream reproduces the non-streaming array exactly.
+- Per-token prefill echo: for plain reasoning/content prefills the echo is one
+  synthetic chunk per prefill token, each carrying its piece text and its id.
+  The ids are authoritative: their pieces are what the KV cache holds, and
+  their concatenation can differ from the request string at piece boundaries.
+  For structured tool-call prefills the echo keeps its coarse per-section
+  blobs and the first echo chunk carries the whole prefill id array.
 
 ## How it works internally
 
