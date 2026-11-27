@@ -147,6 +147,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "HrmTextForCausalLM": "hrm_text",
     "HYV3ForCausalLM": "hunyuan",
     "HYV4ForCausalLM": "hy_v4",
+    "HYV4FlashForCausalLM": "hy_v4_flash",
     "IQuestCoderForCausalLM": "llama",
     "InklingForConditionalGeneration": "inkling",  # fork: Inkling
     "InstellaMoEForCausalLM": "deepseek",  # fork: InstellaMoE
@@ -289,6 +290,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Qwen3NextForCausalLM": "qwen",
     "Qwen3OmniMoeForConditionalGeneration": "qwen3vl",
     "PocketTTSModel": "pockettts",
+    "MoshiModel": "moshi",
     "KokoroModel": "kokoro",
     "TinyVocaModel": "tiny_voca",
     "Zonos3Model": "zonos3",
@@ -309,6 +311,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "RWForCausalLM": "falcon",
     "RWKV6Qwen2ForCausalLM": "rwkv",
     "RWKV7ForCausalLM": "rwkv",
+    "Raon1MiniForCausalLM": "raon1_mini",
     "RobertaForSequenceClassification": "bert",
     "RobertaModel": "bert",
     "RuGPT3XLForCausalLM": "gpt2",
@@ -392,6 +395,8 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "GraniteSpeechPlusForConditionalGeneration": "granite",
     "HiggsAudio3Model": "higgs_audio",
     "HunYuanVLForConditionalGeneration": "hunyuan",
+    "HYV4FlashForCausalLM": "hy_v4_flash",
+    "HYV4FlashForConditionalGeneration": "hy_v4_flash",
     "Idefics3ForConditionalGeneration": "smolvlm",
     "InklingForConditionalGeneration": "inkling",  # fork: Inkling
     "Inkling2ForConditionalGeneration": "inkling2",
@@ -436,6 +441,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "Qwen3ASRForConditionalGeneration": "qwen3vl",
     "Qwen3OmniMoeForConditionalGeneration": "qwen3vl",
     "PocketTTSModel": "pockettts",
+    "MoshiModel": "moshi",
     "KokoroModel": "kokoro",
     "TinyVocaModel": "tiny_voca",
     "SopranoModel": "soprano",

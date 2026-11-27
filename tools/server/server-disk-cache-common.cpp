@@ -593,7 +593,11 @@ int32_t server_preamble_cache::chars(const common_chat_templates * tmpls, const 
     key += common_chat_msgs_to_json_oaicompat(std::vector<common_chat_msg>(inputs.messages.begin(), inputs.messages.begin() + k)).dump();
     key += common_chat_tools_to_json_oaicompat(inputs.tools).dump();
     key += "|" + inputs.json_schema; // rendered into the probes: some templates write it into the system turn
-    key += string_format("|%d|%d|%d|%d|%d|%d|%d|%d", (int) inputs.tool_choice, (int) inputs.parallel_tool_calls,
+    key += std::to_string((int) inputs.tool_choice.mode);
+    for (const auto & tc : inputs.tool_choice.allowed) {
+        key += "|" + tc;
+    }
+    key += string_format("|%d|%d|%d|%d|%d|%d|%d", (int) inputs.parallel_tool_calls,
                          (int) inputs.reasoning_format, (int) inputs.enable_thinking, (int) inputs.use_jinja,
                          (int) inputs.add_bos, (int) inputs.add_eos, (int) inputs.force_pure_content);
     for (const auto & kv : inputs.chat_template_kwargs) {

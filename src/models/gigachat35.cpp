@@ -746,10 +746,7 @@ ggml_tensor * llama_model_gigachat35::graph::build_layer_ffn(ggml_tensor * cur, 
             static_cast<llama_expert_gating_func_type>(hparams.expert_gating_func),
             il,
             nullptr,
-            layer.ffn_gate_up_exps,
-            layer.ffn_up_exps_s,
-            layer.ffn_gate_exps_s,
-            layer.ffn_down_exps_s);
+            layer.ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
 
     if (layer.ffn_up_shexp == nullptr) {
