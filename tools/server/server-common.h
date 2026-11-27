@@ -430,7 +430,7 @@ struct server_chat_params {
     bool force_pure_content = false;
     // set when the auto disk cache places a system-prompt node: chat requests then carry
     // "preamble_end_chars" for it (see server_preamble_cache)
-    std::shared_ptr<server_preamble_cache> preamble_cache;
+    std::shared_ptr<server_preamble_cache> preamble_cache = nullptr;
 };
 
 // used by /completions endpoint

@@ -37,7 +37,7 @@ struct common_chat_tool_call {
     std::string name;
     std::string arguments;
     std::string id;
-    std::string raw;   // exact raw model-format text for this tool call
+    std::string raw = "";   // exact raw model-format text for this tool call
 
     bool operator==(const common_chat_tool_call & other) const {
         return name == other.name && arguments == other.arguments && id == other.id && raw == other.raw;
@@ -99,7 +99,7 @@ struct common_chat_msg {
     std::string                               tool_call_id;
     // non-OpenAI message keys as a JSON object string, only for templates that read them (DeepSeek V4.1)
     std::string                               extra_json;
-    std::string                               tool_calls_raw;   // raw model-format tool tokens for prefill
+    std::string                               tool_calls_raw = "";   // raw model-format tool tokens for prefill
 
     common_json to_json_oaicompat(bool concat_typed_text = false) const;
 
