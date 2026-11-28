@@ -1490,11 +1490,17 @@
         // template divergence directly visible instead of a silent cold prefill.
         {
             const size_t dn = disk_toks.size(), rn = req_cells.size();
-            SLT_INF(slot, "auto-restore: cand %s: disk %zu tokens (last2=%d,%d), req %zu tokens (last2=%d,%d), common prefix v=%zu\n",
+            const char * rel = v == dn ? "== disk, whole prefix" : "< disk, divergent inside";
+            std::string div;
+            if (v < lim) {
+                div = " (at v: disk tok=" + std::to_string(disk_toks[v]) + " req tok=" + std::to_string(req_cells[v]) + ")";
+            }
+            SLT_INF(slot, "auto-restore: cand %s: disk %zu tokens, common prefix v=%zu (%s), req %zu tokens (last2=%d,%d), disk last2=(%d,%d)%s\n",
                     std::filesystem::path(cand.state_path).filename().string().c_str(),
-                    dn, dn >= 2 ? (int) disk_toks[dn-2] : -1, dn >= 1 ? (int) disk_toks[dn-1] : -1,
+                    dn, v, rel,
                     rn, rn >= 2 ? (int) req_cells[rn-2] : -1, rn >= 1 ? (int) req_cells[rn-1] : -1,
-                    v);
+                    dn >= 2 ? (int) disk_toks[dn-2] : -1, dn >= 1 ? (int) disk_toks[dn-1] : -1,
+                    div.c_str());
         }
         // Only WHOLE-block prefixes are valid reuse lengths (hash boundaries).
         const int B = params_base.slot_save_block;
@@ -1779,14 +1785,21 @@
         const uint32_t oldest = N >= 2 ? (1u << (N - 2)) : 0u;
         const int B = params_base.slot_save_block;
         const int32_t floor_len = std::max(B, params_base.slot_save_min_tokens);
+        int n_behind_reuse = 0, n_past_spans = 0, n_out_range = 0;
         for (uint32_t k = 2; k <= oldest; k <<= 1) {
             const int32_t msg_idx = msg_count - (int32_t) k + 1;
             if (msg_idx < 1 || msg_idx >= num_messages) {
+                n_past_spans++;
                 continue; // offset reaches past the first message or past the rendered spans
             }
             int32_t pos = spans[msg_idx].pos;
             pos -= B > 0 ? pos % B : 0; // block-align down
             if (pos < floor_len || pos <= n_past || pos >= prompt_end) {
+                if (pos >= prompt_end) {
+                    n_out_range++;
+                } else {
+                    n_behind_reuse++;
+                }
                 continue;
             }
             out.push_back({pos, (uint32_t) msg_idx});
@@ -1796,6 +1809,11 @@
             SLT_INF(slot, "trailing reconstruction: candidate point msg_count=%u pos=%d (n_past=%d prompt_end=%d oldest=%u)\n",
                     pt.msg_count, pt.pos, n_past, prompt_end, oldest);
         }
+        // the disposition of the whole trailing structure, not just the armed points: on a warm
+        // request the points behind the reuse are resident (or already on disk) and cannot be
+        // re-fired by this prefill, but their count belongs in the log
+        SLT_INF(slot, "trailing reconstruction: %zu armed point(s), %d behind reuse (resident), %d past rendered spans, %d out of range (n_past=%d prompt_end=%d oldest=%u)\n",
+                out.size(), n_behind_reuse, n_past_spans, n_out_range, n_past, prompt_end, oldest);
         return out;
     }
 
@@ -5168,7 +5186,9 @@
                 SLT_DBG(slot, "auto-restore: the slot matches %d tokens but can keep only %d of them\n",
                         (int) n_past, n_usable);
             }
-            for (const auto & cand : auto_index_lookup(input_tokens, SIZE_MAX)) {
+            const auto cands = auto_index_lookup(input_tokens, SIZE_MAX);
+            size_t cand_idx = 0;
+            for (; cand_idx < cands.size(); ++cand_idx) {
                 // auto_restore_into_slot may CLEAR the slot
                 // (KV seq + prompt.tokens) and then have do_slot_restore FAIL
                 // (corrupt/short .bin, KV-capacity exceeded, racing LRU eviction
@@ -5180,11 +5200,21 @@
                 // (which would GGML_ASSERT/abort). The recompute is harmless on the
                 // early-return-before-clear paths (margin/fp/verify rejects): those
                 // leave prompt.tokens untouched, so the LCP is identical to before.
-                const int restored = auto_restore_into_slot(slot, cand, input_tokens, n_usable, (int) n_past);
+                const int restored = auto_restore_into_slot(slot, cands[cand_idx], input_tokens, n_usable, (int) n_past);
                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
                 if (restored > 0) {
                     n_restored = restored;
+                    ++cand_idx;
                     break; // restored; stop trying shorter candidates
+                }
+            }
+            if (n_restored > 0 && cand_idx < cands.size()) {
+                // a hit stops the candidate scan at the first usable snapshot, but the full list
+                // belongs in the log on hits too: without it the restore decision looks arbitrary
+                for (size_t j = cand_idx; j < cands.size(); ++j) {
+                    SLT_INF(slot, "auto-restore: cand %s: %u tokens (not examined: hit on a longer candidate)\n",
+                            std::filesystem::path(cands[j].state_path).filename().string().c_str(),
+                            (unsigned) cands[j].n_tokens);
                 }
             }
             // hit / miss accounting (llamacpp:auto_cache_restore_*_total and the
@@ -5227,8 +5257,8 @@
                     // of the prompt. Only a request with NO in-memory reuse at all is a true miss
                     // (cold prefill from zero).
                     if (n_past > 0) {
-                        SLT_INF(slot, "auto-restore: disk not restored, %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence would extend them (in-memory reuse = %d tokens)\n",
-                                auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem, n_past);
+                        SLT_INF(slot, "auto-restore: in-memory reuse = %d tokens, disk restore skipped: %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence would extend them\n",
+                                n_past, auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem);
                     } else {
                         SLT_WRN(slot, "auto-restore: miss, %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence is needed\n",
                                 auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem);
