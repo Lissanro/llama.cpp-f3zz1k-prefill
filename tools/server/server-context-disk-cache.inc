@@ -1763,7 +1763,7 @@
     // msg_count - k + 1), block-aligned down and cut to a text boundary. Points are sorted ascending;
     // the exact-prefix dedup at the save removes any a node or an earlier point already covers. The
     // behind-1 prompt state is the prompt node (prompt_save_pos), so k starts at 2.
-    std::vector<server_slot::trailing_save_point> compute_trailing_save_points(server_slot & slot, int32_t n_past) {
+    std::vector<server_slot::trailing_save_point> compute_trailing_save_points(server_slot & slot, const server_tokens & req, int32_t n_past) {
         std::vector<server_slot::trailing_save_point> out;
         if (!auto_cache_enabled() || params_base.slot_save_trailing < 1) {
             return out;
@@ -1775,10 +1775,17 @@
         if (!slot.task || !slot.task->need_sampling() || slot.task->params.msg_count <= 0) {
             return out;
         }
-        if (slot.prompt.tokens.has_media()) {
-            SLT_INF(slot, "%s", "trailing reconstruction: unavailable on media prompts (text-only snapshots)\n");
-            return out; // text-only: media makes the block-hash chain sparse; media prompts keep behind-1 via the prompt node
+        std::vector<server_media_record> media;
+        if (req.has_media()) {
+            try {
+                media = req.extract_media_records();
+            } catch (const std::exception & e) {
+                SLT_WRN(slot, "trailing reconstruction: skipped, %s\n", e.what());
+                return out; // identity-less chunk: never re-verifiable (invariant 4)
+            }
         }
+        const llama_tokens toks = media.empty() ? req.get_text_tokens()
+                                                : req.get_cell_tokens();
         const auto & spans = slot.task->params.message_spans.spans;
         const int32_t num_messages = (int32_t) spans.size();
         if (num_messages == 0) {
@@ -1800,6 +1807,11 @@
             }
             int32_t pos = spans[msg_idx].pos;
             pos -= B > 0 ? pos % B : 0; // block-align down
+            // a reuse length may not split a media chunk: step down block by block until the cut
+            // is chunk-safe (the same predicate the restore's partial-keep clamp uses)
+            while (pos > 0 && !boundary_is_chunk_safe(toks, media, (size_t) pos)) {
+                pos -= B;
+            }
             if (pos < floor_len || pos <= n_past || pos >= prompt_end) {
                 if (pos >= prompt_end) {
                     n_out_range++;
@@ -1838,11 +1850,22 @@
         if (slot.trailing_save_idx >= slot.trailing_saves.size()) {
             return;
         }
-        if (slot.prompt.tokens.has_media() || !are_lora_equal(slot.lora, params_base.lora_adapters)) {
-            SLT_INF(slot, "%s", "trailing reconstruction: skip, media prompt or per-request LoRA override (text-only snapshots)\n");
+        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
+            SLT_INF(slot, "%s", "trailing reconstruction: skip, per-request LoRA override\n");
             slot.trailing_saves.clear();
             slot.trailing_save_idx = 0;
             return;
+        }
+        std::vector<server_media_record> media;
+        if (slot.prompt.tokens.has_media()) {
+            try {
+                media = slot.prompt.tokens.extract_media_records();
+            } catch (const std::exception & e) {
+                SLT_WRN(slot, "trailing reconstruction: skip, %s\n", e.what());
+                slot.trailing_saves.clear();
+                slot.trailing_save_idx = 0;
+                return;
+            }
         }
         const auto point = slot.trailing_saves[slot.trailing_save_idx];
         const int32_t pos = point.pos;
@@ -1850,7 +1873,8 @@
             SLT_INF(slot, "trailing reconstruction: skip, armed pos %d out of task range\n", pos);
             return; // defensive: the firing loop advances past the point
         }
-        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
+        const llama_tokens toks = media.empty() ? slot.prompt.tokens.get_text_tokens()
+                                                : slot.prompt.tokens.get_cell_tokens();
         if ((int32_t) toks.size() != pos) {
             SLT_INF(slot, "trailing reconstruction: skip, resident %zu tokens != armed pos %d (a later n_past clamp moved the slot)\n",
                     toks.size(), pos);
@@ -1862,11 +1886,12 @@
             return;
         }
         uint64_t unit_id = 0;
-        const auto bhs = auto_block_hashes(toks, {}, B, cur_fp.fp_model, cur_fp.fp_mmproj, &unit_id);
-        const size_t kb = (size_t) (pos / B) - 1;
-        if (kb >= bhs.size()) {
+        const auto bhs = auto_block_hashes(toks, media, B, cur_fp.fp_model, cur_fp.fp_mmproj, &unit_id);
+        if (bhs.empty()) {
             return;
         }
+        // deepest boundary of [0, pos): the last whole block for text, or a later chunk end for media
+        const size_t kb = bhs.size() - 1;
         const uint64_t ckpt_hash = bhs[kb];
         {
             std::lock_guard<std::mutex> lk(auto_idx.mtx);
@@ -1878,7 +1903,7 @@
         SLT_INF(slot, "trailing reconstruction: save msg_count=%u pos=%d\n", point.msg_count, pos);
         auto_publish_snapshot(slot, AUTO_SAVE_SITE_PROMPT_NODE, ctx_tgt, toks, /*lo=*/0, /*hi=*/pos,
                               ckpt_hash, bhs, /*kb=*/kb, cur_fp,
-                              /*media=*/{}, /*parent_id=*/0, /*msg_count_override=*/(int32_t) point.msg_count);
+                              /*media=*/media, /*parent_id=*/0, /*msg_count_override=*/(int32_t) point.msg_count);
     }
 
     // the CAPTURE half shared by every save site: the capacity pre-flight, the delta probe and both
@@ -5662,7 +5687,7 @@
             // tip: editing a message or compacting the context cuts the tail and leaves no behind-N
             // checkpoint to restore, so the whole KV is lost. Text-only, same clamp/save mechanism
             // as the nodes above.
-            slot.trailing_saves = compute_trailing_save_points(slot, n_past);
+            slot.trailing_saves = compute_trailing_save_points(slot, input_tokens, n_past);
             if (!slot.trailing_saves.empty()) {
                 SLT_INF(slot, "auto-save: trailing reconstruction armed %zu point(s), first at %d (reuse %d of %d)\n",
                         slot.trailing_saves.size(), slot.trailing_saves.front().pos, n_past, n_prompt);

@@ -2210,3 +2210,55 @@ def test_trailing_reconstruction_warm_append(tmp_path):
     # and its save (or the exact-prefix dedup against turn 1's tip) is explicit
     assert ("trailing reconstruction: save msg_count=8" in log or
             "trailing reconstruction: skip, an exact-prefix snapshot already covers" in log)
+
+
+def test_trailing_reconstruction_media(tmp_path):
+    """Trailing reconstruction on a chat carrying an image: the trailing chain arms over the whole
+    media prompt (not text-only), with chunk-safe cuts. behind-2 (msg_count=4, after the image)
+    and behind-4 (msg_count=2, before the image) both save; a v2 unit holds the whole image, a
+    v1 unit ends on a text cell before it - no partial image is ever saved."""
+    vs = ServerPreset.tinygemma3()
+    vs.n_ctx = 2048
+    vs.n_slots = 1
+    vs.temperature = 0.0
+    vs.slot_save_path = CACHE_DIR
+    vs.slot_save_auto = True
+    vs.slot_save_trailing = 4
+    vs.slot_save_min_tokens = 0
+    vs.slot_save_block = 16
+    vs.slot_save_node_prompt = "off"
+    vs.jinja = True
+    vs.log_path = str(tmp_path / "s.log")
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    vs.start()
+    messages = [
+        {"role": "user", "content": "Message number 1. " * 3},
+        {"role": "assistant", "content": "Reply number 1. " * 3},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": IMG_DATA_URI}},
+            {"type": "text", "text": "Describe this image."},
+        ]},
+        {"role": "assistant", "content": "Reply number 2. " * 3},
+        {"role": "user", "content": "Message number 5. " * 3},
+    ]
+    res = vs.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": messages,
+    })
+    assert res.status_code == 200
+    vs.stop()
+    log = open(str(tmp_path / "s.log")).read()
+    assert "trailing reconstruction: candidate point msg_count=4" in log
+    assert "trailing reconstruction: candidate point msg_count=2" in log
+    assert "unavailable on media prompts" not in log
+    assert "trailing reconstruction: save msg_count=4" in log
+    assert "trailing reconstruction: save msg_count=2" in log
+    counts = _trailing_disk_counts()
+    assert (2, 1) in counts and (4, 1) in counts and (6, 0) in counts
+    # chunk-safety: every trailing unit either holds the whole image (v2) or ends on a text cell
+    # before it (v1); the tip holds the whole image
+    for n, (path, version, toks, media) in _metas_by_len().items():
+        if version == 2:
+            assert len(media) == 1, f"unit {path} holds a partial image"
+        else:
+            assert toks[-1] != LLAMA_TOKEN_NULL, f"unit {path} ends inside an image chunk"
