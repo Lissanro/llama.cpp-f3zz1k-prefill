@@ -1765,18 +1765,24 @@
     // behind-1 prompt state is the prompt node (prompt_save_pos), so k starts at 2.
     std::vector<server_slot::trailing_save_point> compute_trailing_save_points(server_slot & slot, int32_t n_past) {
         std::vector<server_slot::trailing_save_point> out;
-        if (!auto_cache_enabled() || params_base.slot_save_trailing < 1 || params_base.slot_save_incremental) {
+        if (!auto_cache_enabled() || params_base.slot_save_trailing < 1) {
+            return out;
+        }
+        if (params_base.slot_save_incremental) {
+            SLT_INF(slot, "%s", "trailing reconstruction: disabled with incremental saves\n");
             return out;
         }
         if (!slot.task || !slot.task->need_sampling() || slot.task->params.msg_count <= 0) {
             return out;
         }
         if (slot.prompt.tokens.has_media()) {
+            SLT_INF(slot, "%s", "trailing reconstruction: unavailable on media prompts (text-only snapshots)\n");
             return out; // text-only: media makes the block-hash chain sparse; media prompts keep behind-1 via the prompt node
         }
         const auto & spans = slot.task->params.message_spans.spans;
         const int32_t num_messages = (int32_t) spans.size();
         if (num_messages == 0) {
+            SLT_INF(slot, "%s", "trailing reconstruction: no rendered message spans (--jinja is required for boundary mapping); nothing armed\n");
             return out; // no message boundaries -> cannot map msg_counts to positions
         }
         const int32_t msg_count = eff_msg_count(*slot.task);
@@ -1865,7 +1871,7 @@
         {
             std::lock_guard<std::mutex> lk(auto_idx.mtx);
             if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) pos, unit_id)) {
-                SLT_DBG(slot, "trailing reconstruction: skip, an exact-prefix snapshot already covers pos %d\n", pos);
+                SLT_INF(slot, "trailing reconstruction: skip, an exact-prefix snapshot already covers pos %d\n", pos);
                 return; // dedup: an exact-prefix snapshot already covers this boundary
             }
         }

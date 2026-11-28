@@ -2158,3 +2158,55 @@ def test_trailing_reconstruction_cold_multimessage():
     s.stop()  # flush the release tip and run the trailing compaction over the reconstructed chain
     # tip msg=8 (gb); behind-1 msg=7 (pb, the prompt node); behind-2 msg=6 (pb); behind-4 msg=4 (pb).
     assert _trailing_disk_counts() == [(4, 1), (6, 1), (7, 1), (8, 0)]
+
+
+def test_trailing_reconstruction_warm_append(tmp_path):
+    """A warm request (in-memory reuse) still arms the trailing reconstruction over the whole
+    prompt: points in the already-prefilled sector stay behind the reuse (resident, cannot be
+    re-fired), points in the new-to-prefill sector arm and fire. Turn 2 appends a user message
+    on the SAME server (no restart): behind-2 (the appended message's boundary) arms and its
+    save (or an exact-prefix dedup) is explicit in the log, and the disposition summary prints
+    for every trailing-enabled request, armed or not."""
+    s = ServerPreset.tinygemma3()
+    s.n_ctx = 2048
+    s.n_slots = 1
+    s.temperature = 0.0
+    s.slot_save_path = CACHE_DIR
+    s.slot_save_auto = True
+    s.slot_save_trailing = 4
+    s.slot_save_min_tokens = 0
+    s.slot_save_block = 16
+    s.slot_save_node_prompt = "off"
+    s.jinja = True
+    s.log_path = str(tmp_path / "s.log")
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    s.start()
+    history = []
+    for i in range(1, 4):
+        history.append({"role": "user", "content": f"Message number {i}."})
+        history.append({"role": "assistant", "content": f"Reply number {i}."})
+    history.append({"role": "user", "content": "Message number 4."})
+    res = s.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": history,
+    })
+    assert res.status_code == 200
+    reply = res.body["choices"][0]["message"]["content"]
+    history.append({"role": "assistant", "content": reply})
+    history.append({"role": "user", "content": "Message number 5."})
+    res2 = s.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": history,
+    })
+    assert res2.status_code == 200
+    # warm request: the appended message + generation prompt is all that is processed
+    assert res2.body["timings"]["prompt_n"] < res.body["timings"]["prompt_n"]
+    s.stop()
+    log = open(str(tmp_path / "s.log")).read()
+    # turn 2 arms behind-2 (msg_count=8: the appended message's boundary) in the prefill sector
+    assert "trailing reconstruction: candidate point msg_count=8" in log
+    assert "trailing reconstruction armed" in log
+    # the disposition summary prints for every trailing-enabled request, armed or not
+    assert "armed point(s)" in log and "behind reuse" in log
+    # and its save (or the exact-prefix dedup against turn 1's tip) is explicit
+    assert ("trailing reconstruction: save msg_count=8" in log or
+            "trailing reconstruction: skip, an exact-prefix snapshot already covers" in log)
