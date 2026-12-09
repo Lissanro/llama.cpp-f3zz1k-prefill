@@ -672,6 +672,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     bool prefill_tool_calls_partial = false;
     std::string prefill_tool_calls_raw;
     std::vector<common_chat_tool_call> prefill_tool_calls_structured;
+    size_t prefill_tool_calls_complete_count = 0;
     // prefill echo data (return_prefill), aligned with prefill_tokens
     llama_tokens prefill_tokens;
     std::vector<std::string> prefill_token_pieces;

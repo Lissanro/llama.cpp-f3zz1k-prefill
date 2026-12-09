@@ -1067,9 +1067,14 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     is_updated = true;
     // pass the prefill state to the state object before parsing
     copy_prefill_state_to_result(state, prefill_case, prefill_reasoning_content, prefill_content, return_prefill,
-                                 prefill_has_tool_calls, prefill_tool_calls_partial, prefill_tool_calls_raw, prefill_tool_calls_structured);
+                                 prefill_has_tool_calls, prefill_tool_calls_partial, prefill_tool_calls_raw, prefill_tool_calls_structured,
+                                 prefill_tool_calls_complete_count);
     if (is_begin) {
         return; // begin marker only flushes headers, skip parsing
+    }
+    std::vector<common_chat_tool_call> initial_tool_calls;
+    if (n_decoded == 1 && prefill_has_tool_calls && prefill_tool_calls_structured.empty()) {
+        initial_tool_calls = state.chat_msg.tool_calls;
     }
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
 
@@ -1078,12 +1083,27 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     // emitted as synthetic first deltas so the streaming client receives it, per token with
     // its id when the echo sections are attributable, else as the coarse blobs.
     size_t n_echo = 0;
-    if (return_prefill && n_decoded == 1 && (prefill_case > 0 || prefill_has_tool_calls)) {
+    if (n_decoded == 1 && (return_prefill || prefill_tool_calls_partial)) {
         std::vector<common_chat_msg_diff> echo_diffs;
         std::vector<llama_tokens> echo_ids;
-        server_prefill_echo_diffs(prefill_tokens, prefill_token_pieces, prefill_token_sections,
-                                  prefill_reasoning_content, prefill_content,
-                                  prefill_tool_calls_structured, echo_diffs, echo_ids);
+        if (return_prefill) {
+            server_prefill_echo_diffs(prefill_tokens, prefill_token_pieces, prefill_token_sections,
+                                      prefill_reasoning_content, prefill_content,
+                                      prefill_tool_calls_structured, echo_diffs, echo_ids);
+        }
+        // A partial raw call is part of the final result even when return_prefill is false.
+        // Emit its initial prefix so concatenating argument deltas yields valid complete JSON.
+        const size_t first_raw_echo = return_prefill ? 0 : prefill_tool_calls_complete_count;
+        for (size_t i = first_raw_echo; i < initial_tool_calls.size(); ++i) {
+            common_chat_msg_diff d;
+            d.tool_call_index = i;
+            d.tool_call_delta = initial_tool_calls[i];
+            echo_diffs.push_back(std::move(d));
+        }
+        echo_ids.resize(echo_diffs.size());
+        if (return_prefill && !echo_ids.empty() && echo_ids.front().empty()) {
+            echo_ids.front() = prefill_tokens;
+        }
         oaicompat_msg_diffs.insert(oaicompat_msg_diffs.begin(), echo_diffs.begin(), echo_diffs.end());
         diff_tokens = std::move(echo_ids);
         n_echo = diff_tokens.size();
