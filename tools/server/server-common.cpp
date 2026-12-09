@@ -1559,9 +1559,12 @@ static llama_tokens server_prefill_build_tokens(
         const std::string & thinking_start,
         const std::string & thinking_end,
         const std::string & generation_prompt,
-        std::vector<int8_t> & prefill_sections) {
+        std::vector<int8_t> & prefill_sections,
+        std::string & prefill_feed_body,
+        bool & prefill_feed_body_valid) {
     llama_tokens result;
     prefill_sections.clear();
+    prefill_feed_body_valid = false;
 
     // append tokens to the result and tag each with its echo section
     const auto append = [&result, &prefill_sections](const llama_tokens & toks, int8_t section) {
@@ -1571,10 +1574,33 @@ static llama_tokens server_prefill_build_tokens(
 
     // tool-call-only prefill: assistant opener + raw tool tokens, no case reconstruction
     if (prefill_case == 0) {
+        // a template that force-opens the reasoning block in the assistant opener needs it
+        // closed before the tool tokens: the tool-call section lives after the reasoning
+        // block, and raw tool tokens inside an open block would parse as reasoning text
+        const auto rtrim_copy = [](std::string s) {
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\n' || s.back() == '\r')) {
+                s.pop_back();
+            }
+            return s;
+        };
+        const std::string gp_trimmed                  = rtrim_copy(prefill_assistant_prefix);
+        const bool        gp_ends_with_thinking_start = !thinking_start.empty()
+            && gp_trimmed.size() >= thinking_start.size()
+            && gp_trimmed.compare(gp_trimmed.size() - thinking_start.size(), thinking_start.size(), thinking_start) == 0;
+        // templates with no detected thinking start (delimiter-style reasoning) still open the
+        // block in the opener when a thinking end tag exists
+        const bool gp_opens_thinking = gp_ends_with_thinking_start || (thinking_start.empty() && !thinking_end.empty());
+        const std::string closing    = gp_opens_thinking ? thinking_end : std::string();
         if (!prefill_assistant_prefix.empty()) {
             append(common_tokenize(vocab, prefill_assistant_prefix, false, true), SERVER_PREFILL_STRUCTURAL);
         }
+        if (!closing.empty()) {
+            append(common_tokenize(vocab, closing, false, true), SERVER_PREFILL_STRUCTURAL);
+        }
         append(common_tokenize(vocab, prefill_tool_calls_raw, false, true), SERVER_PREFILL_STRUCTURAL);
+        // the parser prepends the assistant opener itself, so the feed carries the body after it
+        prefill_feed_body       = closing + prefill_tool_calls_raw;
+        prefill_feed_body_valid = true;
         return result;
     }
 
@@ -1677,6 +1703,8 @@ static llama_tokens server_prefill_build_tokens(
     llama_tokens opening_tokens;          // before the first placeholder
     llama_tokens between_tokens;          // between the reasoning and content placeholders
     llama_tokens content_opening_tokens;  // after the content placeholder
+    llama_tokens case3_closing_tokens;    // case 3: the empty reasoning block's closing sequence
+    std::string  case3_closing_text;
 
     if (prefill_with_reasoning) {
         const size_t reasoning_pos = formatted_with_placeholders.find(reasoning_placeholder);
@@ -1725,8 +1753,21 @@ static llama_tokens server_prefill_build_tokens(
             return build_from_tags();
         }
 
-        // case 3: opening tokens precede the content placeholder
-        opening_tokens = tokenize(formatted_with_placeholders.substr(0, content_pos));
+        // case 3: opening tokens precede the content placeholder; when a reasoning block wraps
+        // the empty reasoning placeholder (rendered by the template or injected by the
+        // fallback), keep the block structure but drop the placeholder text itself so it
+        // never reaches the KV cache
+        const size_t reasoning_pos = formatted_with_placeholders.find(reasoning_placeholder);
+        std::string  opening_text;
+        if (reasoning_pos != std::string::npos && reasoning_pos < content_pos) {
+            opening_text        = formatted_with_placeholders.substr(0, reasoning_pos);
+            case3_closing_text  = formatted_with_placeholders.substr(reasoning_pos + reasoning_placeholder.size(),
+                content_pos - reasoning_pos - reasoning_placeholder.size());
+            case3_closing_tokens = tokenize(case3_closing_text);
+        } else {
+            opening_text = formatted_with_placeholders.substr(0, content_pos);
+        }
+        opening_tokens = tokenize(opening_text);
 
         const size_t content_end = content_pos + content_placeholder.size();
         if (content_end < formatted_with_placeholders.size()) {
@@ -1757,8 +1798,16 @@ static llama_tokens server_prefill_build_tokens(
             // case 4: no content prefill (the model generates from scratch)
         }
     } else {
-        // case 3: content-only prefill
+        // case 3: content-only prefill; close the (empty) reasoning block first when the
+        // template renders one around the reasoning placeholder
+        append(case3_closing_tokens, SERVER_PREFILL_STRUCTURAL);
         append(actual_content_tokens, SERVER_PREFILL_CONTENT);
+        if (!case3_closing_tokens.empty()) {
+            // the parser prepends the assistant opener itself, so the feed carries the body
+            // after it: the reasoning block's closing sequence, then the content
+            prefill_feed_body       = case3_closing_text + prefill_content;
+            prefill_feed_body_valid = true;
+        }
     }
 
     // append the raw tool-call tokens at the end of the assistant prefill; a case-1 prefill left
@@ -2162,6 +2211,8 @@ json oaicompat_chat_params_parse(
         llama_tokens prefill_tokens;
         std::vector<int8_t> prefill_sections;
         std::vector<std::string> prefill_token_pieces;
+        std::string prefill_feed_body;
+        bool prefill_feed_body_valid = false;
         if (!prefill_rendered.empty()) {
             // structured tool_calls: the template-rendered trailing turn (opener + reasoning +
             // content + calls), tokenized as one piece; sections stay unattributable, so the
@@ -2172,7 +2223,8 @@ json oaicompat_chat_params_parse(
                 vocab, opt.tmpls.get(), prefill_case, prefill_with_reasoning,
                 prefill_reasoning_text, prefill_content_text,
                 prefill_assistant_prefix, prefill_tool_calls_raw,
-                thinking_start, thinking_end, prefill_generation_prompt, prefill_sections);
+                thinking_start, thinking_end, prefill_generation_prompt, prefill_sections,
+                prefill_feed_body, prefill_feed_body_valid);
         }
         if (prefill_tokens.empty()) {
             SRV_ERR("Failed to build prefill tokens, case=%d; continuing without prefill\n", prefill_case);
@@ -2181,8 +2233,16 @@ json oaicompat_chat_params_parse(
             // diffs start after it (return_prefill emits it as a synthetic first delta instead)
             std::string prefill_feed;
             if (!prefill_rendered.empty()) {
-                // structured tool_calls: the template-rendered trailing turn, opener included
+                // structured tool_calls: the template-rendered trailing turn, opener included;
+                // the parser prepends the assistant opener itself, so feed the body after it
                 prefill_feed = prefill_rendered;
+                if (prefill_generation_prompt.size() <= prefill_feed.size()
+                    && prefill_feed.compare(0, prefill_generation_prompt.size(), prefill_generation_prompt) == 0) {
+                    prefill_feed = prefill_feed.substr(prefill_generation_prompt.size());
+                }
+            } else if (prefill_feed_body_valid) {
+                // cases 0 and 3: the body after the assistant opener, built alongside the tokens
+                prefill_feed = prefill_feed_body;
             } else {
                 // the feed mirrors what the model sees: the assistant opener (generation prompt)
                 // followed by the prefill pieces, so the parser grammar sees the exact turn
@@ -2215,7 +2275,7 @@ json oaicompat_chat_params_parse(
                 }
             }
             if (!prefill_feed.empty()) {
-                out_session.feed(common_chat_input(prefill_feed));
+                out_session.feed(common_chat_input_tokenize(vocab, prefill_feed));
             }
 
             llama_params["__prefill_case"] = prefill_case;

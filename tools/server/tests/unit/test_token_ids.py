@@ -6,6 +6,7 @@
 #
 # The template is a minimal chatml variant that renders reasoning_content inside thinking
 # tags, so reasoning prefills go through the reconstructed prefill path (per-token echo).
+import json
 import pytest
 from utils import *
 
@@ -139,3 +140,31 @@ def test_return_prefill_streaming_per_token_echo():
     # so compare with that tolerance
     assert text["reasoning_content"].strip() == msg_true["reasoning_content"].strip()
     assert text["content"].strip() == msg_true["content"].strip()
+
+
+def test_qwen_thinking_content_and_tool_prefill():
+    global server
+    server.chat_template_file = "../../../models/templates/Qwen3.5-4B.jinja"
+    server.n_ctx = 4096
+    server.start()
+
+    body = _non_streaming([SYSTEM, USER, {"role": "assistant", "content": PREFILL_CONTENT}], return_prefill=True, max_tokens=1)
+    msg = body["choices"][0]["message"]
+    assert msg["content"].startswith(PREFILL_CONTENT)
+    assert not msg.get("reasoning_content")
+
+    raw = "<tool_call>\n<function=read_file>\n<parameter=path>\n/tmp/sample.txt\n</parameter>\n</function>\n</tool_call>"
+    tools = [{"type": "function", "function": {"name": "read_file", "description": "Read a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+    res = server.make_request("POST", "/chat/completions", data={
+        "messages": [SYSTEM, {"role": "user", "content": "Read /tmp/sample.txt."}, {"role": "assistant", "tool_calls_raw": raw}],
+        "tools": tools,
+        "max_tokens": 1,
+        "stream": False,
+        "return_prefill": True,
+    })
+    assert res.status_code == 200
+    msg = res.body["choices"][0]["message"]
+    assert not msg.get("reasoning_content")
+    calls = msg.get("tool_calls") or []
+    assert calls and calls[0]["function"]["name"] == "read_file"
+    assert json.loads(calls[0]["function"]["arguments"])["path"] == "/tmp/sample.txt"

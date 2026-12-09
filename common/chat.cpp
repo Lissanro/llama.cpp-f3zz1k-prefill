@@ -2160,7 +2160,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     common_chat_input effective_input = input;
     effective_input.prepend(params.generation_prompt);
 
-    //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.text.c_str());
+    LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.text.c_str());
+    LOG_DBG("PEG parser generation_prompt: %s\n", params.generation_prompt.text.c_str());
 
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
