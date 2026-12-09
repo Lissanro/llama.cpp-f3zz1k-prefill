@@ -29,6 +29,10 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
     const std::string MSG_END     = "<|close|>message<|sep|>";
     const std::string EOM_TOKEN   = "<|end_of_msg|>";
 
+    data.tool_section_start = TOOLS_START;
+    data.tool_section_end   = TOOLS_END;
+    data.tool_close         = CALL_END;
+
     // only the markers are special tokens. tag names ("think", "response", ...) are
     // normal tokens and must not be preserved, or prose with those words is broken
     data.preserved_tokens = {
@@ -141,8 +145,8 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
         // message closer is part of the trigger rule, or else the lazy grammar
         // rejects it once tool calls have started
         auto tools_section =
-            p.trigger_rule("kimi-k3-tool-call", p.literal(TOOLS_START) + p.one_or_more(tool_choices) +
-                                                    p.literal(TOOLS_END) + p.optional(p.literal(MSG_END)) +
+            p.trigger_rule("kimi-k3-tool-call", p.tool_section_start(p.literal(TOOLS_START)) + p.one_or_more(tool_choices) +
+                                                    p.tool_section_end(p.literal(TOOLS_END)) + p.optional(p.literal(MSG_END)) +
                                                     p.optional(p.literal(EOM_TOKEN)));
 
         auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tools_section :

@@ -540,6 +540,7 @@ task_params eval_llama_cmpl_schema(
     params.return_prefill               = json_value(data, "__return_prefill", false);
     params.prefill_has_tool_calls       = json_value(data, "__prefill_has_tool_calls", false);
     params.prefill_tool_calls_partial   = json_value(data, "__prefill_tool_calls_partial", false);
+    params.prefill_tool_calls_complete_count = json_value(data, "__prefill_tool_calls_complete_count", 0);
     params.prefill_tool_calls_raw       = json_value(data, "__prefill_tool_calls_raw", std::string());
     params.prefill_assistant_prefix     = json_value(data, "__prefill_assistant_prefix", std::string());
     if (data.contains("__prefill_tokens")) {

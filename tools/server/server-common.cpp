@@ -2101,6 +2101,7 @@ json oaicompat_chat_params_parse(
     // the prefill, and pass the prefill state to the task (prefill tokens are reconstructed from
     // template fragments at the task level, see build_prefill_tokens)
     bool prefill_tool_calls_partial = false;
+    size_t prefill_tool_calls_complete_count = 0;
     std::string prefill_assistant_prefix;
     if (prefill_case != 0 || prefill_has_tool_calls) {
         const std::string & thinking_start = out_session.thinking_start_tag();
@@ -2189,6 +2190,21 @@ json oaicompat_chat_params_parse(
             prefill_tool_calls_partial = !ends_at_call_boundary;
             if (prefill_tool_calls_partial) {
                 SRV_INF("%s", "Detected partial tool_calls_raw prefill; tool-call grammar will be skipped");
+            }
+            const auto count_marker = [&raw](const std::string & marker) {
+                size_t count = 0;
+                if (!marker.empty()) {
+                    size_t pos = 0;
+                    while ((pos = raw.find(marker, pos)) != std::string::npos) {
+                        ++count;
+                        pos += marker.size();
+                    }
+                }
+                return count;
+            };
+            prefill_tool_calls_complete_count = count_marker(chat_params.tool_per_call_end);
+            if (prefill_tool_calls_complete_count == 0) {
+                prefill_tool_calls_complete_count = count_marker(chat_params.tool_close);
             }
         }
 
@@ -2285,6 +2301,8 @@ json oaicompat_chat_params_parse(
             llama_params["__prefill_has_tool_calls"] = prefill_has_tool_calls;
             llama_params["__prefill_tool_calls_raw"] = prefill_tool_calls_raw;
             llama_params["__prefill_tool_calls_partial"] = prefill_tool_calls_partial;
+            llama_params["__prefill_tool_calls_complete_count"] = prefill_tool_calls_is_structured
+                ? prefill_last_message.tool_calls.size() : prefill_tool_calls_complete_count;
             llama_params["__prefill_assistant_prefix"] = prefill_assistant_prefix;
             llama_params["__prefill_tokens"] = json::array();
             for (const auto tok : prefill_tokens) {

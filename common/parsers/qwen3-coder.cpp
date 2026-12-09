@@ -20,6 +20,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
     auto is_qwen3_coder  = !supports_reasoning;
 
+    data.tool_per_call_start = "<tool_call>\n";
+    data.tool_per_call_end   = "</tool_call>";
+
     if (supports_reasoning) {
         data.thinking_start_tag = "<think>";
         // Support both </think> and <tool_call> as reasoning end sequences.
@@ -163,10 +166,12 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                 }
             });
 
-            auto tool_call_body = tool_choice + p.token("</tool_call>") + p.space();
-            p.rule("tool-call", p.token("<tool_call>") + p.literal("\n") + tool_call_body);
+            auto tool_call_start = p.tool_per_call_start(p.token("<tool_call>") + p.literal("\n"));
+            auto tool_call_end   = p.tool_per_call_end(p.token("</tool_call>"));
+            auto tool_call_body  = tool_choice + tool_call_end + p.space();
+            p.rule("tool-call", tool_call_start + tool_call_body);
 
-            tool_calls |= p.trigger_rule("tool-calls", p.token("<tool_call>"), p.literal("\n") + tool_call_body + more);
+            tool_calls |= p.trigger_rule("tool-calls", tool_call_start, tool_call_body + more);
 
             // The templates separate content from the tool calls with one or two newlines,
             // stop the content before them

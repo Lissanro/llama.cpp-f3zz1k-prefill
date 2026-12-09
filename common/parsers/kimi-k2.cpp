@@ -34,6 +34,10 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
     const std::string THINK_END   = "</think>";
     const std::string GEN_PROMPT  = "<|im_assistant|>assistant<|im_middle|>";
 
+    data.tool_section_start = SECTION_BEGIN;
+    data.tool_section_end   = SECTION_END;
+    data.tool_close         = CALL_END;
+
     data.thinking_start_tag = THINK_START;
     data.thinking_end_tags  = {THINK_END};
 
@@ -101,9 +105,9 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
         // Use trigger_rule so grammar generator knows where to start generating rules
         auto tool_calls = p.rule("tool-calls",
-            p.optional(p.literal(SECTION_BEGIN)) +
-            p.trigger_rule("tool-call", p.repeat(CALL_BEGIN + tool_choice, min_calls, max_calls) +
-                p.optional(p.literal(SECTION_END)))
+            p.optional(p.tool_section_start(p.literal(SECTION_BEGIN))) +
+            p.trigger_rule("tool-call", p.repeat(p.tool_per_call_start(p.literal(CALL_BEGIN)) + tool_choice, min_calls, max_calls) +
+                p.optional(p.tool_section_end(p.literal(SECTION_END))))
         );
 
         auto content_before_tools = p.content(p.until_one_of({ SECTION_BEGIN, CALL_BEGIN }));

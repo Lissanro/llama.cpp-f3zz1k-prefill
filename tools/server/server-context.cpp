@@ -2489,6 +2489,7 @@ private:
         res->prefill_tool_calls_partial    = slot.task->params.prefill_tool_calls_partial;
         res->prefill_tool_calls_raw        = slot.task->params.prefill_tool_calls_raw;
         res->prefill_tool_calls_structured = slot.task->params.prefill_tool_calls_structured;
+        res->prefill_tool_calls_complete_count = slot.task->params.prefill_tool_calls_complete_count;
         res->prefill_tokens                = slot.task->params.prefill_tokens;
 
         // keep copy of last generated text for debugging purposes
