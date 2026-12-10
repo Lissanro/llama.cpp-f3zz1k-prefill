@@ -1720,6 +1720,37 @@
         return n_keep_disk;
     }
 
+    enum class trailing_wait_result { published, retry, abandoned };
+
+    // Wait for a trailing unit while its exact state is still resident. The caller retries a failed
+    // capture/publication; success allows the request or prefill to advance.
+    trailing_wait_result auto_trailing_job_wait(server_slot & slot, std::shared_ptr<aw_job> & job, const std::string & target) {
+        if (!job) {
+            return trailing_wait_result::retry;
+        }
+        aw_def_force_slot(slot.id, "trailing save");
+        std::unique_lock<std::mutex> lk(aw.mtx);
+        bool stall_warned = false;
+        while (!job->done) {
+            aw.cv.wait_for(lk, std::chrono::milliseconds(500));
+            if (aw_past_deadline()) {
+                break;
+            }
+            if (aw_stalled_locked() && !stall_warned) {
+                stall_warned = true;
+                SLT_WRN(slot, "trailing save: writer has stalled; waiting for target to publish: %s\n", target.c_str());
+            }
+        }
+        if (job->done && job->published) {
+            return trailing_wait_result::published;
+        }
+        if (aw_past_deadline()) {
+            SLT_WRN(slot, "trailing save: shutdown deadline abandoned target without publication: %s\n", target.c_str());
+            return trailing_wait_result::abandoned;
+        }
+        return trailing_wait_result::retry;
+    }
+
     // AUTO-SAVE: persist a slot's KV before it is discarded, keyed by its token-prefix block hash.
     // Text-only prompts publish v1 .meta sidecars byte-identical to the pre-media format; media
     // prompts publish v2 sidecars carrying per-chunk identity records (the KV state file already
@@ -1921,29 +1952,13 @@
                                   ckpt_hash, bhs, /*kb=*/kb, cur_fp,
                                   /*media=*/media, /*parent_id=*/0, /*msg_count_override=*/(int32_t) point.msg_count,
                                   &job);
-            if (job) {
-                aw_def_force_slot(slot.id, "trailing reconstruction");
-                std::unique_lock<std::mutex> lk(aw.mtx);
-                bool stall_warned = false;
-                while (!job->done) {
-                    aw.cv.wait_for(lk, std::chrono::milliseconds(500));
-                    if (aw_past_deadline()) {
-                        break;
-                    }
-                    if (aw_stalled_locked() && !stall_warned) {
-                        stall_warned = true;
-                        SLT_WRN(slot, "trailing reconstruction: writer has stalled; prefill remains at pos %d until target publishes: %s\n",
-                                pos, target.c_str());
-                    }
-                }
-                if (job->done && job->published) {
-                    SLT_INF(slot, "trailing reconstruction: published pos %d, target=%s\n", pos, target.c_str());
-                    return;
-                }
-                if (!job->done && aw_past_deadline()) {
-                    SLT_WRN(slot, "trailing reconstruction: shutdown deadline abandoned target without publication: %s\n", target.c_str());
-                    return;
-                }
+            const auto wait = auto_trailing_job_wait(slot, job, target);
+            if (wait == trailing_wait_result::published) {
+                SLT_INF(slot, "trailing reconstruction: published pos %d, target=%s\n", pos, target.c_str());
+                return;
+            }
+            if (wait == trailing_wait_result::abandoned) {
+                return;
             }
             // The prefill is still clamped at this exact state, so a failed capture or publication
             // can be retried without losing the trailing point. Advancing would lose that ability.
@@ -4277,7 +4292,10 @@
     }
 
     // Returns true only when an idle flush was deferred (staging full, writer busy): see auto_idle_flush.
-    bool auto_save_slot_if_useful(server_slot & slot, auto_save_site site) {
+    bool auto_save_slot_if_useful(server_slot & slot, auto_save_site site, std::shared_ptr<aw_job> * job_out = nullptr) {
+        if (job_out) {
+            job_out->reset();
+        }
         if (!auto_cache_enabled()) {
             return false; // off by default
         }
@@ -4592,7 +4610,28 @@
                               /*lo=*/ have_parent ? (int32_t) parent_hi : 0,
                               /*hi=*/ (int32_t) toks.size(),
                               /*hash=*/ unit_id, bhs, /*kb=*/ bhs.size() - 1, cur_fp,
-                              /*media=*/ media, /*parent_id=*/ have_parent ? parent_id : 0);
+                              /*media=*/ media, /*parent_id=*/ have_parent ? parent_id : 0,
+                              /*msg_count_override=*/ -1, job_out);
+    }
+
+    // A trailing generated tip is published before the server loop can take another request and
+    // overwrite this slot. Non-trailing response saves keep their asynchronous behavior.
+    void auto_save_trailing_response(server_slot & slot) {
+        for (;;) {
+            slot.auto_save_retry_pending = false;
+            std::shared_ptr<aw_job> job;
+            auto_save_slot_if_useful(slot, AUTO_SAVE_SITE_PERIODIC_FLUSH, &job);
+            if (!job && !slot.auto_save_retry_pending) {
+                return; // below the save floor, excluded, or already covered
+            }
+            const std::string target = job ? job->fname : "(capture failed before admitting a job)";
+            const auto wait = auto_trailing_job_wait(slot, job, target);
+            if (wait != trailing_wait_result::retry) {
+                return;
+            }
+            SLT_WRN(slot, "retrying trailing response save in 5 s, target=%s\n", target.c_str());
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+        }
     }
 
     // AFTER-RESPONSE node (--slot-save-node-response, --slot-save-node-tool; both default off). Called

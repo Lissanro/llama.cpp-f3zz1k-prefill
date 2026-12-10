@@ -1606,8 +1606,8 @@ private:
                 // not persisted until the next request (or shutdown), so a crash in between loses the
                 // entire response. The callee's "already exists" check makes a redundant call (unchanged
                 // content) a cheap no-op, and last_disk_save_time bounds the write rate. 0 = flush on
-                // every completion. Trailing always flushes every completion: its compaction runs only
-                // after the new tip publishes, so disabling this save would leave the trail unchanged.
+                // every completion. Trailing always flushes every completion and waits for the tip to
+                // publish before another request can overwrite the slot; compaction follows publication.
                 if (auto_cache_enabled()) {
                     server_slot * s = get_slot_by_id(id_slot);
                     if (s) {
@@ -1619,7 +1619,11 @@ private:
                             due = s->last_disk_save_time < 0 || now - s->last_disk_save_time >= interval_us;
                         }
                         if (due) {
-                            auto_save_slot_if_useful(*s, AUTO_SAVE_SITE_PERIODIC_FLUSH);
+                            if (params_base.slot_save_trailing > 0) {
+                                auto_save_trailing_response(*s);
+                            } else {
+                                auto_save_slot_if_useful(*s, AUTO_SAVE_SITE_PERIODIC_FLUSH);
+                            }
                         }
                     }
                 }

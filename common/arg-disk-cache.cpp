@@ -215,8 +215,9 @@ void common_params_add_disk_cache_args(const std::function<void(common_arg)> & a
     add_opt(common_arg(
         {"--slot-save-trailing"}, "N",
         "trailing saves and compaction for the auto disk cache: publish a generated tip after every "
-        "response, then keep the N most recent trailing snapshots of a conversation chain (0 = disabled). "
-        "Capture/publication failures retry while the slot holds the state, even with timed idle saves "
+        "response and wait for publication before the next request, then keep the N most recent trailing "
+        "snapshots of a conversation chain (0 = disabled). Capture/publication failures retry while the "
+        "slot holds the state, even with timed idle saves "
         "disabled. N >= 1 removes smaller exact-prefix whole-root snapshots for ALL model types, keeping "
         "the new tip plus the next N-1 longest. N = 1 keeps only the tip (= the old --slot-save-compact); "
         "N >= 2 also keeps the 1-message-behind prompt node (see --slot-save-node-prompt). Image-boundary "
