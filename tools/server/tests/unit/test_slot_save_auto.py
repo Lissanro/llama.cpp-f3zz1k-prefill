@@ -2105,6 +2105,39 @@ def test_trailing_dead_leaf_after_fork():
     assert prompt_n3 <= 16
 
 
+def test_trailing_flushes_every_response_without_idle_or_shutdown():
+    """Trailing publishes each generated tip when the response completes. Compaction is a
+    post-publication policy, not a save trigger; disabling both timed flush paths must not leave
+    consecutive responses unsaved until shutdown."""
+    s = _make_trailing_server(4)
+    s.slot_save_idle_seconds = -1
+    s.slot_save_flush_interval_sec = -1
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    s.start()
+    try:
+        history = [{"role": "user", "content": "Message number 1."}]
+        for turn in (1, 2):
+            res = s.make_request("POST", "/chat/completions", data={
+                "temperature": 0, "max_tokens": 4, "messages": list(history),
+            })
+            assert res.status_code == 200
+            reply = res.body["choices"][0]["message"]["content"]
+            expected_tip = (2 * turn, 0)
+            deadline = time.time() + 10
+            while time.time() < deadline and expected_tip not in _trailing_disk_counts():
+                time.sleep(0.25)
+            assert expected_tip in _trailing_disk_counts(), \
+                f"turn {turn} did not publish its generated tip at response completion"
+            history.append({"role": "assistant", "content": reply})
+            if turn == 1:
+                history.append({"role": "user", "content": "Message number 2."})
+        # With the idle and legacy periodic flushes disabled, shutdown adds no new turn.
+        assert _trailing_disk_counts() == [(2, 0), (4, 0)]
+    finally:
+        s.stop()
+
+
 def test_trailing_compaction_n4():
     """--slot-save-trailing 4 keeps the tip plus trailing offsets {1, 2} and the largest filler at
     or below anchor 4 (oldest 2^(4-2)=4): the snapshots two and four messages back stay on disk,
