@@ -63,14 +63,15 @@
     // counter (llamacpp:auto_cache_save_failed_total). Generation is unaffected (invariant 4). Called from
     // the server thread and from the writer.
     std::atomic<int64_t> auto_save_fail_last_wrn_ms{-1};
-    void auto_save_note_failure(int slot_id, const char * reason, size_t n_tokens) {
+    void auto_save_note_failure(int slot_id, const char * reason, size_t n_tokens, const std::string & target = {}) {
         const uint64_t n_failed = ++aw_cnt.failed;
         const int64_t  now_ms   = ggml_time_ms();
         int64_t last = auto_save_fail_last_wrn_ms.load();
         if ((last < 0 || now_ms - last >= 60 * 1000) && auto_save_fail_last_wrn_ms.compare_exchange_strong(last, now_ms)) {
-            SRV_WRN("slot %d: auto-save: dropped a %zu-token save: %s (dropped so far = %" PRIu64 "; "
+            const std::string path = target.empty() ? "" : " (target=" + target + ")";
+            SRV_WRN("slot %d: auto-save: dropped a %zu-token save: %s%s (dropped so far = %" PRIu64 "; "
                     "this line is rate-limited to one per minute, see llamacpp:auto_cache_save_failed_total)\n",
-                    slot_id, n_tokens, reason, n_failed);
+                    slot_id, n_tokens, reason, path.c_str(), n_failed);
         }
     }
     void auto_save_note_failure(const server_slot & slot, const char * reason, size_t n_tokens) {
@@ -1896,17 +1897,18 @@
         if (bhs.empty()) {
             return;
         }
+        const std::string target = auto_state_filename(unit_id, pos);
         // deepest boundary of [0, pos): the last whole block for text, or a later chunk end for media
         const size_t kb = bhs.size() - 1;
         const uint64_t ckpt_hash = bhs[kb];
         {
             std::lock_guard<std::mutex> lk(auto_idx.mtx);
             if (auto_index_has_exact_locked(ckpt_hash, (uint32_t) pos, unit_id)) {
-                SLT_INF(slot, "trailing reconstruction: skip, an exact-prefix snapshot already covers pos %d\n", pos);
+                SLT_INF(slot, "trailing reconstruction: skip, an exact-prefix snapshot already covers pos %d, target=%s\n", pos, target.c_str());
                 return; // dedup: an exact-prefix snapshot already covers this boundary
             }
         }
-        SLT_INF(slot, "trailing reconstruction: save msg_count=%u pos=%d\n", point.msg_count, pos);
+        SLT_INF(slot, "trailing reconstruction: save msg_count=%u pos=%d target=%s\n", point.msg_count, pos, target.c_str());
         auto_publish_snapshot(slot, AUTO_SAVE_SITE_PROMPT_NODE, ctx_tgt, toks, /*lo=*/0, /*hi=*/pos,
                               ckpt_hash, bhs, /*kb=*/kb, cur_fp,
                               /*media=*/media, /*parent_id=*/0, /*msg_count_override=*/(int32_t) point.msg_count);
@@ -3475,7 +3477,7 @@
         }
         switch (kind) {
             case aw_drop::failed:
-                auto_save_note_failure(job.slot_id, reason, job.toks->size());
+                auto_save_note_failure(job.slot_id, reason, job.toks->size(), job.fname);
                 break;
             case aw_drop::orphan:
                 aw_cnt.orphan_dropped++;
@@ -4013,11 +4015,11 @@
             if (oversized) {
                 published = false;
                 aw_mark_failed(job.hash);
-                auto_save_note_failure(job.slot_id, "snapshot is larger than --slot-save-max-mb", job.toks->size());
+                auto_save_note_failure(job.slot_id, "snapshot is larger than --slot-save-max-mb", job.toks->size(), job.fname);
             } else if (chain_rejected) {
                 published = false;
                 aw_mark_failed(job.hash);
-                auto_save_note_failure(job.slot_id, "the store cap cannot hold this conversation's delta chain", job.toks->size());
+                auto_save_note_failure(job.slot_id, "the store cap cannot hold this conversation's delta chain", job.toks->size(), job.fname);
             }
         }
         aw_progress();

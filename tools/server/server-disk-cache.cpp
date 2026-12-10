@@ -531,6 +531,8 @@ void slot_save_enforce_limits(const std::string & dir,
     if (max_bytes > 0 && this_unit_bytes > (uintmax_t) max_bytes) {
         for (const auto & u : units) {
             if (u.state_path == just_written) {
+                SRV_INF("slot-save cache: oversized rejection %s (%llu bytes)\n",
+                        u.state_path.c_str(), (unsigned long long) u.bytes);
                 std::filesystem::remove(u.state_path, ec);
                 if (!u.sidecar_path.empty()) {
                     std::filesystem::remove(u.sidecar_path, ec);
@@ -575,7 +577,9 @@ void slot_save_enforce_limits(const std::string & dir,
     // leaf age 82.5 h, shielded by a tree_recency of 2.0 h that came from the boot-time warm read.
     // Recomputed from disk each pass => cross-process correct.
 
-    auto remove_unit_files = [&](const slot_save_unit & u) {
+    auto remove_unit_files = [&](const slot_save_unit & u, const char * reason) {
+        SRV_INF("slot-save cache: %s %s (%llu bytes)\n", reason,
+                u.state_path.c_str(), (unsigned long long) u.bytes);
         std::filesystem::remove(u.state_path, ec);
         if (!u.sidecar_path.empty()) {
             std::filesystem::remove(u.sidecar_path, ec);
@@ -626,7 +630,7 @@ void slot_save_enforce_limits(const std::string & dir,
             }
             const auto it = node_by_key.find(parent_key(units[i]));
             if (it == node_by_key.end() || !alive[it->second]) {
-                remove_unit_files(units[i]);
+                remove_unit_files(units[i], "orphaned delta eviction");
                 alive[i] = 0;
                 if (units[i].node_id != 0) {
                     const auto self = node_by_key.find(self_key(units[i]));
@@ -689,7 +693,7 @@ void slot_save_enforce_limits(const std::string & dir,
         if (i == units.size()) {
             return false;
         }
-        remove_unit_files(units[i]);
+        remove_unit_files(units[i], "LRU eviction");
         if (n_evicted) {
             (*n_evicted)++;
         }
@@ -720,7 +724,7 @@ void slot_save_enforce_limits(const std::string & dir,
             if (units[i].parent_id == 0 || units[i].pinned) {
                 return false;
             }
-            remove_unit_files(units[i]);
+            remove_unit_files(units[i], "delta-chain cap rejection");
             alive[i] = 0;
             total -= std::min(total, (uintmax_t) units[i].bytes);
             count = (count > 0) ? count - 1 : 0;

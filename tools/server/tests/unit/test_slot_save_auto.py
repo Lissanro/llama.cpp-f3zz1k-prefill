@@ -1982,6 +1982,45 @@ def _trailing_disk_counts():
     return sorted(out)
 
 
+def test_lru_eviction_logs_deleted_snapshot(tmp_path):
+    """The LRU limiter must name every snapshot it deletes and give the eviction reason."""
+    global server
+    server.slot_save_path = CACHE_DIR
+    server.slot_save_auto = True
+    server.slot_save_block = 16
+    server.slot_save_max_count = 1
+    server.slot_save_idle_seconds = -1
+    server.slot_save_flush_interval_sec = 0
+    server.log_path = str(tmp_path / "lru.log")
+    server.start()
+    try:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "The quick brown fox jumps over the lazy dog. " * 8,
+            "n_predict": 4, "temperature": 0, "id_slot": 0,
+        })
+        assert res.status_code == 200
+        metas = _wait_for_unit(10)
+        assert len(metas) == 1
+        first_meta = metas[0]
+        first_name = os.path.basename(first_meta[:-5])
+
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "A completely different conversation about a small blue bird. " * 8,
+            "n_predict": 4, "temperature": 0, "id_slot": 0,
+        })
+        assert res.status_code == 200
+        deadline = time.time() + 10
+        while time.time() < deadline and os.path.exists(first_meta):
+            time.sleep(0.25)
+        assert not os.path.exists(first_meta), "the one-item LRU cap did not evict the first tip"
+        assert _units_on_disk(), "the replacement tip was not published"
+    finally:
+        server.stop()
+    log = (tmp_path / "lru.log").read_text()
+    assert "LRU eviction" in log
+    assert first_name in log
+
+
 def _make_trailing_server(trailing: int) -> ServerProcess:
     """A text trailing-conversation server. node_prompt is off: with trailing set the behind-1 is
     just another trail item (the previous turn's full cache), so a separate prompt node would only
@@ -2284,6 +2323,7 @@ def test_trailing_reconstruction_warm_append(tmp_path):
     # and its save (or the exact-prefix dedup against turn 1's tip) is explicit
     assert ("trailing reconstruction: save msg_count=8" in log or
             "trailing reconstruction: skip, an exact-prefix snapshot already covers" in log)
+    assert any("trailing reconstruction:" in line and "target=" in line for line in log.splitlines())
 
 
 def test_trailing_reconstruction_media(tmp_path):
