@@ -207,8 +207,9 @@ the trailing assistant message:
 }
 ```
 
-The model will continue the raw tokens and close the call. The response will
-contain the completed structured `tool_calls` with a full `__raw` string.
+The model will continue the raw tokens and close the call. The response will contain the completed structured `tool_calls` with a full `__raw` string.
+
+Continuation is model and chat-template agnostic: the server uses parser raw-span tags and format metadata, not model-specific continuation logic. The manual examples below use one common tagged syntax for readability; when using another template, obtain its exact syntax from a control call's `__raw` instead of translating the example by hand.
 
 ### Continuing with structured `tool_calls`
 
@@ -244,14 +245,39 @@ For tool calls, each streaming delta may contain:
 - `delta.tool_calls[i].function.arguments` — incremental argument fragment.
 - `delta.tool_calls[i].__raw` — incremental raw token fragment.
 
-The client should concatenate `function.arguments` per index to get the final
-arguments, and concatenate `__raw` per index to get the final raw call.
+The client should concatenate `function.arguments` per index to get the final arguments, and concatenate `__raw` per index to get the final raw call. For a partial raw prefill, the stream first carries the incomplete call's existing prefix even when `return_prefill=false`; the generated deltas then complete it, so concatenated arguments form valid JSON. Earlier complete prefilled calls are emitted only with `return_prefill=true`.
+
+Selected chunks illustrate the three output categories and the partial-call prefix/suffix split (text is shortened here, while `index` and field shapes are literal):
+
+```json
+{"choices":[{"delta":{"reasoning_content":"I need to read the file."}}]}
+{"choices":[{"delta":{"content":"I will call read_file."}}]}
+{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write_file","arguments":"{\"path\":\"/tmp/sample.txt\",\"content\":\""},"__raw":"<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/sample.txt\n</parameter>\n<parameter=content>\n"}]}}]}
+{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"hello world\"}"},"__raw":"hello world\n</parameter>\n</function>\n</tool_call>"}]}}]}
+{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+```
+
+The third chunk restores the partial call's initial state; the fourth contains newly generated argument and raw suffixes. Reasoning, content, and tool calls can all carry a top-level `tokens` array on their chunks; structural decode steps can use an empty `delta` with token ids.
 
 ## Test commands
 
-The examples below assume a server running at `localhost:5021` with `--jinja`
-and a model that supports tool calls. Adjust the model, port, and tool
-definitions as needed.
+The examples below assume a server running at `localhost:5021` with `--jinja` and a model that supports tool calls. Adjust the model, port, and tool definitions as needed. A lightweight tool-capable model is sufficient; for example, launch a local GGUF with:
+
+```bash
+CUDA_VISIBLE_DEVICES="" ./build/bin/llama-server \
+  --model /path/to/tool-capable-model.gguf \
+  --ctx-size 32768 -b 4096 -ub 4096 --threads 16 \
+  --host 127.0.0.1 --port 5021 --jinja
+```
+
+Run the automated end-to-end suite against that already-running server:
+
+```bash
+cd tools/server/tests
+DEBUG_EXTERNAL=1 PYTEST_WORKERS=1 ./tests.sh unit/test_prefill_external.py
+```
+
+The suite covers reasoning/content cases, complete structured and raw calls, a partial `write_file` call, one complete call followed by a partial call, and streaming reconstruction. It uses real control calls to obtain raw syntax, never starts or stops the external server, and skips when `http://127.0.0.1:5021/health` is unavailable. Set `PREFILL_TEST_BASE_URL` to use another address. `DEBUG_EXTERNAL=1` prevents the repository's preset fixture from starting additional test servers.
 
 Create fixtures first:
 
@@ -430,9 +456,27 @@ curl -s http://localhost:5021/v1/chat/completions \
   }' | python3 -m json.tool
 ```
 
-Expect: `finish_reason: "tool_calls"`, one completed `read_file` call with
-`arguments: {"path":"/tmp/sample.txt"}`. The response includes the completed
-call even with `return_prefill: false`.
+Expect: `finish_reason: "tool_calls"`, one completed `read_file` call with `arguments: {"path":"/tmp/sample.txt"}`. The response includes the completed call even with `return_prefill: false`.
+
+### Partial `write_file` call, non-streaming and streaming
+
+This exercises interruption while a longer argument is still being written. The prefill ends immediately before `hello world`; it is not an aborted file-write operation.
+
+```bash
+curl -s http://localhost:5021/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {"role": "system", "content": "You are a helpful assistant with access to tools."},
+      {"role": "user", "content": "Write \'hello world\' to /tmp/sample.txt."},
+      {"role": "assistant", "tool_calls_raw": "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/sample.txt\n</parameter>\n<parameter=content>\n"}
+    ],
+    "tools": [{"type": "function", "function": {"name": "write_file", "description": "Write text to a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}],
+    "tool_choice": "auto", "max_tokens": 128, "stream": false, "return_prefill": false
+  }' | python3 -m json.tool
+```
+
+Expect one completed `write_file` call whose arguments contain `"path":"/tmp/sample.txt"` and `"content":"hello world"`, with `finish_reason: "tool_calls"`. Change `"stream": false` to `"stream": true` and save the output as SSE. Expect an initial tool-call delta carrying the partial arguments prefix and raw prefill, followed by deltas containing `hello world` and the closing raw tags. Concatenating `function.arguments` produces the complete JSON object; concatenating the saved prefill with subsequent `__raw` deltas produces the complete raw call.
 
 ### Multiple complete prefilled tool calls
 
@@ -454,10 +498,29 @@ Expect: `tool_calls` contains the two prefilled calls. With
 `return_prefill: false` both are stripped; the response contains only calls
 generated beyond them.
 
+### One complete call followed by a partial second call
+
+Neither call has executed. The first is already written, and generation of the second was interrupted before its argument value. Send both raw texts in one trailing assistant message:
+
+```bash
+curl -s http://localhost:5021/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {"role": "system", "content": "You are a helpful assistant with access to tools."},
+      {"role": "user", "content": "Read /tmp/sample.txt and /tmp/sample2.txt."},
+      {"role": "assistant", "tool_calls_raw": "<tool_call>\n<function=read_file>\n<parameter=path>\n/tmp/sample.txt\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=read_file>\n<parameter=path>\n"}
+    ],
+    "tools": [{"type": "function", "function": {"name": "read_file", "description": "Read a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}],
+    "tool_choice": "auto", "max_tokens": 128, "stream": false, "return_prefill": false
+  }' | python3 -m json.tool
+```
+
+Expect the second call to complete with `arguments: {"path":"/tmp/sample2.txt"}` and `finish_reason: "tool_calls"`. The first complete prefill is omitted when `return_prefill=false`; with `return_prefill=true` the response contains both calls. With `"stream": true`, no delta is emitted for the already-complete first call by default; the second call's initial argument/raw prefix arrives first, followed by its generated `/tmp/sample2.txt` value and closing tags. With `return_prefill=true`, both the first complete call and the second partial prefix are echoed.
+
 ### Multiple prefilled calls with one partial
 
-Use `tool_calls_raw` with two complete calls followed by an incomplete third
-call. The model should complete the third call.
+Use `tool_calls_raw` with two complete calls followed by an incomplete third call. The model should complete the third call.
 
 ```bash
 curl -s http://localhost:5021/v1/chat/completions \
@@ -569,6 +632,24 @@ curl -s http://localhost:5021/v1/chat/completions \
 ```
 
 Expect: the response contains the completed tool call.
+
+## Aborted tool execution is not generation continuation
+
+Prefill resumes token generation only. If a shell command or other tool operation was interrupted during execution, the model has already finished writing that call; do not use prefill to make it continue typing the same call. Mark the operation aborted in the tool runtime and return a tool response such as `{"status":"aborted","output":""}`, then let the assistant decide whether to issue a new call or take another approach. The tool runtime owns any retry, cleanup, or partial-output handling.
+
+For example, a completed call followed by an aborted tool result can continue with a fresh assistant response:
+
+```json
+{
+  "messages": [
+    {"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": "run_shell", "arguments": "{\"command\":\"build-and-deploy\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_abc123", "content": "Aborted: command execution was interrupted; no reliable output is available."},
+    {"role": "user", "content": "The shell command was aborted. Decide whether to retry or take another approach."}
+  ]
+}
+```
+
+This case differs from a raw call truncated while its JSON or tag arguments were still being generated: that earlier generation case uses `tool_calls_raw` prefill as shown above. A model may choose a new tool call after an aborted execution, but it should not be forced to continue raw text for a call whose execution already started.
 
 ## Limitations and notes
 
