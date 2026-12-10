@@ -8,6 +8,8 @@
     // --mmproj is set (0 on a text-only server); see mmproj_header_fingerprint.
     uint64_t fp_mmproj = 0;
 
+    struct aw_job;
+
     // ~server_context_impl(): the writer touches the index and the counters; whatever it still holds is abandoned
     void disk_cache_destruct() {
         aw_stop(ggml_time_ms());
@@ -1913,9 +1915,41 @@
             }
         }
         SLT_INF(slot, "trailing reconstruction: save msg_count=%u pos=%d target=%s\n", point.msg_count, pos, target.c_str());
-        auto_publish_snapshot(slot, AUTO_SAVE_SITE_PROMPT_NODE, ctx_tgt, toks, /*lo=*/0, /*hi=*/pos,
-                              ckpt_hash, bhs, /*kb=*/kb, cur_fp,
-                              /*media=*/media, /*parent_id=*/0, /*msg_count_override=*/(int32_t) point.msg_count);
+        for (;;) {
+            std::shared_ptr<aw_job> job;
+            auto_publish_snapshot(slot, AUTO_SAVE_SITE_PROMPT_NODE, ctx_tgt, toks, /*lo=*/0, /*hi=*/pos,
+                                  ckpt_hash, bhs, /*kb=*/kb, cur_fp,
+                                  /*media=*/media, /*parent_id=*/0, /*msg_count_override=*/(int32_t) point.msg_count,
+                                  &job);
+            if (job) {
+                aw_def_force_slot(slot.id, "trailing reconstruction");
+                std::unique_lock<std::mutex> lk(aw.mtx);
+                bool stall_warned = false;
+                while (!job->done) {
+                    aw.cv.wait_for(lk, std::chrono::milliseconds(500));
+                    if (aw_past_deadline()) {
+                        break;
+                    }
+                    if (aw_stalled_locked() && !stall_warned) {
+                        stall_warned = true;
+                        SLT_WRN(slot, "trailing reconstruction: writer has stalled; prefill remains at pos %d until target publishes: %s\n",
+                                pos, target.c_str());
+                    }
+                }
+                if (job->done && job->published) {
+                    SLT_INF(slot, "trailing reconstruction: published pos %d, target=%s\n", pos, target.c_str());
+                    return;
+                }
+                if (!job->done && aw_past_deadline()) {
+                    SLT_WRN(slot, "trailing reconstruction: shutdown deadline abandoned target without publication: %s\n", target.c_str());
+                    return;
+                }
+            }
+            // The prefill is still clamped at this exact state, so a failed capture or publication
+            // can be retried without losing the trailing point. Advancing would lose that ability.
+            SLT_WRN(slot, "retrying trailing reconstruction at the same resident pos %d in 5 s, target=%s\n", pos, target.c_str());
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+        }
     }
 
     // the CAPTURE half shared by every save site: the capacity pre-flight, the delta probe and both
@@ -1949,7 +1983,12 @@
                                // trailing reconstruction only: the snapshot's msg-meta count differs from the
                                // site's default (a behind-k prompt boundary, not the current request's count).
                                // -1 = derive msg_count from the site and the slot's task, as every other site does.
-                               int32_t msg_count_override = -1) {
+                               int32_t msg_count_override = -1,
+                               // trailing reconstruction waits for this exact job; other callers leave it null
+                               std::shared_ptr<aw_job> * job_out = nullptr) {
+        if (job_out) {
+            job_out->reset();
+        }
         aw_cnt.site_requested[site]++;
         bool     is_node   = lo > 0;      // lo > 0 <=> a delta parented at parent_hi == lo
         uint32_t parent_hi = (uint32_t) lo; // both cleared below if the U6 delta cell-count check fails
@@ -2209,6 +2248,9 @@
         // 2c) stage 2: when the memory class has positional cells, capture only the side-state now and leave
         //     the positional K/V in the cache, copied later (aw_def_*). Same bytes, same unit.
         if (aw_capture_deferred(slot, job, ctx, is_node ? lo_pos : -1, dft_p0, dft_p1, dft_trailer, site)) {
+            if (job_out) {
+                *job_out = job;
+            }
             return false;
         }
 
@@ -2232,10 +2274,16 @@
                 auto_save_note_failure(slot, "state write failed (disk full or IO error)", snap_toks.size());
                 return false;
             }
+            if (job_out) {
+                *job_out = job;
+            }
         } else {
             job->site = site;
             switch (aw_admit(job, n_total, site == AUTO_SAVE_SITE_IDLE ? aw_policy::defer : aw_policy::wait)) {
                 case aw_admit_res::queued:
+                    if (job_out) {
+                        *job_out = job;
+                    }
                     break;
                 case aw_admit_res::deferred:
                     aw_cnt.site_requested[site]--; // not an outcome: the idle flush asks again
@@ -2364,8 +2412,6 @@
     };
 
     enum class aw_mode : uint8_t { staged, streamed, sync, deferred };
-
-    struct aw_job;
 
     // the sink the engine copies the state into, one per stream being captured (or emitted, stage 2)
     struct aw_sink_ctx {

@@ -2273,6 +2273,56 @@ def test_trailing_reconstruction_cold_multimessage():
     assert _trailing_disk_counts() == [(4, 1), (6, 1), (7, 1), (8, 0)]
 
 
+def test_trailing_reconstruction_retries_failed_point(tmp_path, monkeypatch):
+    """A reconstruction point exists only while prefill is paused at that exact resident
+    position. Its publication must finish there and retry failures; advancing and later saving
+    only the generated tip cannot recreate the missed trailing boundary."""
+    monkeypatch.setenv("LLAMA_TEST_SLOT_SAVE_FAIL_META_AT", "1")
+    log_path = tmp_path / "point-retry.log"
+    s = ServerPreset.tinygemma3()
+    s.n_ctx = 2048
+    s.n_slots = 1
+    s.temperature = 0.0
+    s.slot_save_path = CACHE_DIR
+    s.slot_save_auto = True
+    s.slot_save_trailing = 4
+    s.slot_save_min_tokens = 0
+    s.slot_save_block = 16
+    s.slot_save_node_prompt = "off"
+    s.slot_save_idle_seconds = -1
+    s.slot_save_flush_interval_sec = -1
+    s.server_metrics = True
+    s.jinja = True
+    s.log_path = str(log_path)
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    os.makedirs(CACHE_DIR)
+    s.start()
+    history = []
+    for i in range(1, 4):
+        history.append({"role": "user", "content": f"Message number {i}."})
+        history.append({"role": "assistant", "content": f"Reply number {i}."})
+    history.append({"role": "user", "content": "Message number 4."})
+    res = s.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": history,
+    })
+    assert res.status_code == 200
+    failed = 0.0
+    deadline = time.time() + 5
+    while time.time() < deadline and failed < 1:
+        metrics = s.make_request("GET", "/metrics").body
+        for line in metrics.splitlines():
+            if line.startswith("llamacpp:auto_cache_save_failed_total "):
+                failed = float(line.split()[1])
+        if failed < 1:
+            time.sleep(0.05)
+    assert failed >= 1, "the injected first publication failure did not occur"
+    s.stop()
+    counts = _trailing_disk_counts()
+    assert (4, 1) in counts and (6, 1) in counts and (8, 0) in counts
+    log = log_path.read_text()
+    assert "retrying trailing reconstruction" in log
+
+
 def test_trailing_reconstruction_warm_append(tmp_path):
     """A warm request (in-memory reuse) still arms the trailing reconstruction over the whole
     prompt: points in the already-prefilled sector stay behind the reuse (resident, cannot be
