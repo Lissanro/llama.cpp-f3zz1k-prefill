@@ -792,8 +792,11 @@
     // there hides it and forces a whole (v1) snapshot instead of a small delta. Ordering is unchanged
     // (deepest boundary first, longest first within a boundary), so the caller's first strict-prefix
     // match is still the deepest parent.
+    // include_not_prefix is for the restore path's byte-level diagnostics; save parent-find keeps
+    // the filtered list because it has no use for candidates that cannot be a strict parent.
     std::vector<auto_cache_entry> auto_index_lookup(const server_tokens & req,
-                                                    size_t max_attempts = AUTO_MAX_RESTORE_ATTEMPTS) {
+                                                    size_t max_attempts = AUTO_MAX_RESTORE_ATTEMPTS,
+                                                    bool include_not_prefix = false) {
         std::vector<auto_cache_entry> out;
         if (!auto_cache_enabled()) {
             return out; // off by default
@@ -839,7 +842,7 @@
                     if (!model_fp::fits_ctx(c.n_tokens, cur_fp)) {
                         continue; // a larger rung's unit longer than this whole context: capacity
                     }
-                    if (restore_needs_whole_prefix(c.n_tokens) && c.n_tokens > req.size()) {
+                    if (restore_needs_whole_prefix(c.n_tokens) && c.n_tokens > req.size() && !include_not_prefix) {
                         // A snapshot longer than the request is never a whole prefix of it, and every
                         // class in restore_is_whole_prefix_only() (FULL, RS and SWA alike) can restore
                         // only a whole prefix. For SWA specifically, its persisted window is anchored at
@@ -856,7 +859,7 @@
                         continue;
                     }
                     if (restore_needs_whole_prefix(c.n_tokens) && c.deepest != 0 && c.deepest != bhs[k] &&
-                        !seen.count(c.state_path)) {
+                        !include_not_prefix && !seen.count(c.state_path)) {
                         // Met at a boundary below its own deepest one: the request leaves this unit before
                         // its last whole block, so it is not a whole prefix and these classes cannot rewind
                         // into it. Skip it here, before it takes one of the max_attempts places: in a
@@ -871,7 +874,7 @@
                     }
                     if (restore_needs_whole_prefix(c.n_tokens) && c.id != 0 && c.n_tokens > 0 &&
                         c.n_tokens <= req_chain.size() && req_chain[c.n_tokens - 1] != c.id &&
-                        !seen.count(c.state_path)) {
+                        !include_not_prefix && !seen.count(c.state_path)) {
                         // Met at its deepest boundary, but the request leaves it inside its trailing
                         // partial block, which no boundary key covers: a previous turn whose response
                         // ended before the next block boundary and which the client re-rendered
@@ -1490,10 +1493,13 @@
         // template divergence directly visible instead of a silent cold prefill.
         {
             const size_t dn = disk_toks.size(), rn = req_cells.size();
-            const char * rel = v == dn ? "== disk, whole prefix" : "< disk, divergent inside";
+            const char * rel = v == dn ? "== disk, whole prefix" :
+                               v == rn && rn < dn ? "request ends inside snapshot" : "< disk, divergent inside";
             std::string div;
             if (v < lim) {
                 div = " (at v: disk tok=" + std::to_string(disk_toks[v]) + " req tok=" + std::to_string(req_cells[v]) + ")";
+            } else if (v == rn && v < dn) {
+                div = " (request ends; next disk tok=" + std::to_string(disk_toks[v]) + ")";
             }
             SLT_INF(slot, "auto-restore: cand %s: disk %zu tokens, common prefix v=%zu (%s), req %zu tokens (last2=%d,%d), disk last2=(%d,%d)%s\n",
                     std::filesystem::path(cand.state_path).filename().string().c_str(),
@@ -5214,10 +5220,25 @@
             // in-memory context checkpoint at or below the divergence, not the raw LCP
             const int32_t n_usable = auto_usable_warm_reuse(slot, n_past, (int32_t) input_tokens.size());
             if (n_usable < n_past) {
-                SLT_DBG(slot, "auto-restore: the slot matches %d tokens but can keep only %d of them\n",
-                        (int) n_past, n_usable);
+                const auto & resident = slot.prompt.tokens.get_cell_tokens();
+                const auto & requested = input_tokens.get_cell_tokens();
+                std::string div;
+                if (n_past < (int32_t) resident.size() && n_past < (int32_t) requested.size()) {
+                    div = ", divergence at " + std::to_string(n_past) + ": resident tok=" +
+                          std::to_string(resident[n_past]) + " req tok=" + std::to_string(requested[n_past]);
+                } else if (n_past == (int32_t) requested.size() && n_past < (int32_t) resident.size()) {
+                    div = ", request ends inside the resident state; next resident tok=" +
+                          std::to_string(resident[n_past]);
+                } else if (n_past == (int32_t) resident.size() && n_past < (int32_t) requested.size()) {
+                    div = ", resident state ends inside the request; next req tok=" +
+                          std::to_string(requested[n_past]);
+                }
+                SLT_INF(slot, "auto-restore: resident LCP = %d tokens, usable reuse = %d (resident %zu, request %zu%s); "
+                              "this memory class cannot rewind the divergent state (seq_rm_type = %d, n_swa = %d)\n",
+                        n_past, n_usable, resident.size(), requested.size(), div.c_str(),
+                        (int) ctx_tgt_seq_rm_type, n_swa_mem);
             }
-            const auto cands = auto_index_lookup(input_tokens, SIZE_MAX);
+            const auto cands = auto_index_lookup(input_tokens, SIZE_MAX, /*include_not_prefix=*/true);
             size_t cand_idx = 0;
             for (; cand_idx < cands.size(); ++cand_idx) {
                 // auto_restore_into_slot may CLEAR the slot
@@ -5288,8 +5309,8 @@
                     // of the prompt. Only a request with NO in-memory reuse at all is a true miss
                     // (cold prefill from zero).
                     if (n_past > 0) {
-                        SLT_INF(slot, "auto-restore: in-memory reuse = %d tokens, disk restore skipped: %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence would extend them\n",
-                                n_past, auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem);
+                        SLT_INF(slot, "auto-restore: resident LCP = %d tokens (usable = %d), disk restore skipped: %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence would extend them\n",
+                                n_past, n_usable, auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem);
                     } else {
                         SLT_WRN(slot, "auto-restore: miss, %zu snapshot(s) share this prefix but the request diverges inside them and this memory class cannot rewind (seq_rm_type = %d, n_swa = %d); a node at or before the divergence is needed\n",
                                 auto_not_prefix_skips, (int) ctx_tgt_seq_rm_type, n_swa_mem);

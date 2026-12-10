@@ -2138,6 +2138,47 @@ def test_trailing_flushes_every_response_without_idle_or_shutdown():
         s.stop()
 
 
+def test_manual_restore_shorter_request_diagnostics(tmp_path):
+    """A manually restored generated tip is longer than a resend of its original prompt.
+    The restore log must show why that resident state cannot rewind and byte-examine the longer
+    snapshot instead of dropping it from the candidate list before explaining the cutoff."""
+    messages = [{"role": "user", "content": "Message number 1. The quick brown fox jumps over the lazy dog."}]
+    s1 = _make_trailing_server(0)
+    s1.slot_save_idle_seconds = -1
+    s1.slot_save_flush_interval_sec = -1
+    s1.start()
+    res = s1.make_request("POST", "/chat/completions", data={
+        "temperature": 0, "max_tokens": 4, "messages": messages,
+    })
+    assert res.status_code == 200
+    s1.stop()
+    metas = _units_on_disk()
+    assert len(metas) == 1
+    filename = os.path.basename(metas[0])[:-5]  # strip .meta
+
+    log_path = tmp_path / "restore.log"
+    s2 = _make_trailing_server(0)
+    s2.server_slots = True
+    s2.slot_save_idle_seconds = -1
+    s2.slot_save_flush_interval_sec = -1
+    s2.log_path = str(log_path)
+    s2.start()
+    try:
+        res = s2.make_request("POST", "/slots/0?action=restore", data={"filename": filename})
+        assert res.status_code == 200 and res.body["n_restored"] > 0
+        res = s2.make_request("POST", "/chat/completions", data={
+            "temperature": 0, "max_tokens": 1, "messages": messages,
+        })
+        assert res.status_code == 200
+    finally:
+        s2.stop()
+    log = log_path.read_text()
+    assert "resident LCP =" in log and "usable reuse = 0" in log
+    assert "request ends inside the resident state" in log
+    assert "request ends inside snapshot" in log
+    assert "request ends; next disk tok=" in log
+
+
 def test_trailing_compaction_n4():
     """--slot-save-trailing 4 keeps the tip plus trailing offsets {1, 2} and the largest filler at
     or below anchor 4 (oldest 2^(4-2)=4): the snapshots two and four messages back stay on disk,
