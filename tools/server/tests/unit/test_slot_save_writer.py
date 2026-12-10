@@ -365,6 +365,7 @@ def test_staging_full_idle_flush_defers_then_streams(tmp_path, monkeypatch):
 
     monkeypatch.setenv("LLAMA_TEST_SLOT_SAVE_WRITER_DELAY_MS", "4000")
     s = _server(model, str(tmp_path / "s.log"), n_slots=2, staging_mb=1)
+    s.slot_save_flush_interval_sec = -1  # isolate the idle flush from the on-completion flush
     s.start()
     _complete(s, P, slot=0)              # small: staged, then the writer sleeps in its delay
     assert _wait(lambda: _metric(s, "auto_cache_save_queued_total") >= 1, IDLE + 10)
@@ -401,6 +402,7 @@ def test_reclaim_waits_for_a_busy_writer(tmp_path, monkeypatch):
     big = _toks(900, 3)
     monkeypatch.setenv("LLAMA_TEST_SLOT_SAVE_WRITER_DELAY_MS", "3000")
     s = _server(model, str(tmp_path / "s.log"), n_slots=1, staging_mb=1, idle=-1)
+    s.slot_save_flush_interval_sec = -1  # isolate reclaim saves from the on-completion flush
     s.start()
     _complete(s, P)
     _complete(s, big)            # reclaim save of P: small, staged; the writer sleeps in its delay
