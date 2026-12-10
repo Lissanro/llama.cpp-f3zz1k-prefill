@@ -182,6 +182,26 @@ def clean_cache_dir(monkeypatch):
     shutil.rmtree(CACHE_DIR, ignore_errors=True)
 
 
+def test_trailing_retries_failed_response_save(tmp_path, monkeypatch):
+    """A trailing response tip whose first publication fails is retried while the slot still
+    holds it, even with timed idle saves disabled. A failed requested save is not a flushed turn."""
+    monkeypatch.setenv("LLAMA_TEST_SLOT_SAVE_FAIL_META_AT", "1")
+    log = str(tmp_path / "retry.log")
+    s = _server(_model("llama-dense"), log, idle=-1)
+    s.slot_save_incremental = False
+    s.slot_save_defer = False
+    s.slot_save_trailing = 4
+    s.slot_save_flush_interval_sec = -1
+    s.start()
+    try:
+        _complete(s, P, n_predict=2)
+        metas = _wait(_metas, 5)
+        assert metas, "the failed trailing response save was not retried while the slot was resident"
+        assert _metric(s, "auto_cache_save_failed_total") >= 1
+    finally:
+        s.stop()
+
+
 @pytest.mark.parametrize("model_name", ["llama-dense", "qwen35-dense"])
 def test_pending_unit_is_invisible_until_published(model_name, tmp_path, monkeypatch):
     """A unit the writer still holds is not visible to a peer: a peer's request cold-prefills (no error),

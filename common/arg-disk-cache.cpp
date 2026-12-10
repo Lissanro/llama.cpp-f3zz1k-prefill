@@ -214,12 +214,13 @@ void common_params_add_disk_cache_args(const std::function<void(common_arg)> & a
     ).set_env("LLAMA_ARG_SLOT_SAVE_COMPACT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--slot-save-trailing"}, "N",
-        "trailing compaction for the auto disk cache: keep the N most recent trailing snapshots of a "
-        "conversation chain (0 = disabled, no compaction). N >= 1 removes smaller exact-prefix "
-        "whole-root snapshots for ALL model types, keeping the N most recent trailing items (the new "
-        "tip plus the next N-1 longest). N = 1 keeps only the tip (= the old --slot-save-compact); "
-        "N >= 2 also keeps the 1-message-behind prompt node (see --slot-save-node-prompt). "
-        "Image-boundary checkpoints are removed only with their main counterpart (default: 0)",
+        "trailing saves and compaction for the auto disk cache: publish a generated tip after every "
+        "response, then keep the N most recent trailing snapshots of a conversation chain (0 = disabled). "
+        "Capture/publication failures retry while the slot holds the state, even with timed idle saves "
+        "disabled. N >= 1 removes smaller exact-prefix whole-root snapshots for ALL model types, keeping "
+        "the new tip plus the next N-1 longest. N = 1 keeps only the tip (= the old --slot-save-compact); "
+        "N >= 2 also keeps the 1-message-behind prompt node (see --slot-save-node-prompt). Image-boundary "
+        "checkpoints are removed only with their main counterpart (default: 0)",
         [](common_params & params, int value) {
             params.slot_save_trailing = value;
             params.slot_save_trailing_set = true;
@@ -348,11 +349,10 @@ void common_params_validate_disk_cache(const common_params & params) {
     if (params.slot_save_trailing > 0 && params.slot_save_incremental) {
         throw std::invalid_argument("--slot-save-trailing is not compatible with --slot-save-incremental");
     }
-    // the trailing compaction flushes every turn (on the shutdown/idle/reclaim save sites), so the
-    // periodic on-completion flush is redundant with it: trailing governs and the periodic flush is
-    // disabled in behaviour. Explicitly setting both is an error.
+    // trailing always requests an on-completion tip save, so a separate completion interval is redundant.
+    // Explicitly setting both is an error; -1 remains accepted to disable the legacy periodic flush.
     if (params.slot_save_trailing >= 1 && params.slot_save_flush_interval_sec_set && params.slot_save_flush_interval_sec >= 0) {
-        throw std::invalid_argument("--slot-save-flush-interval is not compatible with --slot-save-trailing (the trailing compaction already flushes every turn)");
+        throw std::invalid_argument("--slot-save-flush-interval is not compatible with --slot-save-trailing (trailing always flushes every response)");
     }
     if (params.slot_save_image_boundary && params.slot_save_incremental) {
         throw std::invalid_argument("--slot-save-image-boundary is not compatible with --slot-save-incremental");

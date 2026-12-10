@@ -154,6 +154,8 @@ struct server_slot_disk_cache {
     // the writer is idle) instead of being given up for the idle period. Cleared when the slot is released.
     bool    auto_idle_deferred = false;
     int64_t auto_idle_retry_ms = -1;
+    // trailing only: the last capture failed, so the idle attempt must not mark this state flushed
+    bool auto_save_retry_pending = false;
     // the last time (us) this slot's state was known to be on disk (a save attempt, a queued cover, or an
     // already-existing usable snapshot), used by the periodic on-completion flush (--slot-save-flush-interval)
     // to avoid re-attempting a save more often than the interval. -1 = never. Stamped on the covered points
@@ -264,6 +266,7 @@ struct server_slot_disk_cache {
         auto_idle_flushed  = false; // fresh idle period: eligible for a timed idle flush again
         auto_idle_deferred = false;
         auto_idle_retry_ms = -1;
+        auto_save_retry_pending = false;
         aw_pending_t0_us   = -1;
     }
 };

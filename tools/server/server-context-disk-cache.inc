@@ -74,7 +74,11 @@
                     slot_id, n_tokens, reason, path.c_str(), n_failed);
         }
     }
-    void auto_save_note_failure(const server_slot & slot, const char * reason, size_t n_tokens) {
+    void auto_save_note_failure(server_slot & slot, const char * reason, size_t n_tokens) {
+        if (params_base.slot_save_trailing > 0) {
+            slot.auto_save_retry_pending = true;
+            slot.auto_idle_retry_ms = std::max(slot.auto_idle_retry_ms, ggml_time_ms() + AW_IDLE_RETRY_MS);
+        }
         auto_save_note_failure(slot.id, reason, n_tokens);
     }
 
@@ -3456,8 +3460,8 @@
             // The saves this unit covered are lost with it. Where the slot still holds the conversation (a
             // node or an idle flush) its idle flush is re-armed, and so is an orphan's own slot: the re-save
             // finds a published parent or writes a root. Where it does not (a reclaim, a cache-idle clear, the
-            // shutdown) the save counts as requested and never published, so it is not silent. A unit's own
-            // failure (IO, space) is not retried, as before.
+            // shutdown) the save counts as requested and never published, so it is not silent. A trailing
+            // unit's own failure is also re-armed while its slot still holds the conversation.
             std::lock_guard<std::mutex> lk(aw.mtx);
             for (const auto & [sid, ssite] : job.shadowed) {
                 if (auto_save_site_keeps_slot(ssite)) {
@@ -3468,7 +3472,8 @@
                             sid, auto_save_site_name(ssite), job.toks->size());
                 }
             }
-            if (kind == aw_drop::orphan) {
+            if (kind == aw_drop::orphan ||
+                (params_base.slot_save_trailing > 0 && auto_save_site_keeps_slot(job.site))) {
                 aw.resave_slots.push_back(job.slot_id);
             }
             if (aw.resave_slots.size() > 4096) { // nothing takes them while the idle flush is off
@@ -4628,7 +4633,8 @@
     // wait (auto_idle_next_deadline bounds the wait; auto_idle_flush runs the due flushes), so there
     // is no busy poll and it works with sleeping disabled.
     bool auto_idle_flush_enabled() const {
-        return auto_cache_enabled() && params_base.slot_save_idle_seconds >= 0;
+        // trailing retries must remain schedulable even when timed idle saves are disabled
+        return auto_cache_enabled() && (params_base.slot_save_idle_seconds >= 0 || params_base.slot_save_trailing > 0);
     }
 
     // Absolute ggml_time_ms() deadline of the earliest slot due for an idle flush, or -1 if none is
@@ -4698,6 +4704,7 @@
             // A flush that finds the staging full and the writer busy is DEFERRED, not dropped: nothing was
             // queued, and it is retried once the writer is idle (then it streams). No request is in flight,
             // but one may arrive at any moment, so the idle flush never waits for the writer itself.
+            slot.auto_save_retry_pending = false; // only a failure of THIS attempt sets it again
             if (auto_save_slot_if_useful(slot, AUTO_SAVE_SITE_IDLE)) {
                 if (!slot.auto_idle_deferred) {
                     SLT_INF(slot, "%s", "auto-save: idle flush deferred, the staging is full and the writer busy; "
@@ -4706,6 +4713,10 @@
                 slot.auto_idle_deferred = true;
                 slot.auto_idle_retry_ms = now_ms + AW_IDLE_RETRY_MS;
                 continue;
+            }
+            if (slot.auto_save_retry_pending) {
+                slot.auto_idle_deferred = false;
+                return; // the capture failed; auto_idle_retry_ms keeps this retry pending
             }
             slot.auto_idle_flushed  = true; // one attempt per idle period; a reclaim/next task re-arms it
             slot.auto_idle_deferred = false;
@@ -4722,11 +4733,17 @@
             std::lock_guard<std::mutex> lk(aw.mtx);
             ids.swap(aw.resave_slots);
         }
+        const int64_t retry_ms = ggml_time_ms() + AW_IDLE_RETRY_MS;
         for (const int id : ids) {
             for (auto & slot : slots) {
-                if (slot.id == id && !slot.is_processing() && slot.auto_idle_flushed) {
+                if (slot.id == id && !slot.is_processing() &&
+                    (slot.auto_idle_flushed || params_base.slot_save_trailing > 0)) {
                     SLT_INF(slot, "%s", "auto-save: a queued unit covering this slot was lost, re-arming the idle flush\n");
                     slot.auto_idle_flushed = false;
+                    if (params_base.slot_save_trailing > 0) {
+                        slot.auto_save_retry_pending = true;
+                        slot.auto_idle_retry_ms = std::max(slot.auto_idle_retry_ms, retry_ms);
+                    }
                 }
             }
         }
