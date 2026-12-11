@@ -1175,6 +1175,8 @@ struct peg_test_case {
     bool                         is_partial            = false;
     bool                         expect_reconstruction = false;
     bool                         expect_grammar        = false;
+    bool                         expect_raw_input      = false;
+    std::vector<std::string>     expect_raw;
     std::vector<std::string>     expect_rules;
 };
 
@@ -1228,6 +1230,20 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     }
     if (tc.expect.role.empty()) {
         tc.expect.role = "assistant";
+    }
+    if (tc.expect_raw_input) {
+        if (tc.expect.tool_calls.size() != 1 || !tc.expect.content.empty() || !tc.expect.reasoning_content.empty()) {
+            throw std::runtime_error("expect_raw_input requires one tool call and no other message content");
+        }
+        tc.expect.tool_calls[0].raw = tc.input;
+    }
+    if (!tc.expect_raw.empty()) {
+        if (tc.expect_raw.size() != tc.expect.tool_calls.size()) {
+            throw std::runtime_error("expect_raw size does not match the expected tool calls");
+        }
+        for (size_t i = 0; i < tc.expect_raw.size(); ++i) {
+            tc.expect.tool_calls[i].raw = tc.expect_raw[i];
+        }
     }
 
     const bool tokenized = !specials.ids.empty();
@@ -1712,6 +1728,16 @@ class peg_test_builder {
 
     peg_test_builder & expect_tool_calls(std::vector<common_chat_tool_call> calls) {
         tc_.expect.tool_calls = std::move(calls);
+        return *this;
+    }
+
+    peg_test_builder & expect_raw(std::vector<std::string> raw) {
+        tc_.expect_raw = std::move(raw);
+        return *this;
+    }
+
+    peg_test_builder & expect_raw_input() {
+        tc_.expect_raw_input = true;
         return *this;
     }
 
@@ -2383,6 +2409,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Qwen3.5 (basically same as Nemotron, but keeping separate tests just in case)
         auto tst = peg_tester("models/templates/Qwen3.5-4B.jinja", detailed_debug);
         tst.specials(qwen3_coder_specials);
+
+        tst.test("<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_raw_input()
+            .run();
 
         tst.test("I'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
@@ -5976,6 +6010,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({
                 { "special_function", R"({"arg1":1})", "" },
             })
+            .expect_raw({ R"K3RAW(<|open|>tools<|sep|><|open|>call tool="special_function" index="1"<|sep|><|open|>argument key="arg1" type="number"<|sep|>1<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>)K3RAW" })
             .expect_rules({ "kimi-k3-tool-0", "kimi-k3-arg-0-0" })
             .run();
 
@@ -6171,6 +6206,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "{\"arg1\": 1}<|tool_call_end|><|tool_calls_section_end|>")
             .tools({ special_function_tool })
             .expect(simple_assist_msg("", "", "special_function", "{\"arg1\": 1}", "functions.special_function:0"))
+            .expect_raw_input()
             .run();
 
         // Single tool call with reasoning
