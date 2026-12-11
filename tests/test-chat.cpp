@@ -63,7 +63,7 @@ static std::ostream & operator<<(std::ostream & os, const common_chat_msg & msg)
     os << "tool_calls: [\n";
     for (const auto & tool_call : msg.tool_calls) {
         os << "  { name: " << tool_call.name << "; arguments: " << tool_call.arguments << "; id: " << tool_call.id
-           << " },\n";
+           << "; raw: " << tool_call.raw << " },\n";
     }
     os << "]";
     os << "}";
@@ -501,6 +501,9 @@ static void assert_msg_equals(const common_chat_msg & expected,
         assert_equals(expected_tool_call.name, actual_tool_call.name);
         assert_equals(renormalize_json(expected_tool_call.arguments), renormalize_json(actual_tool_call.arguments));
         assert_equals(expected_tool_call.id, actual_tool_call.id);
+        if (!expected_tool_call.raw.empty()) {
+            assert_equals(expected_tool_call.raw, actual_tool_call.raw);
+        }
     }
 }
 
@@ -1311,6 +1314,9 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
                 }
                 if (!diff.tool_call_delta.arguments.empty()) {
                     msg_accum.tool_calls[diff.tool_call_index].arguments += diff.tool_call_delta.arguments;
+                }
+                if (!diff.tool_call_delta.raw.empty()) {
+                    msg_accum.tool_calls[diff.tool_call_index].raw += diff.tool_call_delta.raw;
                 }
             }
         }

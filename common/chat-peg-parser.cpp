@@ -349,12 +349,12 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
     bool is_per_call_start   = node.tag == common_chat_peg_builder::TOOL_PER_CALL_START;
     bool is_per_call_end     = node.tag == common_chat_peg_builder::TOOL_PER_CALL_END;
 
-    if (is_section_start) {
+    if (is_section_start && !node.is_partial) {
         section_start_raw = std::string(node.text);
         has_section_start = true;
     }
 
-    if (is_per_call_start) {
+    if (is_per_call_start && !node.is_partial) {
         per_call_start_raw = std::string(node.text);
     }
 
@@ -381,7 +381,11 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
                            is_arg_open || is_arg_name || is_arg_value || is_arg_string_value ||
                            is_arg_close || is_tool_close;
     if (current_tool && is_tool_related) {
-        if (node.end > raw_end) {
+        // Partial structural tags can briefly include a following marker and then retract it.
+        // Values and JSON argument objects are safe to extend while they are still incomplete.
+        const bool json_args_span = is_tool_args && !node.text.empty() && node.text.front() == '{';
+        const bool raw_value_span = is_tool_name || is_tool_id || is_arg_value || is_arg_string_value || json_args_span;
+        if (node.end > raw_end && node.end > node.start && (!is_tool_args || json_args_span) && (!node.is_partial || raw_value_span)) {
             raw_end = node.end;
         }
         // Update the running raw text for streaming diffs.
@@ -502,12 +506,12 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         }
     }
 
-    if (is_per_call_end && !result.tool_calls.empty()) {
+    if (is_per_call_end && !node.is_partial && !result.tool_calls.empty()) {
         // Append per-call end marker to the most recent completed tool call.
         result.tool_calls.back().raw += std::string(node.text);
     }
 
-    if (is_section_end && !result.tool_calls.empty()) {
+    if (is_section_end && !node.is_partial && !result.tool_calls.empty()) {
         // Append section end marker to the most recent completed tool call.
         result.tool_calls.back().raw += std::string(node.text);
     }
