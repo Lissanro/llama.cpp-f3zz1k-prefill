@@ -355,7 +355,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
     }
 
     if (is_per_call_start && !node.is_partial) {
-        per_call_start_raw = std::string(node.text);
+        per_call_start_raw += std::string(node.text);
     }
 
     if (is_tool_open) {
@@ -370,6 +370,8 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         // whole parse of this call (required by the streaming diff).
         current_tool_has_section = has_section_start;
         has_section_start        = false;
+        current_per_call_start_raw = per_call_start_raw;
+        per_call_start_raw.clear();
         raw_start                = node.start;
         raw_end                  = node.start;
     }
@@ -393,7 +395,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         if (current_tool_has_section) {
             prefix += section_start_raw;
         }
-        prefix += per_call_start_raw;
+        prefix += current_per_call_start_raw;
         current_tool->raw = prefix + std::string(input.substr(raw_start, raw_end - raw_start));
     }
 

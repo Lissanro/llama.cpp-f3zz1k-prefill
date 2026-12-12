@@ -6175,6 +6175,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({
                 { "special_function", R"({"arg1":1})", "" },
             })
+            .expect_raw({ H + CALL })
             .expect_rules({ "tool-calls" })
             .expect_grammar()
             .run();
@@ -7816,6 +7817,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool })
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect(message_assist_call)
+            .expect_raw({ "<|start|>assistant to=special_function<|message|>" + call_markup })
             .expect_rules({ "tool-0", "tool-calls" })
             .run();
 
@@ -7834,6 +7836,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({
                 { "special_function", R"({"arg1": 1})", {} },
                 { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .expect_raw({
+                "<|start|>assistant to=special_function<|message|>" + call_markup,
+                "<|eom|><|start|>assistant to=special_function_with_opt<|message|>"
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"special_function_with_opt\">\n"
+                "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+                "<atem:parameter name=\"arg2\">2</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls>"
             })
             .run();
 
@@ -7923,6 +7935,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect(message_with_content_and_tool_call("Let me look that up.", "special_function",
                                                        "{\"arg1\":1}"))
+            .expect_raw({ " to=special_function<|message|>" + call_markup })
             .run();
 
         // Reasoning still reaches the reasoning channel with commentary in the picture

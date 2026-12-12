@@ -2232,6 +2232,13 @@ json oaicompat_chat_params_parse(
             prefill_assistant_prefix = prefill_generation_prompt;
         }
 
+        std::string prefill_tool_calls_raw_body = prefill_tool_calls_raw;
+        if (!prefill_generation_prompt.empty() && prefill_tool_calls_raw_body.size() >= prefill_generation_prompt.size()
+            && prefill_tool_calls_raw_body.compare(0, prefill_generation_prompt.size(), prefill_generation_prompt) == 0) {
+            // Message-format raw calls include the assistant header; the token feed already carries it.
+            prefill_tool_calls_raw_body = prefill_tool_calls_raw_body.substr(prefill_generation_prompt.size());
+        }
+
         // build the prefill tokens from template fragments; on failure proceed WITHOUT the
         // prefill: no session feed and no prefill state, so the model and the client both see
         // a fresh assistant turn
@@ -2249,7 +2256,7 @@ json oaicompat_chat_params_parse(
             prefill_tokens = server_prefill_build_tokens(
                 vocab, opt.tmpls.get(), prefill_case, prefill_with_reasoning,
                 prefill_reasoning_text, prefill_content_text,
-                prefill_assistant_prefix, prefill_tool_calls_raw,
+                prefill_assistant_prefix, prefill_tool_calls_raw_body,
                 thinking_start, thinking_end, prefill_generation_prompt, prefill_sections,
                 prefill_feed_body, prefill_feed_body_valid);
         }
@@ -2298,7 +2305,7 @@ json oaicompat_chat_params_parse(
                     if (prefill_case == 1) {
                         prefill_feed += thinking_end;
                     }
-                    prefill_feed += prefill_tool_calls_raw;
+                    prefill_feed += prefill_tool_calls_raw_body;
                 }
             }
             if (!prefill_feed.empty()) {

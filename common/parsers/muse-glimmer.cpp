@@ -30,6 +30,14 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
     };
 
+    data.tool_format_mode      = 3;
+    data.tool_per_call_start   = "<|start|>assistant to=";
+    data.tool_per_call_end     = "</atem:function_calls>";
+    data.tool_close            = "</atem:function_calls>";
+    data.tool_arg_name_prefix  = "<atem:parameter name=\"";
+    data.tool_arg_name_suffix  = "\">";
+    data.tool_arg_value_suffix = "</atem:parameter>";
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -116,7 +124,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                 tool_choice |= open + body;
             });
 
-            auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + tool_choice) : p.eps();
+            auto more       = inputs.parallel_tool_calls ? p.zero_or_more(p.tool_per_call_start(eom) + tool_choice) : p.eps();
             auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {

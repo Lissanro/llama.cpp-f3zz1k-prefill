@@ -33,6 +33,14 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
         { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
     };
 
+    data.tool_format_mode      = 3;
+    data.tool_per_call_start   = " to=";
+    data.tool_per_call_end     = "</atem:function_calls>";
+    data.tool_close            = "</atem:function_calls>";
+    data.tool_arg_name_prefix  = "<atem:parameter name=\"";
+    data.tool_arg_name_suffix  = "\">";
+    data.tool_arg_value_suffix = "</atem:parameter>";
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -126,7 +134,7 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
             });
 
             auto tool_calls = inputs.parallel_tool_calls
-                ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.literal("<|eom|>") + start + tool_choice))
+                ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.tool_per_call_start(p.literal("<|eom|>") + start) + tool_choice))
                 : p.trigger_rule("tool-call", tool_choice);
 
 
