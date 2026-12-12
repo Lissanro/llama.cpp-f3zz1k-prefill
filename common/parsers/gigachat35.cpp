@@ -50,6 +50,15 @@ common_chat_params common_chat_params_init_gigachat35(
     const std::string PARAM_START  = "<" + GCML + "parameter";
     const std::string PARAM_END    = "</" + GCML + "parameter>";
 
+    data.tool_format_mode      = 3;
+    data.tool_section_start    = FC_START;
+    data.tool_section_end      = FC_END;
+    data.tool_per_call_start   = INVOKE_START;
+    data.tool_per_call_end     = INVOKE_END;
+    data.tool_name_prefix      = INVOKE_START + " name=\"";
+    data.tool_name_suffix      = "\">\n";
+    data.tool_close            = INVOKE_END;
+
     if (render_inputs.has_continuation()) {
         const auto & msg = render_inputs.continue_msg;
 
@@ -147,11 +156,11 @@ common_chat_params common_chat_params_init_gigachat35(
         common_peg_parser tool_calls = p.eps();
         if (render_inputs.parallel_tool_calls) {
             tool_calls = p.trigger_rule("tool-call",
-                p.literal(FC_START) + p.space() + tool_choice +
-                p.zero_or_more(p.space() + tool_choice) + p.space() + p.literal(FC_END));
+                p.tool_section_start(p.literal(FC_START) + p.space()) + tool_choice +
+                p.zero_or_more(p.space() + tool_choice) + p.tool_section_end(p.space() + p.literal(FC_END)));
         } else {
             tool_calls = p.trigger_rule("tool-call",
-                p.literal(FC_START) + p.space() + tool_choice + p.space() + p.literal(FC_END));
+                p.tool_section_start(p.literal(FC_START) + p.space()) + tool_choice + p.tool_section_end(p.space() + p.literal(FC_END)));
         }
 
         if (!require_tools) {

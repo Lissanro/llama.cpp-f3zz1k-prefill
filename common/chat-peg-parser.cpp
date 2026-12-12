@@ -1290,12 +1290,27 @@ void common_chat_peg_minimax_m3_mapper::visit(const common_peg_ast_arena & arena
         return;
     }
 
+    if (node.tag == common_chat_peg_builder::TOOL_SECTION_START) {
+        if (!node.is_partial) {
+            section_start_raw = std::string(node.text);
+        }
+        return;
+    }
+
+    if (node.tag == common_chat_peg_builder::TOOL_SECTION_END) {
+        if (!node.is_partial && !result.tool_calls.empty()) {
+            result.tool_calls.back().raw += std::string(node.text);
+        }
+        return;
+    }
+
     if (node.tag == common_chat_peg_builder::TOOL) {
         auto name_id = arena.find_by_tag(node, common_chat_peg_builder::TOOL_NAME);
         if (name_id != COMMON_PEG_INVALID_AST_ID) {
             common_chat_tool_call call;
             call.name      = std::string(arena.get(name_id).text);
             call.arguments = minimax_m3_container_to_json(arena, node, /* is_object = */ true, !node.is_partial);
+            call.raw       = (result.tool_calls.empty() ? section_start_raw : "") + std::string(input.substr(node.start, node.end - node.start));
             result.tool_calls.push_back(call);
         }
         return;

@@ -4737,6 +4737,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .run();
 
         // Multiple parallel tool calls with reasoning
@@ -4974,6 +4975,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .run();
 
         // Multiple parallel tool calls with reasoning
@@ -5181,6 +5183,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw({
+                "<｜DSML｜tool_calls>\n"
+                "<｜DSML｜invoke name=\"special_function\">\n"
+                "<｜DSML｜parameter name=\"arg1\" string=\"false\">1</｜DSML｜parameter>\n"
+                "</｜DSML｜invoke>\n"
+                "</｜DSML｜tool_calls>"
+            })
             .expect_reconstruction()
             .run();
     }
@@ -5218,6 +5227,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .run();
 
         tst.test(
@@ -6913,6 +6923,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw({
+                "]<]minimax[>[<tool_call>\n"
+                "]<]minimax[>[<invoke name=\"special_function\">"
+                "]<]minimax[>[<arg1>1]<]minimax[>[</arg1>"
+                "]<]minimax[>[</invoke>\n"
+                "]<]minimax[>[</tool_call>"
+            })
             .expect_reconstruction()
             .run();
 

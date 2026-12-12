@@ -144,6 +144,15 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     const std::string GEN_PROMPT   = "<｜Assistant｜>";
     const std::string TC_SEPARATOR = "\n\n";
 
+    data.tool_format_mode      = 3;
+    data.tool_section_start    = FC_START;
+    data.tool_section_end      = FC_END;
+    data.tool_per_call_start   = INVOKE_START;
+    data.tool_per_call_end     = INVOKE_END;
+    data.tool_name_prefix      = INVOKE_START + " name=\"";
+    data.tool_name_suffix      = "\">\n";
+    data.tool_close            = INVOKE_END;
+
     // lets the server find user turns in the prompt and place context checkpoints there
     data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, GEN_PROMPT },
@@ -246,11 +255,11 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         common_peg_parser tool_calls = p.eps();
         if (inputs.parallel_tool_calls) {
             tool_calls = p.trigger_rule("tool-call",
-                p.literal(FC_START) + p.space() + tool_choice +
-                p.zero_or_more(p.space() + tool_choice) + p.space() + p.literal(FC_END));
+                p.tool_section_start(p.literal(FC_START) + p.space()) + tool_choice +
+                p.zero_or_more(p.space() + tool_choice) + p.tool_section_end(p.space() + p.literal(FC_END)));
         } else {
             tool_calls = p.trigger_rule("tool-call",
-                p.literal(FC_START) + p.space() + tool_choice + p.space() + p.literal(FC_END));
+                p.tool_section_start(p.literal(FC_START) + p.space()) + tool_choice + p.tool_section_end(p.space() + p.literal(FC_END)));
         }
 
         auto reasoning = p.eps();
