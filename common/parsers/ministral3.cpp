@@ -60,6 +60,10 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         "[TOOL_CALLS]",
         "[ARGS]",
     };
+    data.tool_format_mode      = 2;
+    data.tool_per_call_start   = "[TOOL_CALLS]";
+    data.tool_name_suffix      = "[ARGS]";
+    data.tool_args_separator   = "[ARGS]";
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -98,7 +102,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
 
             auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
-            auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
+            auto tool_calls = p.trigger_rule("tool-call", p.repeat(p.tool_per_call_start(p.literal("[TOOL_CALLS]")) + tool_choice, min_calls, max_calls));
 
             return generation_prompt + (reasoning << p.content(p.until("[TOOL_CALLS]")) << tool_calls);
         }

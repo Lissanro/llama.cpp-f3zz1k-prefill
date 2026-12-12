@@ -2181,7 +2181,20 @@ json oaicompat_chat_params_parse(
                 } catch (...) {
                     ends_at_call_boundary = false;
                 }
-            } else if (!ends_at_call_boundary && !has_boundary_metadata && chat_params.tool_format_mode != 1) {
+            } else if (!ends_at_call_boundary && !has_boundary_metadata && chat_params.tool_format_mode == 2
+                    && !chat_params.tool_args_separator.empty()) {
+                // Tagged JSON without a close tag: the argument object itself marks the end.
+                const size_t separator_pos = raw.find(chat_params.tool_args_separator);
+                if (separator_pos != std::string::npos) {
+                    try {
+                        auto j = json::parse(raw.substr(separator_pos + chat_params.tool_args_separator.size()));
+                        ends_at_call_boundary = j.is_object();
+                    } catch (...) {
+                        ends_at_call_boundary = false;
+                    }
+                }
+            } else if (!ends_at_call_boundary && !has_boundary_metadata && chat_params.tool_format_mode != 1
+                    && chat_params.tool_args_separator.empty()) {
                 // no clear boundary markers; conservatively assume complete
                 ends_at_call_boundary = true;
             }

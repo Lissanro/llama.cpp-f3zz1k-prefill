@@ -25,6 +25,14 @@ common_chat_params common_chat_params_init_gigachat_v3(
     auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
     const auto *tool_call_start_prefix = "<|message_sep|>\n\nfunction call<|role_sep|>\n";
 
+    data.tool_format_mode      = 1;
+    data.tool_per_call_start   = tool_call_start_prefix;
+    data.tool_per_call_end     = "}";
+    data.tool_close            = "}";
+    data.tool_function_field   = "";
+    data.tool_name_field       = "name";
+    data.tool_args_field       = "arguments";
+
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto ret = p.eps();
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -41,13 +49,13 @@ common_chat_params common_chat_params_init_gigachat_v3(
 
                 auto tool_open = p.tool_open(p.literal("{") << tool_name);
 
-                tool_choice |= p.rule("tool-" + std::to_string(i), tool_open << "," << tool_args << "}");
+                tool_choice |= p.rule("tool-" + std::to_string(i), tool_open << "," << tool_args << p.tool_close(p.literal("}")));
             }
 
             // Define the tool call structure
             auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
             auto max_calls = 1; // parallel toolcalls are not supported
-            auto tool_call = p.rule("tool-call", p.literal(tool_call_start_prefix) + tool_choice);
+            auto tool_call = p.rule("tool-call", p.tool_per_call_start(p.literal(tool_call_start_prefix)) + tool_choice);
             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(tool_call, /* min = */ min_calls, /* max = */ max_calls));
 
             ret = p.content(p.until("<|message_sep|>\n\n")) << tool_calls;

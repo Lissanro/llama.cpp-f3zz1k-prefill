@@ -1253,7 +1253,8 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
                     && call.raw.compare(call.raw.size() - marker.size(), marker.size(), marker) == 0;
             };
             const bool has_boundary = ends_with(raw_params.tool_per_call_end) || ends_with(raw_params.tool_section_end)
-                || ends_with(raw_params.tool_close) || raw_params.tool_format_mode == 1;
+                || ends_with(raw_params.tool_close) || raw_params.tool_format_mode == 1
+                || (raw_params.tool_format_mode == 2 && !raw_params.tool_args_separator.empty());
             if (!has_boundary) {
                 throw std::runtime_error("raw tool-call boundary metadata does not cover the expected raw span");
             }
@@ -2923,6 +2924,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .enable_thinking(true)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .expect_rules({ "tool-0" })
             .run();
 
@@ -7355,6 +7357,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         tst.test("special_function\n{\"arg1\": 1}")
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .expect_reconstruction()
             .expect_rules({ "tool-0" })
             .run();
@@ -8447,6 +8450,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         tst.test("<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}")
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .expect_reconstruction()
             .expect_rules({ "tool-0" })
             .run();

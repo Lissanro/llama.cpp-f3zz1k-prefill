@@ -11,6 +11,9 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
     data.preserved_tokens  = {
         ">>>all",
     };
+    data.tool_format_mode      = 2;
+    data.tool_name_suffix      = "\n";
+    data.tool_args_separator   = "\n";
 
     auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
     auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
@@ -63,15 +66,15 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
         auto ret = p.eps();
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
             if (inputs.parallel_tool_calls) {
-                ret = p.choice({ content_and_tools, tools_only }) + p.end();
+                ret = p.choice({ content_and_tools, tools_only }) + p.space() + p.end();
             } else {
-                ret = p.choice({ content_until_tool + tool_choice, tools_only }) + p.end();
+                ret = p.choice({ content_until_tool + tool_choice, tools_only }) + p.space() + p.end();
             }
         } else if (inputs.parallel_tool_calls) {
-            ret = p.choice({ content_and_tools, content_only, tools_only }) + p.end();
+            ret = p.choice({ content_and_tools, content_only, tools_only }) + p.space() + p.end();
         } else {
             auto content_and_tool = content_until_tool + tool_choice;
-            ret = p.choice({ content_and_tool, content_only, tool_choice }) + p.end();
+            ret = p.choice({ content_and_tool, content_only, tool_choice }) + p.space() + p.end();
         }
         return generation_prompt + ret;
     });
