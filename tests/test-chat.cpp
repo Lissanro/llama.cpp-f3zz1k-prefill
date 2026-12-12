@@ -2270,6 +2270,7 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
     tst.test("<|tool_call_start|>[special_function(arg1=1)]<|tool_call_end|>")
         .tools({ special_function_tool })
         .expect(message_assist_call)
+        .expect_raw_input()
         .run();
 
     // Tool call with string argument
@@ -2360,6 +2361,10 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
     tst.test("<|tool_call_start|>[special_function(arg1=1), special_function_with_opt(arg1=1, arg2=2)]<|tool_call_end|>")
         .parallel_tool_calls(true)
         .tools({ special_function_tool, special_function_tool_with_optional_param })
+        .expect_raw({
+            "<|tool_call_start|>[special_function(arg1=1)",
+            ", special_function_with_opt(arg1=1, arg2=2)]<|tool_call_end|>"
+        })
         .expect_tool_calls({
             { "special_function", R"({"arg1": 1})", {} },
             { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
@@ -5625,6 +5630,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .enable_thinking(false)
             .tools({ get_time_tool })
+            .expect_raw_input()
             .expect_reasoning("")
             .expect_tool_calls({ { "get_time", R"({"city": "Paris"})", "" } })
             .run();
@@ -8510,6 +8516,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
 
         tst.test(R"(<function name="python"><param name="code">print('Hello, World!')</param></function>)")
+            .expect_raw_input()
             .enable_thinking(false)
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .tools({ python_tool })

@@ -28,6 +28,16 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &   
     const std::string ROLE_END    = "<|role_end|>";
     const std::string ARG_VAL_END = "</arg_value>";
 
+    data.tool_format_mode      = 3;
+    data.tool_per_call_start   = CALL_START;
+    data.tool_per_call_end     = CALL_END;
+    data.tool_close            = CALL_END;
+    data.tool_arg_name_prefix  = ARG_KEY;
+    data.tool_arg_name_suffix  = ARG_KEY_END;
+    data.tool_arg_value_prefix = ARG_VAL;
+    data.tool_arg_value_suffix = ARG_VAL_END;
+    data.tool_arg_separator    = "\n";
+
     data.preserved_tokens = {
         THINK_START, THINK_END, CALL_START, CALL_END,
         ARG_KEY, ARG_KEY_END, ARG_VAL, ARG_VAL_END, ROLE_END,

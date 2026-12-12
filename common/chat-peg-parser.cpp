@@ -617,7 +617,9 @@ common_peg_parser common_chat_peg_builder::python_style_tool_calls(
     const ordered_json & tools,
     bool                 parallel_tool_calls,
     bool                 allow_json_literals,
-    bool                 allow_undeclared) {
+    bool                 allow_undeclared,
+    const std::string &  section_start,
+    const std::string &  section_end) {
     if (!tools.is_array() || tools.empty()) {
         return eps();
     }
@@ -687,10 +689,12 @@ common_peg_parser common_chat_peg_builder::python_style_tool_calls(
         ));
     }
 
+    auto section_open  = tool_section_start(literal(section_start) + literal("[") + space());
+    auto section_close = tool_section_end(space() + literal("]") + literal(section_end));
     if (parallel_tool_calls) {
-        return "[" + space() + tool_choices + zero_or_more("," + space() + tool_choices) + space() + "]";
+        return section_open + tool_choices + zero_or_more(tool_per_call_start(space() + literal(",") + space()) + tool_choices) + section_close;
     }
-    return "[" + space() + tool_choices + space() + "]";
+    return section_open + tool_choices + section_close;
 }
 
 // Helper: Parse dot notation key into prefix and field name

@@ -23,6 +23,16 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
     data.thinking_start_tag = "<think>";
     data.thinking_end_tags  = {"</think>"};
 
+    data.tool_format_mode      = 3;
+    data.tool_per_call_start   = "<function name=\"";
+    data.tool_per_call_end     = "</function>";
+    data.tool_name_prefix      = "<function name=\"";
+    data.tool_name_suffix      = "\">";
+    data.tool_close            = "</function>";
+    data.tool_arg_name_prefix  = "<param name=\"";
+    data.tool_arg_name_suffix  = "\">";
+    data.tool_arg_value_suffix = "</param>";
+
     data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" },

@@ -24,6 +24,11 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
     const std::string THINK_END       = "</think>";
     const std::string GEN_PROMPT      = "<|im_start|>assistant\n";
 
+    data.tool_section_start  = TOOL_CALL_START;
+    data.tool_section_end    = TOOL_CALL_END;
+    data.tool_per_call_end   = ")";
+    data.tool_close          = ")";
+
     // Copy reasoning to the "thinking" field the template expects
     auto adjusted_messages = json::array();
     for (auto msg : inputs.messages) {
@@ -82,10 +87,8 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
         }
         auto tool_calls = p.rule("tool-calls",
             p.trigger_rule("tool-call",
-                p.literal(TOOL_CALL_START) +
                 p.python_style_tool_calls(inputs.tools, inputs.parallel_tool_calls, /* allow_json_literals = */ true,
-                                          /* allow_undeclared = */ true) +
-                p.literal(TOOL_CALL_END)
+                                          /* allow_undeclared = */ true, TOOL_CALL_START, TOOL_CALL_END)
             )
         );
 
