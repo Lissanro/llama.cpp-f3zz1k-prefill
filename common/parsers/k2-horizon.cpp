@@ -45,6 +45,18 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
     const std::string ARG_VAL       = "<ifm|arg_value>";
     const std::string ARG_VAL_END   = "</ifm|arg_value>";
 
+    data.tool_format_mode      = call_format == "json" ? 1 : 3;
+    data.tool_section_start    = SECTION_START;
+    data.tool_section_end      = SECTION_END;
+    data.tool_per_call_start   = CALL_START;
+    data.tool_per_call_end     = CALL_END;
+    data.tool_name_suffix      = "\n";
+    data.tool_arg_name_prefix  = ARG_KEY;
+    data.tool_arg_name_suffix  = ARG_KEY_END;
+    data.tool_arg_value_prefix = ARG_VAL;
+    data.tool_arg_value_suffix = ARG_VAL_END;
+    data.tool_arg_separator    = "\n";
+
     data.thinking_start_tag = THINK_START;
     data.thinking_end_tags  = { THINK_END };
 
@@ -112,7 +124,8 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
 
         auto tool_choice = p.choice();
         if (call_format == "json") {
-            tool_choice = p.standard_json_tools(CALL_START, CALL_END, inputs.tools, false, true);
+            tool_choice = p.standard_json_tools(CALL_START, CALL_END, inputs.tools, false, true,
+                "", "", false, false, "", "", std::vector<std::string>{}, false, inputs.tool_choice, true);
         } else {
             auto arg_close  = p.tool_arg_close(p.literal(ARG_VAL_END));
             auto arg_string = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until(ARG_VAL_END)), arg_close));
@@ -165,13 +178,14 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
                 }
 
                 tool_choice |= p.rule("tool-" + std::to_string(tool_index), p.tool(
-                    p.tool_open(CALL_START + p.tool_name(p.literal(name)) + "\n") + p.tool_args(args) << p.tool_close(p.literal(CALL_END))));
+                    p.tool_open(CALL_START + p.tool_name(p.literal(name)) + "\n") + p.tool_args(args) << p.tool_close(p.literal(CALL_END) + p.space())));
             });
         }
 
         auto required   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         auto calls      = inputs.parallel_tool_calls ? tool_choice + p.zero_or_more(p.space() + tool_choice) : tool_choice;
-        auto tool_calls = p.trigger_rule("tool-calls", p.repeat(SECTION_START << calls << SECTION_END, required ? 1 : 0, 1));
+        auto tool_calls = p.trigger_rule("tool-calls",
+            p.repeat(p.tool_section_start(p.literal(SECTION_START) + p.space()) << calls << p.tool_section_end(p.space() + p.literal(SECTION_END)), required ? 1 : 0, 1));
 
         // Keep thinking inline when required calls bypass the content parser.
         if (required && !extract_reasoning) {

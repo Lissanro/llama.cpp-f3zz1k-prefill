@@ -1245,6 +1245,20 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
             tc.expect.tool_calls[i].raw = tc.expect_raw[i];
         }
     }
+    if (tc.expect_raw_input || !tc.expect_raw.empty()) {
+        const auto raw_params = common_chat_templates_apply(tmpls, tc.params);
+        for (const auto & call : tc.expect.tool_calls) {
+            const auto ends_with = [&call](const std::string & marker) {
+                return !marker.empty() && call.raw.size() >= marker.size()
+                    && call.raw.compare(call.raw.size() - marker.size(), marker.size(), marker) == 0;
+            };
+            const bool has_boundary = ends_with(raw_params.tool_per_call_end) || ends_with(raw_params.tool_section_end)
+                || ends_with(raw_params.tool_close) || raw_params.tool_format_mode == 1;
+            if (!has_boundary) {
+                throw std::runtime_error("raw tool-call boundary metadata does not cover the expected raw span");
+            }
+        }
+    }
 
     const bool tokenized = !specials.ids.empty();
 
@@ -3214,6 +3228,11 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                "]<|END_ACTION|>")
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .tools({ special_function_tool })
+            .expect_raw({
+                "<|START_ACTION|>[\n"
+                "    {\"tool_call_id\": \"0\", \"tool_name\": \"special_function\", \"parameters\": {\"arg1\": 1}}\n"
+                "]<|END_ACTION|>"
+            })
             .expect(message_assist_call_idx)
             .run();
 
@@ -3238,6 +3257,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .parallel_tool_calls(true)
             .tools({ special_function_tool, python_tool })
+            .expect_raw({
+                "<|START_ACTION|>[\n"
+                "    {\"tool_call_id\": \"0\", \"tool_name\": \"special_function\", \"parameters\": {\"arg1\": 1}}",
+                ",\n"
+                "    {\"tool_call_id\": \"1\", \"tool_name\": \"python\", \"parameters\": {\"code\": \"print('hey')\"}}\n"
+                "]<|END_ACTION|>"
+            })
             .expect_reasoning("I'm\nthinking")
             .expect_tool_calls({
                 { "special_function", R"({"arg1": 1})", "0" },
@@ -5761,6 +5787,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .tools({ special_function_tool })
             .expect(message_assist_call_thoughts)
+            .expect_raw({
+                "<ifm|tool_calls>\n"
+                "<ifm|tool_call>special_function\n"
+                "<ifm|arg_key>arg1</ifm|arg_key>\n"
+                "<ifm|arg_value>1</ifm|arg_value>\n"
+                "</ifm|tool_call>\n"
+                "</ifm|tool_calls>"
+            })
             .expect_reconstruction()
             .expect_rules({ "tool-0", "tool-0-arg-0" })
             .run();
@@ -5823,6 +5857,11 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool })
             .chat_template_kwargs({ { "tool_call_format", R"("json")" } })
             .expect(message_assist_call_thoughts)
+            .expect_raw({
+                "<ifm|tool_calls>\n"
+                "<ifm|tool_call>{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}</ifm|tool_call>\n"
+                "</ifm|tool_calls>"
+            })
             .expect_reconstruction()
             .run();
 

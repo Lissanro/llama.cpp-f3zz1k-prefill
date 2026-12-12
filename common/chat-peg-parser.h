@@ -174,7 +174,8 @@ class common_chat_peg_builder : public common_peg_parser_builder {
                                           const std::string &              gen_call_id_key = "",
                                           const std::vector<std::string> & parameters_order = {},
                                           bool                             accept_openai_wrapper = false,
-                                          const common_chat_tool_choice &  tool_choice = {});
+                                          const common_chat_tool_choice &  tool_choice = {},
+                                          bool                             per_call_markers = false);
 
     // Legacy-compatible helper for building XML/tagged style tool calls
     // Used by tests and manual parsers

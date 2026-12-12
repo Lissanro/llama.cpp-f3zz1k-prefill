@@ -2165,25 +2165,23 @@ json oaicompat_chat_params_parse(
             auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
             const auto & raw = prefill_tool_calls_raw;
             bool ends_at_call_boundary = false;
-            if (!chat_params.tool_per_call_end.empty()) {
-                ends_at_call_boundary = raw.size() >= chat_params.tool_per_call_end.size()
-                    && raw.compare(raw.size() - chat_params.tool_per_call_end.size(),
-                                   chat_params.tool_per_call_end.size(),
-                                   chat_params.tool_per_call_end) == 0;
-            } else if (!chat_params.tool_section_end.empty()) {
-                ends_at_call_boundary = raw.size() >= chat_params.tool_section_end.size()
-                    && raw.compare(raw.size() - chat_params.tool_section_end.size(),
-                                   chat_params.tool_section_end.size(),
-                                   chat_params.tool_section_end) == 0;
-            } else if (chat_params.tool_format_mode == 1) {
-                // JSON_NATIVE: raw prefill should be valid JSON if complete
+            const auto ends_with_marker = [&raw](const std::string & marker) {
+                return !marker.empty() && raw.size() >= marker.size()
+                    && raw.compare(raw.size() - marker.size(), marker.size(), marker) == 0;
+            };
+            const bool has_boundary_metadata = !chat_params.tool_per_call_end.empty()
+                || !chat_params.tool_section_end.empty() || !chat_params.tool_close.empty();
+            ends_at_call_boundary = ends_with_marker(chat_params.tool_per_call_end)
+                || ends_with_marker(chat_params.tool_section_end) || ends_with_marker(chat_params.tool_close);
+            if (!ends_at_call_boundary && chat_params.tool_format_mode == 1) {
+                // Bare JSON calls have no closing marker; accept either one object or an array.
                 try {
                     auto j = json::parse(raw);
-                    ends_at_call_boundary = j.is_array();
+                    ends_at_call_boundary = j.is_array() || j.is_object();
                 } catch (...) {
                     ends_at_call_boundary = false;
                 }
-            } else {
+            } else if (!ends_at_call_boundary && !has_boundary_metadata && chat_params.tool_format_mode != 1) {
                 // no clear boundary markers; conservatively assume complete
                 ends_at_call_boundary = true;
             }

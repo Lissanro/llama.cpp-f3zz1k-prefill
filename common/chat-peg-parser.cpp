@@ -988,7 +988,8 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
                                                        const std::string &              gen_call_id_key,
                                                        const std::vector<std::string> & parameters_order,
                                                        bool                             accept_openai_wrapper,
-                                                       const common_chat_tool_choice &  tool_choice) {
+                                                       const common_chat_tool_choice &  tool_choice,
+                                                       bool                             per_call_markers) {
     if (!tools.is_array() || tools.empty()) {
         return eps();
     }
@@ -1010,18 +1011,21 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
         }
     }
 
-    // Build the section with markers
+    auto section_open  = literal(section_start) + space();
+    auto section_close = space() + literal(section_end);
+    if (array_wrapped) {
+        section_open  = section_open + literal("[") + space();
+        section_close = space() + literal("]") + section_close;
+    }
+
     auto tool_calls = tool_choices;
     if (parallel_tool_calls) {
-        tool_calls = tool_calls + zero_or_more(space() + literal(",") + space() + tool_choices);
+        tool_calls = tool_calls + zero_or_more(tool_per_call_start(space() + literal(",") + space()) + tool_choices);
     }
 
-    if (array_wrapped) {
-        tool_calls = literal("[") + space() + tool_calls + space() + literal("]");
-    }
-
-    auto section =
-        trigger_rule("tool-call", literal(section_start) + space() + tool_calls + space() + literal(section_end));
+    common_peg_parser section = per_call_markers ?
+        trigger_rule("tool-call", tool_per_call_start(section_open) + tool_calls + tool_per_call_end(section_close + space())) :
+        trigger_rule("tool-call", tool_section_start(section_open) + tool_calls + tool_section_end(section_close));
 
     return force_tool_calls ? section : optional(section);
 }

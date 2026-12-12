@@ -34,6 +34,15 @@ common_chat_params common_chat_params_init_cohere2moe(const common_chat_template
     const std::string RESULT_START  = "<|START_TOOL_RESULT|>";
     const std::string RESULT_END    = "<|END_TOOL_RESULT|>";
 
+    data.tool_format_mode         = 1;
+    data.tool_section_start       = ACTION_START;
+    data.tool_section_end         = ACTION_END;
+    data.tool_tools_array_wrapped = true;
+    data.tool_function_field      = "";
+    data.tool_name_field          = "tool_name";
+    data.tool_args_field          = "parameters";
+    data.tool_gen_id_field        = "tool_call_id";
+
     // Stable prefix of the generation prompt that precedes the (forced) <|START_THINKING|> marker.
     const std::string GEN_PREFIX = TURN_START + CHATBOT;
 
