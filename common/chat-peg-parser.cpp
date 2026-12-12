@@ -1148,6 +1148,20 @@ void common_chat_peg_gemma4_mapper::visit(const common_peg_ast_arena & arena, co
         return;
     }
 
+    if (node.tag == common_chat_peg_builder::TOOL_PER_CALL_START) {
+        if (!node.is_partial) {
+            per_call_start_raw += std::string(node.text);
+        }
+        return;
+    }
+
+    if (node.tag == common_chat_peg_builder::TOOL_PER_CALL_END) {
+        if (!node.is_partial && !result.tool_calls.empty()) {
+            result.tool_calls.back().raw += std::string(node.text);
+        }
+        return;
+    }
+
     if (node.tag == "tool") {
         auto name_id = arena.find_by_tag(node, "tool-name");
         auto args_id = arena.find_by_tag(node, "tool-args");
@@ -1162,7 +1176,9 @@ void common_chat_peg_gemma4_mapper::visit(const common_peg_ast_arena & arena, co
                 if (!args_node.children.empty()) {
                     call.arguments = gemma4_to_json(arena, args_node.children[0]);
                 }
+                call.raw = per_call_start_raw + std::string(input.substr(node.start, node.end - node.start));
                 result.tool_calls.push_back(call);
+                per_call_start_raw.clear();
             }
         }
 

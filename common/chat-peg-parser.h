@@ -58,6 +58,7 @@ class common_chat_peg_gemma4_mapper : public common_chat_peg_mapper {
     virtual void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result);
   private:
     void visit(const common_peg_ast_arena & arena, common_peg_ast_id id);
+    std::string per_call_start_raw;
 };
 
 class common_chat_peg_minimax_m3_mapper : public common_chat_peg_mapper {

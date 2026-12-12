@@ -3438,6 +3438,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 "<|tool_call>call:get_time{city:<|\"|>London<|\"|>}<tool_call|>")
             .tools({ get_time_tool })
             .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
+            .expect_raw_input()
             .expect_rules({ "tool-0" })
             .run();
 
@@ -3502,6 +3503,10 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({
                 { "get_time", R"({"city": "London"})", "" },
                 { "get_weather", R"({"city": "Paris"})", "" },
+            })
+            .expect_raw({
+                "<|tool_call>call:get_time{city:<|\"|>London<|\"|>}<tool_call|>",
+                "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>"
             })
             .run();
 

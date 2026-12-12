@@ -316,6 +316,11 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
         "<|turn>",
     };
 
+    data.tool_format_mode      = 3;
+    data.tool_per_call_start   = "<|tool_call>call:";
+    data.tool_per_call_end     = "<tool_call|>";
+    data.tool_close            = "<tool_call|>";
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -385,11 +390,11 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
                 })));
             });
 
-            auto tool_call_rest = p.literal("call:") + tool_choice + p.token("<tool_call|>");
-            auto tool_call      = p.rule("tool-call", tool_call_start + tool_call_rest);
+            auto tool_call_rest = p.tool_per_call_start(p.literal("call:")) + tool_choice + p.tool_per_call_end(p.token("<tool_call|>"));
+            auto tool_call      = p.rule("tool-call", p.tool_per_call_start(tool_call_start) + tool_call_rest);
             auto more           = inputs.parallel_tool_calls ? p.zero_or_more(tool_call) : p.eps();
 
-            auto tool_calls = p.trigger_rule("tool-calls", tool_call_start, tool_call_rest + more);
+            auto tool_calls = p.trigger_rule("tool-calls", p.tool_per_call_start(tool_call_start), tool_call_rest + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
                 return start + thought + tool_calls;
