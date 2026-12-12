@@ -65,6 +65,10 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template & 
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
+    data.tool_format_mode      = 2;
+    data.tool_per_call_start   = " to=functions.";
+    data.tool_args_separator   = "<|message|>";
+
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_assistant = p.token("<|start|>") + p.literal("assistant");
         auto start           = p.rule("start", start_assistant);
@@ -128,7 +132,7 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template & 
             auto to_functions = p.tool_open(p.literal(" to=functions."));
             auto tool_call = p.choice({
                 p.trigger_rule("tool-call-in-role", start_assistant + to_functions, in_role),
-                p.trigger_rule("tool-call-in-channel", start_assistant + channel + to_functions, in_channel)
+                p.trigger_rule("tool-call-in-channel", start_assistant + p.tool_per_call_start(channel) + to_functions, in_channel)
             });
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {

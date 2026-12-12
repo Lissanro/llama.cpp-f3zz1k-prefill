@@ -178,6 +178,18 @@ static const char * INKLING2_MIN_TEMPLATE = R"({%- set role_token = {"user": "<|
 {%- endfor -%}
 {%- if add_generation_prompt -%}<|message_model|>{%- endif -%})";
 
+// Minimal Harmony XML stand-in for the specialized parser and exact raw continuation checks
+static const char * HARMONY_XML_MIN_TEMPLATE = R"({%- for m in messages -%}
+{%- if m.role == 'assistant' -%}
+{%- for tc in m.tool_calls or [] -%}<|start|>assistant to={{ tc.function.name }}<|channel|>analysis <|constrain|>xml<|message|>
+{%- for key, value in tc.function.arguments.items() -%}<rfl:parameter name="{{ key }}">
+{{ value }}
+</rfl:parameter>{%- endfor -%}<|end|>{%- endfor -%}
+{%- else -%}{{ m.content }}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%})";
+
 static std::unique_ptr<llama_grammar> build_grammar(const std::string & grammar_str) {
     return std::unique_ptr<llama_grammar>(
         llama_grammar_init_impl(nullptr, grammar_str.c_str(), "root", false, nullptr, 0, nullptr, 0));
@@ -8007,6 +8019,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .expect_rules({ "tool-0-in-role", "tool-0-in-channel" })
             .run();
 
@@ -8052,6 +8065,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .run();
 
         // Tool call with reasoning + content (analysis first, then tool call)
@@ -8214,6 +8228,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .tools({ special_function_tool })
             .expect(message_assist_call)
+            .expect_raw_input()
             .run();
 
         // Parallel tool calls separated by <|end|>
@@ -8229,6 +8244,10 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 { "special_function", "{\"arg1\": 1}", {} },
                 { "special_function", "{\"arg1\": 2}", {} },
             })
+            .expect_raw({
+                " to=functions.special_function<|channel|> commentary <|constrain|>  json<|message|> {\"arg1\": 1}",
+                "<|end|><|start|> assistant to=functions.special_function<|channel|> commentary <|constrain|>  json<|message|> {\"arg1\": 2}"
+            })
             .run();
 
         // Structured output
@@ -8242,6 +8261,30 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .json_schema(invoice_schema)
             .expect_reasoning("I need to output the invoice details in JSON")
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
+    {
+        auto tst = peg_tester("HarmonyXML", common_chat_templates_ptr(common_chat_templates_init(nullptr, HARMONY_XML_MIN_TEMPLATE)), detailed_debug);
+        const std::string call = " to=special_function<|channel|>analysis <|constrain|>xml<|message|>"
+            "<rfl:parameter name=\"arg1\">\n1\n</rfl:parameter><|end|>";
+        const std::string call2 = " to=special_function<|channel|>analysis <|constrain|>xml<|message|>"
+            "<rfl:parameter name=\"arg1\">\n2\n</rfl:parameter><|end|>";
+
+        tst.test(call)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_raw_input()
+            .run();
+
+        tst.test(call + "<|start|>assistant" + call2)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", "" },
+                { "special_function", R"({"arg1": 2})", "" },
+            })
+            .expect_raw({ call, "<|start|>assistant" + call2 })
             .run();
     }
 

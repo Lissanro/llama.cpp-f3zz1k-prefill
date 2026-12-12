@@ -49,6 +49,17 @@ common_chat_params common_chat_params_init_harmony_xml(const common_chat_templat
     static const std::string PARAM_OPEN  = "<rfl:parameter name=\"";
     static const std::string PARAM_CLOSE = "\n</rfl:parameter>";
 
+    data.tool_format_mode      = 3;
+    data.tool_per_call_start   = " to=";
+    data.tool_per_call_end     = "<|end|>";
+    data.tool_name_prefix      = " to=";
+    data.tool_name_suffix      = "<|channel|>analysis <|constrain|>xml<|message|>";
+    data.tool_close            = "<|end|>";
+    data.tool_arg_name_prefix  = PARAM_OPEN;
+    data.tool_arg_name_suffix  = "\">\n";
+    data.tool_arg_value_suffix = PARAM_CLOSE;
+    data.tool_arg_separator    = "\n";
+
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.literal("<|start|>assistant"));
 
@@ -175,7 +186,7 @@ common_chat_params common_chat_params_init_harmony_xml(const common_chat_templat
             });
 
             auto tool_calls = inputs.parallel_tool_calls
-                ? tool_choice + p.zero_or_more(start + tool_choice)
+                ? tool_choice + p.zero_or_more(p.tool_per_call_start(start) + tool_choice)
                 : tool_choice;
             auto tool_call = p.trigger_rule("tool-call", tool_calls);
 

@@ -68,6 +68,10 @@ common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_temp
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
+    data.tool_format_mode      = 2;
+    data.tool_per_call_start   = " to=functions.";
+    data.tool_args_separator   = "<|message|>";
+
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         // tokenizer space after special tokens; not p.space() since GBNF `space` allows one space only
         auto sp          = p.chars("[ ]", 0, -1);
@@ -127,7 +131,7 @@ common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_temp
 
             // parallel calls are separated by <|end|>; inside the trigger rule so the lazy grammar covers all of them
             auto tool_calls = inputs.parallel_tool_calls
-                ? tool_choice + p.zero_or_more(end + start + tool_choice)
+                ? tool_choice + p.zero_or_more(p.tool_per_call_start(end + start) + tool_choice)
                 : tool_choice;
             auto tool_call  = p.trigger_rule("tool-call", tool_calls);
 
