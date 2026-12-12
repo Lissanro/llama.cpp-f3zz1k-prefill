@@ -2312,6 +2312,18 @@ json oaicompat_chat_params_parse(
                 out_session.feed(common_chat_input_tokenize(vocab, prefill_feed));
             }
 
+            if (prefill_tool_calls_partial) {
+                const auto & initial_calls = out_session.msg().tool_calls;
+                if (initial_calls.empty()) {
+                    prefill_tool_calls_complete_count = 0;
+                } else {
+                    const auto & trailing_raw = initial_calls.back().raw;
+                    const bool trailing_call_parsed = !trailing_raw.empty() && prefill_tool_calls_raw.size() >= trailing_raw.size()
+                        && prefill_tool_calls_raw.compare(prefill_tool_calls_raw.size() - trailing_raw.size(), trailing_raw.size(), trailing_raw) == 0;
+                    prefill_tool_calls_complete_count = initial_calls.size() - (trailing_call_parsed ? 1 : 0);
+                }
+            }
+
             llama_params["__prefill_case"] = prefill_case;
             llama_params["__prefill_has_reasoning"] = prefill_with_reasoning;
             llama_params["__prefill_reasoning"] = prefill_reasoning_text;

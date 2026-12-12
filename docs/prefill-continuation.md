@@ -651,6 +651,14 @@ For example, a completed call followed by an aborted tool result can continue wi
 
 This case differs from a raw call truncated while its JSON or tag arguments were still being generated: that earlier generation case uses `tool_calls_raw` prefill as shown above. A model may choose a new tool call after an aborted execution, but it should not be forced to continue raw text for a call whose execution already started.
 
+## Template-family raw continuation
+
+Exact raw-span and streaming reconstruction tests cover every specialized tool-call parser family: Cohere2 MoE, DeepSeek DSML, Functionary v3.2, Gemma4, GigaChat3.5 and GigaChatV3, GPT-OSS, Harmony XML, Inkling, K2 Horizon, Kimi K2 and K3, LFM2, Ling3, LLM-jp Harmony, MiniCPM5, MiniMax-M3, Ministral3, Muse Glimmer and Spark, and Qwen3-Coder/Qwen3.5. The automatic parser supplies equivalent boundary metadata for other template families.
+
+The server recognizes completion from per-call, section, or function closing metadata, from a bare JSON object or array, and from a tagged call whose argument object is complete. Mixed complete-plus-partial requests use the initial parser result to count earlier complete calls, so suppression does not depend on counting closing-marker text.
+
+Some raw message formats include the assistant header in `__raw`. The server keeps that full span in responses but removes a duplicated generation prompt when constructing the model feed, so the header enters the KV cache once. Raw streaming deltas stay monotonic while structural tags and argument values are incomplete.
+
 ## Limitations and notes
 
 - `tool_calls` (structured array) is allowed only for **complete** tool calls.
