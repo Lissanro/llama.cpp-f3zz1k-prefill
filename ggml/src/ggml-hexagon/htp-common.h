@@ -21,6 +21,7 @@ extern size_t opt_mbuf_static;
 extern size_t opt_mbuf_total;
 
 extern int    opt_mm_select;
+extern int    opt_mm_fwht;
 extern int    opt_fa_select;
 extern int    opt_fa_split;
 extern int    opt_li_select;
@@ -85,11 +86,11 @@ static inline bool htp_tensor_is_stored_f16(const struct ggml_tensor * t) {
 }
 
 static inline enum ggml_type htp_effective_type(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_lowered_f16(t) ? GGML_TYPE_F16 : t->type;
+    return htp_tensor_is_stored_f16(t) ? GGML_TYPE_F16 : t->type;
 }
 
 static inline uint8_t * htp_tensor_data_ptr(const struct ggml_tensor * t) {
-    if (!ggml_hexagon_tensor_is_lowered_f16(t) || !t->view_src) {
+    if (!htp_tensor_is_stored_f16(t) || !t->view_src) {
         return (uint8_t *) t->data;
     }
     const struct ggml_tensor * root = htp_tensor_root(t);
@@ -97,13 +98,13 @@ static inline uint8_t * htp_tensor_data_ptr(const struct ggml_tensor * t) {
 }
 
 static inline size_t htp_tensor_nbytes(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_lowered_f16(t) ? (ggml_nbytes(t) / 2) : ggml_nbytes(t);
+    return htp_tensor_is_stored_f16(t) ? (ggml_nbytes(t) / 2) : ggml_nbytes(t);
 }
 
 // Lower a tagged F32 tensor to F16 on the stack and clear HTP_TENSOR_LOWERED_F16 so lowering is idempotent.
 static inline struct ggml_tensor htp_tensor_lower_f16(const struct ggml_tensor * t) {
     struct ggml_tensor m = *t;
-    if (ggml_hexagon_tensor_is_lowered_f16(t)) {
+    if (htp_tensor_is_stored_f16(t)) {
         m.type = GGML_TYPE_F16;
         for (int d = 0; d < GGML_MAX_DIMS; ++d) {
             m.nb[d] /= 2;
@@ -153,5 +154,39 @@ uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess);
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess);
 
 htp_op_code  htp_op_remap(const struct ggml_tensor * t);
+
+enum htp_mm_scale_mode {
+    HTP_MM_SCALE_NONE = 0,
+    HTP_MM_SCALE_PER_TENSOR,
+    HTP_MM_SCALE_PER_CHANNEL,
+    HTP_MM_SCALE_PER_EXPERT,
+    HTP_MM_SCALE_PER_CHANNEL_EXPERT,
+};
+
+// classify weight scale (src_scale(op, 0)) of GGML_OP_MUL_MAT / GGML_OP_MUL_MAT_ID
+static inline enum htp_mm_scale_mode htp_get_mm_scale_mode(const struct ggml_tensor * op) {
+    const struct ggml_tensor * scale = ggml_get_src_scale(op, 0);
+    if (!scale) {
+        return HTP_MM_SCALE_NONE;
+    }
+    if (ggml_is_scalar(scale)) {
+        return HTP_MM_SCALE_PER_TENSOR;
+    }
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        const int64_t n_out    = op->src[0]->ne[1];
+        const int64_t n_expert = op->src[0]->ne[2];
+        if (scale->ne[0] == n_out && scale->ne[1] == n_expert && scale->ne[2] == 1 && scale->ne[3] == 1) {
+            return HTP_MM_SCALE_PER_CHANNEL_EXPERT;
+        }
+        if (ggml_is_vector(scale) && scale->ne[0] == n_expert) {
+            return HTP_MM_SCALE_PER_EXPERT;
+        }
+        GGML_ABORT("invalid MUL_MAT_ID weight scale shape");
+    }
+    if (ggml_is_vector(scale) && scale->ne[0] == op->src[0]->ne[1]) {
+        return HTP_MM_SCALE_PER_CHANNEL;
+    }
+    GGML_ABORT("invalid MUL_MAT weight scale shape");
+}
 
 #endif // HTP_COMMON_H

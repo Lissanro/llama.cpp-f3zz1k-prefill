@@ -81,6 +81,7 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_ZONOS3            = 67,
     LLAMA_VOCAB_PRE_TYPE_INKLING           = 68, // fork: Inkling
     LLAMA_VOCAB_PRE_TYPE_RAON              = 69,
+    LLAMA_VOCAB_PRE_TYPE_BILGE             = 70,
 };
 
 // HF Metaspace pre-tokenizer prepend_scheme
