@@ -29,6 +29,8 @@ public:
         write_tensor(tensor, offset, size);
     }
 
+    virtual bool layout_only() const { return false; }
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
