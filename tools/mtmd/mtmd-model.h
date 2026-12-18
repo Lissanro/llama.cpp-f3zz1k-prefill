@@ -57,7 +57,8 @@ enum resize_algo {
     RESIZE_ALGO_BICUBIC_PILLOW,
     RESIZE_ALGO_LANCZOS,
 
-    RESIZE_ALGO_FLAG_TORCH = 1 << 8,
+    RESIZE_ALGO_FLAG_TORCH  = 1 << 8,
+    RESIZE_ALGO_FLAG_OPENCV = 1 << 9,
 };
 
 // Padding style for img_tool::resize
