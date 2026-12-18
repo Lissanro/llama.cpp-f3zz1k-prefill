@@ -569,6 +569,11 @@ struct common_params : common_params_disk_cache { // fork: disk-cache fields liv
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
+    enum llama_cvec_mode control_vector_mode = LLAMA_CVEC_MODE_ADD; // control vector application mode
+    std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
+    std::string decensor_dir;                   // optional cache directory override for --decensor
+    std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
+    float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
@@ -1297,8 +1302,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 
 struct common_control_vector_data {
     int n_embd;
+    int n_dir;   // number of directions per layer (1 for additive, >= 1 for projection)
+    float scale; // linear scale already applied to the data (projection mode)
 
-    // stores data for layers [1, n_layer] where n_layer = data.size() / n_embd
+    // stores data for layers [1, n_layer] where n_layer = data.size() / (n_embd * n_dir)
     std::vector<float> data;
 };
 
@@ -1311,7 +1318,7 @@ struct common_control_vector_load_info {
 // Load control vectors, scale each by strength, and add them together.
 // Direction layer indices must be in [1, n_layer].
 // On error, returns {-1, empty}
-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer);
+common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer, enum llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD);
 
 //
 // Split utils

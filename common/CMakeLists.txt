@@ -61,6 +61,8 @@ add_library(${TARGET}
     ${LLAMA_COMMON_FORK_SOURCES} # fork
     arg.cpp
     arg.h
+    decensor.cpp
+    decensor.h
     base64.hpp
     chat-auto-parser-generator.cpp
     chat-auto-parser-helpers.cpp
