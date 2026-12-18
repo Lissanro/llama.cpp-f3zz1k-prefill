@@ -432,6 +432,21 @@
         const uint64_t np = llama_model_n_params(model_tgt);
         h = auto_hash_mix(h, (int32_t) (sz & 0xFFFFFFFFu)); h = auto_hash_mix(h, (int32_t) (sz >> 32));
         h = auto_hash_mix(h, (int32_t) (np & 0xFFFFFFFFu)); h = auto_hash_mix(h, (int32_t) (np >> 32));
+        // freeweights decensor identity (folded into fp_model, not a separate persisted field):
+        // the projection rewrites the residual stream feeding every layer past the first projected
+        // one, so prefix K/V differ from a stock run at depth and a cross-mode restore mixes
+        // unprojected cached rows with projected computation. The projection is a stateless pure
+        // function of the activations, so identical spec+strength yields identical K/V and keeps
+        // restoring fine; a differing spec, strength or path must split the store. An empty spec
+        // (stock run) contributes nothing, keeping fp_model and the byte-frozen sidecars identical
+        // to the pre-decensor layout.
+        if (!params_base.decensor_spec.empty()) {
+            for (const char * p = params_base.decensor_spec.c_str(); *p; ++p) {
+                h ^= (uint64_t) (unsigned char) *p; h *= 0x100000001b3ULL;
+            }
+            uint32_t ds; std::memcpy(&ds, &params_base.decensor_strength, sizeof(ds));
+            h = auto_hash_mix(h, (int32_t) ds);
+        }
 
         fp.fp_model       = h;
         fp.fp_n_vocab     = (uint32_t) llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));

@@ -140,7 +140,7 @@ static inline slot_meta_features slot_meta_features_for(uint32_t version) {
 // (positions are baked into the saved state), silently corrupts, so cache_type_k/v
 // and rope_scale are NOT optional.
 struct model_fp {
-    uint64_t fp_model      = 0; // hash of llama_model_desc + size + n_params (+ n_embd/n_layer)
+    uint64_t fp_model      = 0; // hash of llama_model_desc + size + n_params (+ n_embd/n_layer), plus the freeweights decensor spec+strength when one is active (see auto_compute_fingerprint: a projected run computes different prefix K/V at depth, so it must not share a store with a stock run or with a different spec/strength; stock runs hash identically to before)
     uint32_t fp_n_vocab    = 0;
     uint32_t fp_n_ctx_train= 0;
     uint32_t fp_n_embd     = 0;
