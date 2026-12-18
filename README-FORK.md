@@ -205,6 +205,32 @@ the `cold` prompt node, the reclaim save and the 60 s idle save. Add `--metrics`
 
 ---
 
+## Runtime projection control vectors and `--decensor`
+
+Carried from [freeweights](https://github.com/JakeATX/freeweights.git) by Jake K. (Modified
+Apache 2.0, Source-Available; ported onto this tree by hand, logic preserved): control vectors
+that are **orthogonal projections** in residual space instead of additive biases, plus a
+portable refusal-basis extractor (`--decensor`) that runs once per model against the already
+loaded weights and caches a 200 KiB - 1.3 MiB GGUF map, reused across quantizations.
+
+| Flag | Default | What it does |
+|------|---------|--------------|
+| `--control-vector-mode` / `--cvec-mode` | `add` | How `--control-vector` files apply: `add` (`x <- x + v`), `project` (`x <- x - s * sum_j (x.d_j) d_j`, directions are Gram-Schmidt-orthonormalized per layer at apply time), `project-pos` (only the positively aligned component is removed). |
+| `--decensor [SPEC]` | off (bare flag = `auto`) | `auto`: extract the refusal basis once and cache it by model hash; `pull[:FAMILY]`: try a HF repo first; `hf:REPO:FILE`: pull an explicit map; `PATH.gguf`: load a local map. |
+| `--decensor-strength SCALE` | 1.0 | Linear scale on the projected-out component; dial down to keep more boundary behaviour. |
+| `--decensor-dir DIR` | platform cache | Where the extracted maps live. |
+| `--decensor-repo REPO` | (empty) | HF `owner/repo` for `pull`. |
+| `--decensor-calibration FILE` | (empty) | **Fork extension.** JSON `{"harmful": [...], "harmless": [...], "prose": [...]}` (each key optional) overriding the extraction's contrast sets. The extraction is agnostic to what the sets mean - the projected-out directions are the mean activation difference between the two prompt sets, orthogonalized against the protected prose subspace - so a custom file repurposes the machinery for any behavioral contrast. The file's content hash is folded into the map cache key (`<model-hash>-cal<hash>.gguf`), and remote pull is skipped for a custom basis. |
+
+Interaction with the disk cache: the decensor spec, strength and calibration-file content
+are folded into the cache fingerprint (`fp_model`) whenever a spec is active, because the
+projection rewrites the residual stream feeding every layer past the first projected one -
+prefix K/V computed under one projection state are not valid for another. A stock run and
+each distinct decensor configuration get disjoint stores; two runs with identical decensor
+settings restore each other's units normally.
+
+---
+
 ## How to use it
 
 ### Simplest: automatic cache, single server
