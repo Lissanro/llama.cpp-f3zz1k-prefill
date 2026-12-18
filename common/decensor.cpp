@@ -231,6 +231,33 @@ static uint64_t hash_file_u64(const std::string & path) {
     return h.h;
 }
 
+// Process one prompt through the context (DECODE) with the batch-ext API.
+// Returns false and logs on failure; always frees the batch.
+static bool decensor_process_tokens(
+        struct llama_context * ctx,
+        const std::vector<llama_token> & toks,
+        const char * what) {
+    struct llama_batch_ext * ext = llama_batch_ext_init(ctx);
+    if (!ext) {
+        LOG_ERR("decensor: llama_batch_ext_init failed during %s\n", what);
+        return false;
+    }
+    for (llama_token t : toks) {
+        if (llama_batch_ext_add_token(ext, 0, t) < 0) {
+            LOG_ERR("decensor: llama_batch_ext_add_token failed during %s\n", what);
+            llama_batch_ext_free(ext);
+            return false;
+        }
+    }
+    const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, ext);
+    llama_batch_ext_free(ext);
+    if (rc != 0) {
+        LOG_ERR("decensor: llama_process failed during %s\n", what);
+        return false;
+    }
+    return true;
+}
+
 struct CaptureState {
     int32_t n_layer      = 0;
     int32_t n_embd       = 0;
@@ -1091,12 +1118,7 @@ bool common_decensor_apply(
         cap.record_order = first_prompt;
         cap.capture_mid  = capture_mid;
 
-        llama_batch batch = llama_batch_get_one(toks.data(), (int32_t) toks.size());
-        if (llama_decode(ctx, batch) != 0) {
-            LOG_ERR("decensor: llama_decode failed during extraction\n");
-            return false;
-        }
-        return true;
+        return decensor_process_tokens(ctx, toks, "extraction");
     };
 
     for (int32_t m = 0; m < n_modes && ok; ++m) {
@@ -1176,9 +1198,7 @@ bool common_decensor_apply(
         cap.capture_mid  = false;
 
         llama_memory_clear(llama_get_memory(ctx), true);
-        llama_batch batch = llama_batch_get_one(toks.data(), nt);
-        if (llama_decode(ctx, batch) != 0) {
-            LOG_ERR("decensor: llama_decode failed during prose calibration\n");
+        if (!decensor_process_tokens(ctx, toks, "prose calibration")) {
             ok = false;
             break;
         }
