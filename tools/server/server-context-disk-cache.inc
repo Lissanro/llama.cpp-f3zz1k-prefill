@@ -446,6 +446,22 @@
             }
             uint32_t ds; std::memcpy(&ds, &params_base.decensor_strength, sizeof(ds));
             h = auto_hash_mix(h, (int32_t) ds);
+            // a custom calibration set yields a different basis for the same spec+strength,
+            // so its file content is identity as well (hash once per fingerprint computation)
+            if (!params_base.decensor_calibration.empty()) {
+                uint64_t calh = 0xcbf29ce484222325ULL;
+                std::ifstream cfin(params_base.decensor_calibration, std::ios::binary);
+                if (cfin) {
+                    char cbuf[65536];
+                    while (cfin.read(cbuf, sizeof(cbuf)) || cfin.gcount() > 0) {
+                        for (int32_t ci = 0; ci < (int32_t) cfin.gcount(); ++ci) {
+                            calh ^= (uint64_t) (unsigned char) cbuf[ci]; calh *= 1099511628211ULL;
+                        }
+                    }
+                }
+                h = auto_hash_mix(h, (int32_t) (calh & 0xFFFFFFFFu));
+                h = auto_hash_mix(h, (int32_t) (calh >> 32));
+            }
         }
 
         fp.fp_model       = h;

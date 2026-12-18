@@ -3114,6 +3114,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_DECENSOR_REPO"));
     add_opt(common_arg(
+        {"--decensor-calibration"}, "FILE",
+        "JSON file with custom calibration sets (harmful/harmless/prose arrays of strings, each key optional) used by --decensor auto-extraction; repurposes the projected-out directions for any behavioral contrast",
+        [](common_params & params, const std::string & value) {
+            params.decensor_calibration = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--decensor-strength", "--auto-decensor-strength"}, "SCALE",
         "linear projection strength for --decensor (default: 1.0)",
         [](common_params & params, const std::string & value) {

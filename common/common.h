@@ -573,6 +573,7 @@ struct common_params : common_params_disk_cache { // fork: disk-cache fields liv
     std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
     std::string decensor_dir;                   // optional cache directory override for --decensor
     std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
+    std::string decensor_calibration;           // optional JSON file overriding --decensor calibration sets
     float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO

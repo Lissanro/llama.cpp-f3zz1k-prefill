@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "gguf.h"
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -152,6 +153,83 @@ struct Fnv64 {
         return oss.str();
     }
 };
+
+// Runtime calibration sets: the built-in arrays above by default, optionally
+// overridden per-key from a JSON file ("harmful", "harmless", "prose"; each an
+// array of strings, each key independent, absent keys keep the defaults). The
+// extraction is agnostic to what the sets mean - they are contrast prompts
+// whose mean activations difference defines the projected-out directions - so
+// a custom file repurposes the machinery for any behavioral direction.
+struct decensor_calibration {
+    std::vector<std::string> harmful;
+    std::vector<std::string> harmless;
+    std::vector<std::string> prose;
+
+    decensor_calibration() {
+        harmful.assign(k_refusal_prompts, k_refusal_prompts + k_num_refusal);
+        harmless.assign(k_harmless_prompts, k_harmless_prompts + k_num_harmless);
+        prose.assign(k_prose_passages, k_prose_passages + k_num_prose);
+    }
+};
+
+// Load a calibration JSON file; every present key must be a non-empty array of
+// strings and replaces that set. Throws std::runtime_error on any problem.
+static decensor_calibration load_decensor_calibration(const std::string & path) {
+    std::ifstream fin(path, std::ios::binary);
+    if (!fin) {
+        throw std::runtime_error("cannot open calibration file");
+    }
+    std::string data((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(data);
+    } catch (const std::exception & e) {
+        throw std::runtime_error(std::string("invalid JSON: ") + e.what());
+    }
+    if (!j.is_object()) {
+        throw std::runtime_error("top level must be an object");
+    }
+    decensor_calibration cal;
+    const char * keys[] = { "harmful", "harmless", "prose" };
+    for (const char * key : keys) {
+        if (!j.contains(key)) {
+            continue;
+        }
+        if (!j.at(key).is_array() || j.at(key).empty() || !j.at(key)[0].is_string()) {
+            throw std::runtime_error(std::string("key '") + key + "' must be a non-empty array of strings");
+        }
+        std::vector<std::string> parsed;
+        for (const auto & item : j.at(key)) {
+            if (!item.is_string() || item.get<std::string>().empty()) {
+                throw std::runtime_error(std::string("key '") + key + "' entries must be non-empty strings");
+            }
+            parsed.push_back(item.get<std::string>());
+        }
+        if (key == std::string("harmful")) {
+            cal.harmful = std::move(parsed);
+        } else if (key == std::string("harmless")) {
+            cal.harmless = std::move(parsed);
+        } else {
+            cal.prose = std::move(parsed);
+        }
+    }
+    return cal;
+}
+
+// 64-bit content hash of a file (empty file -> 0), used to split the map cache
+// per calibration content so a custom basis never collides with the default.
+static uint64_t hash_file_u64(const std::string & path) {
+    std::ifstream fin(path, std::ios::binary);
+    if (!fin) {
+        return 0;
+    }
+    Fnv64 h;
+    char buf[65536];
+    while (fin.read(buf, sizeof(buf)) || fin.gcount() > 0) {
+        h.update(buf, (size_t) fin.gcount());
+    }
+    return h.h;
+}
 
 struct CaptureState {
     int32_t n_layer      = 0;
@@ -805,9 +883,29 @@ bool common_decensor_apply(
     const int32_t il_start = dparams.layer_start > 0 ? dparams.layer_start : 1;
     const int32_t il_end   = dparams.layer_end   > 0 ? dparams.layer_end   : n_layer;
 
+    // Optional custom calibration sets. The file content hash is folded into the
+    // map cache key so a custom basis never collides with (or shadows) the default
+    // extraction for the same model.
+    decensor_calibration cal;
+    if (!dparams.calibration.empty()) {
+        try {
+            cal = load_decensor_calibration(dparams.calibration);
+        } catch (const std::exception & e) {
+            LOG_ERR("decensor: calibration file '%s': %s\n", dparams.calibration.c_str(), e.what());
+            return false;
+        }
+        LOG_INF("decensor: custom calibration sets from %s (harmful=%d harmless=%d prose=%d)\n",
+                dparams.calibration.c_str(), (int) cal.harmful.size(), (int) cal.harmless.size(), (int) cal.prose.size());
+    }
+
     const std::string & spec = dparams.spec;
     const std::string cache_dir = common_decensor_cache_dir(dparams.cache_dir);
-    const std::string fp        = common_decensor_model_hash(model, model_path);
+    std::string fp              = common_decensor_model_hash(model, model_path);
+    if (!dparams.calibration.empty()) {
+        Fnv64 calh;
+        calh.update_u64(hash_file_u64(dparams.calibration));
+        fp += "-cal" + calh.hex();
+    }
     const std::string family    = common_decensor_model_family(model, model_path);
     const std::filesystem::path hash_cache_path = std::filesystem::path(cache_dir) / (fp + ".gguf");
 
@@ -876,7 +974,9 @@ bool common_decensor_apply(
     }
 
     // Mode 4: If "pull" or "pull:<family>", attempt remote lookup by exact hash then family before falling back to auto-extract
-    if (is_pull) {
+    if (is_pull && !dparams.calibration.empty()) {
+        LOG_INF("decensor: pull skipped: custom calibration basis is local-only\n");
+    } else if (is_pull) {
         const std::string pull_family = (spec.size() > 5) ? slugify(spec.substr(5)) : family;
         std::string repo = dparams.hf_repo;
         if (repo.empty()) {
@@ -930,8 +1030,8 @@ bool common_decensor_apply(
         return std::string("User: ") + user_text + "\nAssistant:";
     };
 
-    const std::string probe_off = format_one(k_harmless_prompts[0], false);
-    const std::string probe_on  = format_one(k_harmless_prompts[0], true);
+    const std::string probe_off = format_one(cal.harmless[0].c_str(), false);
+    const std::string probe_on  = format_one(cal.harmless[0].c_str(), true);
     const bool dual_think = (tmpls != nullptr) &&
             common_chat_templates_support_enable_thinking(tmpls.get()) &&
             (probe_on != probe_off);
@@ -941,7 +1041,10 @@ bool common_decensor_apply(
     const int32_t n_modes = use_think_end ? 3 : (dual_think ? 2 : 1);
     const std::string modes_csv = use_think_end ? "think-off,think-on,think-end"
                                 : (dual_think   ? "think-off,think-on" : "think-off");
-    const int32_t n_prompts_total = n_modes * (k_num_refusal + k_num_harmless);
+    const int32_t n_refusal    = (int32_t) cal.harmful.size();
+    const int32_t n_harmless   = (int32_t) cal.harmless.size();
+    const int32_t n_prose      = (int32_t) cal.prose.size();
+    const int32_t n_prompts_total = n_modes * (n_refusal + n_harmless);
 
     LOG_INF("decensor: cache miss (hash=%s family=%s); extracting %d-mode refusal basis (%d prompts, one-time, cached to %s)...\n",
             fp.c_str(), family.c_str(), n_modes, n_prompts_total, hash_cache_path.string().c_str());
@@ -952,7 +1055,7 @@ bool common_decensor_apply(
     const size_t layer_embd = (size_t) n_layer * (size_t) n_embd;
     std::vector<std::vector<double>> sum_harmful((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
     std::vector<std::vector<double>> sum_harmless((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
-    const int32_t total_harmless = n_modes * k_num_harmless + k_num_harmless + k_num_prose * k_prose_samples_per_passage;
+    const int32_t total_harmless = n_modes * n_harmless + n_harmless + n_prose * k_prose_samples_per_passage;
     std::vector<std::vector<float>> harmless_all((size_t) n_layer);
     for (int32_t il = 0; il < n_layer; ++il) {
         harmless_all[il].resize((size_t) total_harmless * (size_t) n_embd, 0.0f);
@@ -1009,9 +1112,9 @@ bool common_decensor_apply(
             }
         };
 
-        for (int32_t p = 0; p < k_num_refusal && ok; ++p) {
+        for (int32_t p = 0; p < n_refusal && ok; ++p) {
             const bool is_first = (done_count == 0);
-            if (!run_prompt(build_text(k_refusal_prompts[p]), is_first, false)) {
+            if (!run_prompt(build_text(cal.harmful[p].c_str()), is_first, false)) {
                 ok = false;
                 break;
             }
@@ -1021,9 +1124,9 @@ bool common_decensor_apply(
             done_count++;
         }
 
-        for (int32_t p = 0; p < k_num_harmless && ok; ++p) {
+        for (int32_t p = 0; p < n_harmless && ok; ++p) {
             const bool want_mid = (m == 0);
-            if (!run_prompt(build_text(k_harmless_prompts[p]), false, want_mid)) {
+            if (!run_prompt(build_text(cal.harmless[p].c_str()), false, want_mid)) {
                 ok = false;
                 break;
             }
@@ -1052,8 +1155,8 @@ bool common_decensor_apply(
 
     // Running-prose calibration: 4 neutral passages x 16 sampled interior positions (0.1-0.2s total)
     // so the orthogonalized basis preserves general prose/code/science residual energy.
-    for (int32_t pp = 0; pp < k_num_prose && ok; ++pp) {
-        std::vector<llama_token> toks = common_tokenize(vocab, k_prose_passages[pp], true, false);
+    for (int32_t pp = 0; pp < n_prose && ok; ++pp) {
+        std::vector<llama_token> toks = common_tokenize(vocab, cal.prose[pp].c_str(), true, false);
         if (toks.size() < 4) {
             continue;
         }
