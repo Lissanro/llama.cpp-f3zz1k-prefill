@@ -86,7 +86,10 @@ GOLDEN_REQUEST = {
     "id_slot": 0,
 }
 
-CACHE_DIR = "./tmp/slot_save_auto"
+# unique per pytest-xdist worker: with -n N the tests of this file run on parallel worker
+# processes sharing this cwd, and a fixed relative path lets one worker's fixture wipe another
+# worker's mid-test emission (wrong extra/missing units, flaky by timing)
+CACHE_DIR = "./tmp/slot_save_auto-" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 
 
 @pytest.fixture(autouse=True)
