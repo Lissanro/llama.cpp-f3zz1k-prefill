@@ -12,7 +12,7 @@ from utils import *
 # tinygemma3 vision dummy, each restore against a cold prefill on the restoring side, by the restore log line and
 # the counters. A media unit stays tied to its projector (fp_mmproj), which test_slot_save_auto.py covers.
 
-CACHE_DIR = "./tmp/slot_save_mmproj_identity"
+CACHE_DIR = "./tmp/slot_save_mmproj_identity" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 TEXT = "Tell me a very long story about a dog named Spot. " * 4
 
 

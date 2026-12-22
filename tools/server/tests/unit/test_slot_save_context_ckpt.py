@@ -54,7 +54,7 @@ def parse_meta(path: str):
     }
 
 
-CACHE_DIR = "./tmp/slot_save_context_ckpt"
+CACHE_DIR = "./tmp/slot_save_context_ckpt" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 
 IDLE_SECONDS = 2
 

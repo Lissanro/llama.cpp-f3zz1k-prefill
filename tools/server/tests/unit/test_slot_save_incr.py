@@ -30,7 +30,7 @@ P2A = BASE + TAIL_A
 P2B = BASE + TAIL_B
 
 
-CACHE_DIR = "./tmp/slot_save_incr"
+CACHE_DIR = "./tmp/slot_save_incr" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 
 IDLE_SECONDS = 2
 

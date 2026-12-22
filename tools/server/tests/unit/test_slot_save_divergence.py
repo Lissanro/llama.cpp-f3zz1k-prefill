@@ -37,7 +37,7 @@ def _default_models_dir() -> str:
 
 MODELS_DIR = _default_models_dir()
 TEMPLATES_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "models", "templates"))
-CACHE_DIR = "./tmp/slot_save_divergence"
+CACHE_DIR = "./tmp/slot_save_divergence" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 B = 16
 TURNS = 6
 N_GEN = 24

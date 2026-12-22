@@ -29,8 +29,8 @@ def _default_models_dir() -> str:
 
 
 MODELS_DIR = _default_models_dir()
-CACHE_DIR = "./tmp/slot_save_draft"
-CACHE_DIR_COLD = "./tmp/slot_save_draft_cold"
+CACHE_DIR = "./tmp/slot_save_draft" + os.environ.get("PYTEST_XDIST_WORKER", "main")
+CACHE_DIR_COLD = "./tmp/slot_save_draft_cold-" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 IDLE_SECONDS = 2
 
 BASE = [((i * 7) % 100) + 10 for i in range(64)]

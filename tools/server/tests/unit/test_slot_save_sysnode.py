@@ -29,7 +29,7 @@ from utils import *
 MODELS_DIR = os.environ.get("LLAMA_TEST_MODELS_DIR", "") or os.path.normpath(os.path.join(
     os.path.dirname(os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")), "..", "tests", "test-models"))
 TEMPLATES_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "models", "templates"))
-CACHE_DIR = "./tmp/slot_save_sysnode"
+CACHE_DIR = "./tmp/slot_save_sysnode" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 B = 16
 TOL = 2e-3
 

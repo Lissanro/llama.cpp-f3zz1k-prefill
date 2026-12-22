@@ -31,7 +31,7 @@ def _default_models_dir() -> str:
 
 
 MODELS_DIR = _default_models_dir()
-CACHE_DIR = "./tmp/slot_save_nodelta"
+CACHE_DIR = "./tmp/slot_save_nodelta" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 IDLE_SECONDS = 2
 
 SLOT_META_MAGIC = 0x544D4B4C  # "LKMT", LE

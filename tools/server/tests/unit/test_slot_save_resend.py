@@ -39,7 +39,7 @@ def _default_models_dir() -> str:
 
 
 MODELS_DIR = _default_models_dir()
-CACHE_DIR = "./tmp/slot_save_resend"
+CACHE_DIR = "./tmp/slot_save_resend" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 B = 16
 PROMPT = [((i * 7) % 100) + 10 for i in range(150)]
 TAIL = [((i * 11) % 100) + 10 for i in range(40)]

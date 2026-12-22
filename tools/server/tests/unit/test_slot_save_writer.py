@@ -29,7 +29,7 @@ def _default_models_dir() -> str:
 
 
 MODELS_DIR = _default_models_dir()
-CACHE_DIR = "./tmp/slot_save_writer"
+CACHE_DIR = "./tmp/slot_save_writer" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 B = 16
 IDLE = 1
 SLOT_META_MAGIC = 0x544D4B4C  # "LKMT"

@@ -13,7 +13,7 @@ server = ServerPreset.tinyllama2()
 # auto-cache save, shorter exact-prefix auto-*.bin snapshots are deleted to reclaim disk. Manual
 # saves, pinned snapshots and snapshots that still parent a live delta are never compacted.
 
-CACHE_DIR = "./tmp/slot_save_compact"
+CACHE_DIR = "./tmp/slot_save_compact" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 
 SLOT_META_MAGIC = 0x544D4B4C  # "LKMT", LE
 SLOT_META_TOKS_OFF = 104      # offset of the trailing-token-count u32 in the header
