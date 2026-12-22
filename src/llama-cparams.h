@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -67,6 +68,8 @@ struct llama_cparams {
 
     // kv_offload_devices resolved to physical GPU devices (CPU skipped); empty = follow the layer distribution
     std::vector<ggml_backend_dev_t> kv_devices;
+
+    std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host

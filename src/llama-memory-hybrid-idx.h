@@ -41,6 +41,9 @@ public:
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
+                            /* K/V of the sparse attention layers in a mapped file in this dir */
+               const char * attn_mmap_dir = nullptr,
+    const layer_filter_cb & filter_attn_mmap = nullptr,
     // devices to place the caches on when offload is set; empty follows the layer distribution
     const std::vector<ggml_backend_dev_t> & kv_devices = {});
 
