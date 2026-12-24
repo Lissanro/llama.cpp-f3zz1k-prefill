@@ -181,9 +181,8 @@ the `cold` prompt node, the reclaim save and the 60 s idle save. Add `--metrics`
 | `--slot-save-on-reclaim` | on | Save a slot's conversation before a request from a different conversation takes the slot. `--no-slot-save-on-reclaim` turns it off. |
 | `--slot-save-prefill-interval N` | 0 (off) | While a prompt prefills, publish a checkpoint every `N` tokens, so an interrupted long prefill resumes from the last one. Must be 0 or at least `--slot-save-block`. Pair it with `--slot-save-trailing` (or `--slot-save-incremental`) and a higher `--slot-save-max-count`. |
 
-> `--slot-save-compact` still parses as a deprecated alias for `--slot-save-trailing 1`; the old
-> default-ON compaction silently deleted useful snapshots, so compaction is opt-in through
-> `--slot-save-trailing` now.
+> Compaction is opt-in: `--slot-save-compact` parses as a deprecated alias for
+> `--slot-save-trailing 1`.
 
 > **Eviction is opt-in.** Plain `--slot-save-path` (manual `/slots` save, upstream behaviour)
 > never deletes anything. The bounded LRU store only runs when `--slot-save-auto` owns the
@@ -233,8 +232,8 @@ Both are off by default and produce token-identical output.
 - `GGML_SCHED_PREFETCH_EXPERTS=1` - prefetches each layer's experts on a second CUDA stream so the
   uploads overlap compute. Carried from Anirban Kar's expert-prefetch work
   ([thecodacus/llama.cpp](https://github.com/thecodacus/llama.cpp), `fable5/prefetch-experts`
-  branch), merged through F3zz1k's `main-patched`; this fork re-ported its trigger into mainline's
-  scheduler after upstream #29943 moved selective expert copying to user code.
+  branch); its trigger is wired into mainline's scheduler, which took over selective expert
+  copying from user code in upstream #29943.
 
 ---
 
@@ -365,6 +364,9 @@ Merges into `prefill`, post-merge survival checks and the gates before publishin
 cmake -B build -DGGML_NATIVE=ON          # add your backend, e.g. -DGGML_CUDA=ON / -DGGML_SYCL=ON
 cmake --build build --target llama-server -j
 ```
+
+Or run `./build.sh` for the whole set - the UI assets, the serving binaries and this fork's test
+binaries. Machine-specific settings go in an untracked `./build.env` (see `build.env.example`).
 
 ### Quick built-in checks
 

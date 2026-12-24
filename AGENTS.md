@@ -76,8 +76,8 @@ Survival checks, in order, before any build is trusted:
   `--slot-save-*` flag may disappear.
 - `./build.sh`, the helper ctests and `test-chat`, then the server pytest suites
   (`tools/server/tests/unit/test_slot_save*.py`, `unit/test_prefill_external.py`) on the CPU
-  backend; a full `test-backend-ops` sweep on CPU is cheap insurance. Semantic breaks surface as
-  behavior the unit tests cannot see - only the pytest suites catch lost restore sites or nodes.
+  backend; a full `test-backend-ops` sweep on CPU is cheap insurance. The pytest suites are the
+  net for lost restore sites and nodes - the kind of break the unit tests cannot observe.
 - Push `public/prefill` only after all of the above passes; a merged-but-unverified tree stays
   local.
 
@@ -104,10 +104,12 @@ cmake target list:
 ./build.sh
 ```
 
-`./build.sh` is a local convenience script and is not committed here; if it is absent, configure
-per [docs/build.md](docs/build.md) with the backend you need (e.g. `-DGGML_CUDA=ON`). Do not run a
-bare `cmake --build` for the full build against a stale or foreign cache - it yields broken partial
-builds. Targeted incremental rebuilds of specific targets after a source change are fine:
+Machine-specific settings (backend, compiler paths, `-j`, the target list) go in an untracked
+`./build.env` beside it - see `build.env.example` - which it sources when present. To configure
+by hand instead, follow [docs/build.md](docs/build.md) with the backend you need (e.g.
+`-DGGML_CUDA=ON`). Do not run a bare `cmake --build` for the full build against a stale or
+foreign cache - it yields broken partial builds. Targeted incremental rebuilds of specific
+targets after a source change are fine:
 
 ```bash
 cmake --build build --config Release -j --target test-chat test-slot-meta test-auto-hash test-server-tokens
