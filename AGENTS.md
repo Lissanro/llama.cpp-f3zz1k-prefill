@@ -138,6 +138,27 @@ cd tools/server/tests && ./tests.sh unit/test_slot_save_auto.py
 The prefill path is exercised end-to-end against a live server; see
 [`docs/prefill-continuation.md`](docs/prefill-continuation.md) for the scenario.
 
+### Server pytest environment
+
+The suites need these environment knobs (none are defaults of the harness):
+
+| Variable | Why |
+|----------|-----|
+| `LLAMA_SERVER_TEST_PORT_BASE` | default `8080` is commonly occupied by unrelated services; each xdist worker takes `base + worker*10` ports, so give N workers at least `N*10` free ports (e.g. `19000`). |
+| `PYTEST_WORKERS` | `tests.sh` defaults to `auto` (= every core); a small fixed count is enough and keeps the machine usable. |
+| `LLAMA_CACHE` | model cache directory; the default is `./tmp` *relative to the tests dir*, so every tree re-downloads every test model. Point it at one shared absolute directory and keep it - re-downloading the presets is slow and flaky on constrained links. |
+| `LLAMA_TEST_BACKEND` | `cpu`, `gpu-cuda` or `gpu-sycl`. `test_slot_save_auto.py` freezes emitted `.bin` captures per backend and auto-detects from `libggml-*.so` files next to the server binary; a `BUILD_SHARED_LIBS=OFF` build has none, so the override is required there. |
+| `CUDA_VISIBLE_DEVICES=""` | makes a CUDA-built binary run fully CPU-only; use it whenever the GPUs must stay untouched (it allocates no VRAM at all). |
+
+Example run on CPU with the GPUs left alone:
+
+```bash
+cd tools/server/tests && CUDA_VISIBLE_DEVICES="" PYTEST_WORKERS=8 LLAMA_TEST_BACKEND=cpu \
+  LLAMA_SERVER_TEST_PORT_BASE=19000 \
+  LLAMA_CACHE=/path/to/shared/test-model-cache \
+  ./tests.sh unit/test_slot_save*.py unit/test_prefill_external.py
+```
+
 ---
 
 ## Code conventions
