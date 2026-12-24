@@ -226,8 +226,17 @@ IMG_URL_TRUCK = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/mai
 
 
 def _get_img_base64(url: str) -> str:
+    # Cache the downloaded images: HF downloads are flaky and each test run must not depend on the network.
+    cache_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tmp", "images")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, url.rsplit("/", 1)[-1])
+    if os.path.exists(cache_path):
+        with open(cache_path, "rb") as f:
+            return base64.b64encode(f.read()).decode("utf-8")
     response = requests.get(url)
     response.raise_for_status()  # Raise an exception for bad status codes
+    with open(cache_path, "wb") as f:
+        f.write(response.content)
     return base64.b64encode(response.content).decode("utf-8")
 
 
