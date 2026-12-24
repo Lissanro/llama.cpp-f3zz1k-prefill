@@ -41,35 +41,9 @@ SLOT_META_VERSION_NODE = 3
 
 
 def parse_meta(path: str):
-    """Parse a .meta sidecar (v1 whole snapshot or v3 delta node) per slot_meta_write.
-
-    Returns a dict: version, toks, chain_hash, and (v3 only) parent_id/range_lo/range_hi.
-    A v1 meta reports parent_id=0, range_lo=0, range_hi=len(toks) — the implicit root
-    covering [0, tok_count). Asserts exact EOF (no trailing bytes)."""
-    with open(path, "rb") as f:
-        data = f.read()
-    magic, version = struct.unpack_from("<II", data, 0)
-    assert magic == SLOT_META_MAGIC, f"bad magic in {path}"
-    assert version in (1, 3), f"unexpected .meta version {version} in {path}"
-    tok_count = struct.unpack_from("<I", data, SLOT_META_TOKS_OFF)[0]
-    chain_hash = struct.unpack_from("<Q", data, SLOT_META_TOKS_OFF + 4)[0]
-    off = SLOT_META_TOKS_OFF + 4 + 8  # skip tok_count + chain_hash
-    toks = list(struct.unpack_from(f"<{tok_count}i", data, off))
-    off += 4 * tok_count
-    parent_id, range_lo, range_hi = 0, 0, tok_count
-    if version == SLOT_META_VERSION_NODE:
-        parent_id, range_lo, range_hi = struct.unpack_from("<QII", data, off)
-        off += 16
-    assert off == len(data), f"trailing bytes in {path}"
-    return {
-        "version": version,
-        "toks": toks,
-        "tok_count": tok_count,
-        "chain_hash": chain_hash,
-        "parent_id": parent_id,
-        "range_lo": range_lo,
-        "range_hi": range_hi,
-    }
+    """Parse a .meta sidecar (v1-v8) via the canonical utils.parse_slot_meta, keeping the
+    dict shape these assertions use (whole snapshots report the implicit root range)."""
+    return parse_slot_meta(path)
 
 
 def _metas():
@@ -92,11 +66,11 @@ def _wait_for_metas(n: int, timeout_s: float):
 
 
 def _roots(metas):
-    return [m for m in metas if parse_meta(m)["version"] == 1]
+    return [m for m in metas if not parse_meta(m)["is_node"]]
 
 
 def _deltas(metas):
-    return [m for m in metas if parse_meta(m)["version"] == SLOT_META_VERSION_NODE]
+    return [m for m in metas if parse_meta(m)["is_node"]]
 
 
 def _make_server(incremental: bool, fa: str = "off", n_ctx: int = 512, n_slots: int = 1):
@@ -110,6 +84,11 @@ def _make_server(incremental: bool, fa: str = "off", n_ctx: int = 512, n_slots: 
     s.slot_save_path = CACHE_DIR
     s.slot_save_auto = True
     s.slot_save_incremental = incremental
+    # the prompt-node site arms on a cold spanless prompt (block-aligned n_prompt-1) and adds a
+    # PROMPT-boundary unit this suite does not model; the system-node site does the same for the
+    # chat requests (CONTEXT boundary). These tests target the idle-save chain alone.
+    s.slot_save_node_prompt = "off"
+    s.slot_save_node_system = False
     # compaction is orthogonal to incremental; disable it here so these tests observe the
     # natural save behaviour (a dedicated suite covers compaction on its own).
     s.slot_save_compact = False
@@ -428,6 +407,10 @@ def test_swa_incremental_save_restore(fa):
         s.temperature = 0.0
         s.seed = 42
         s.fa = fa
+        # this suite models the idle-save chain; the mid-prefill node sites would each add a
+        # boundary-forced msg-tail unit the assertions do not account for (see _make_server)
+        s.slot_save_node_prompt = "off"
+        s.slot_save_node_system = False
         return s
 
     # no-cache reference continuation of the full prompt.

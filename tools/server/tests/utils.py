@@ -1141,3 +1141,72 @@ def make_wav(seconds: float = 1.0, rate: int = 16000, freq: float = 440.0) -> by
         w.setframerate(rate)
         w.writeframes(make_pcm16(seconds, rate, freq))
     return buf.getvalue()
+
+
+# Canonical .meta sidecar parser for the auto disk cache (the server writes it in
+# server-disk-cache-common.cpp slot_meta_write; keep the two in lock-step). Layout:
+# header, raw int32 tokens, then optional tails in this order: media (v2/v4), delta-node
+# (v3/v4), msg-meta (v5-v8 = the base version + 4). Decoding the tails by FEATURE (the
+# version-4 subtraction) rather than enumerating versions keeps this one place immune to a
+# future format bump in the same style.
+SLOT_META_MAGIC = 0x544D4B4C  # "LKMT", LE
+SLOT_META_TOKS_OFF = 104      # offset of the trailing-token-count u32 in the header
+
+
+def parse_slot_meta(path: str):
+    with open(path, "rb") as f:
+        data = f.read()
+    magic, version = struct.unpack_from("<II", data, 0)
+    assert magic == SLOT_META_MAGIC, f"bad magic in {path}"
+    assert 1 <= version <= 8, f"unknown .meta version {version} in {path}"
+    has_msg = version >= 5
+    is_node = version in (3, 4, 7, 8)
+    has_media = version in (2, 4, 6, 8)
+    tok_count = struct.unpack_from("<I", data, SLOT_META_TOKS_OFF)[0]
+    chain_hash = struct.unpack_from("<Q", data, SLOT_META_TOKS_OFF + 4)[0]
+    off = SLOT_META_TOKS_OFF + 4 + 8
+    toks = list(struct.unpack_from(f"<{tok_count}i", data, off))
+    off += 4 * tok_count
+    media = []
+    if has_media:
+        fp_mmproj = struct.unpack_from("<Q", data, off)[0]
+        assert fp_mmproj != 0
+        off += 8
+        n_media = struct.unpack_from("<I", data, off)[0]
+        off += 4
+        for _ in range(n_media):
+            start_idx, n_tokens, n_pos, nx, ny, is_audio, id_len = struct.unpack_from("<7I", data, off)
+            off += 28
+            assert id_len > 0
+            media.append({
+                "start_idx": start_idx, "n_tokens": n_tokens, "n_pos": n_pos,
+                "nx": nx, "ny": ny, "is_audio": is_audio,
+                "id": data[off:off + id_len],
+            })
+            off += id_len
+    parent_id, range_lo, range_hi = 0, 0, tok_count
+    if is_node:
+        parent_id, range_lo, range_hi = struct.unpack_from("<QII", data, off)
+        off += 16
+    msg_count, boundary = 0, 0
+    if has_msg:
+        msg_count, boundary = struct.unpack_from("<II", data, off)
+        off += 8
+    assert off == len(data), f"trailing bytes in {path}"
+    return {
+        "version": version, "is_node": is_node, "has_media": has_media, "has_msg": has_msg,
+        "toks": toks, "tok_count": tok_count, "chain_hash": chain_hash, "media": media,
+        "parent_id": parent_id, "range_lo": range_lo, "range_hi": range_hi,
+        "msg_count": msg_count, "boundary": boundary,
+    }
+
+
+def default_models_dir() -> str:
+    """The dummy GGUFs test-llama-archs writes for the generate-models ctest fixture.
+    LLAMA_TEST_MODELS_DIR names that directory; when unset, resolve it next to the server
+    binary under test (<build>/bin/llama-server -> <build>/tests/test-models)."""
+    env = os.environ.get("LLAMA_TEST_MODELS_DIR", "")
+    if env:
+        return env
+    server_bin = os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")
+    return os.path.normpath(os.path.join(os.path.dirname(server_bin), "..", "tests", "test-models"))

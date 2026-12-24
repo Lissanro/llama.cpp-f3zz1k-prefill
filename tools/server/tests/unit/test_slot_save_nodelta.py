@@ -22,15 +22,7 @@ from utils import *
 # The second test is the converse for the memory types that gained state_write_range: the probe
 # must answer YES, parented saves must be v3 deltas, and a fresh instance must compose the chain.
 
-def _default_models_dir() -> str:
-    env = os.environ.get("LLAMA_TEST_MODELS_DIR", "")
-    if env:
-        return env
-    server_bin = os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")
-    return os.path.normpath(os.path.join(os.path.dirname(server_bin), "..", "tests", "test-models"))
-
-
-MODELS_DIR = _default_models_dir()
+MODELS_DIR = default_models_dir()
 CACHE_DIR = "./tmp/slot_save_nodelta" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 IDLE_SECONDS = 2
 
@@ -77,6 +69,9 @@ def _make_server(model: str, log_path: str) -> ServerProcess:
     s.slot_save_path = CACHE_DIR
     s.slot_save_auto = True
     s.slot_save_incremental = True
+    # the prompt-node site arms on a cold spanless prompt (block-aligned n_prompt-1) and adds a
+    # PROMPT-boundary unit this suite does not model; these tests target the idle-save chain alone
+    s.slot_save_node_prompt = "off"
     s.slot_save_block = 16
     s.slot_save_min_tokens = 0
     s.slot_save_context_min_tokens = 0
