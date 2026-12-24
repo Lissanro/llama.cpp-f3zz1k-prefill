@@ -171,7 +171,6 @@ class ServerProcess:
     cache_disk: str | None = None
     cache_disk_max_size: int | None = None
     cache_disk_min_tokens: int | None = None
-    override_kv: str | None = None
     ctx_checkpoints: int | None = None   # --ctx-checkpoints; None = server default
     no_cache_idle_slots: bool = False
     no_kv_unified_preempt: bool = False
@@ -366,7 +365,11 @@ class ServerProcess:
         if self.debug:
             server_args.append("--verbose")
         if self.override_kv:
-            server_args.extend(["--override-kv", ",".join(self.override_kv)])
+            # accepts a single KEY=TYPE:VALUE string or a list of them (joined for one --override-kv)
+            overrides = self.override_kv
+            if isinstance(overrides, str):
+                overrides = [overrides]
+            server_args.extend(["--override-kv", ",".join(overrides)])
         if self.yarn_orig_ctx is not None:
             server_args.extend(["--yarn-orig-ctx", self.yarn_orig_ctx])
         if self.lora_files:
@@ -427,8 +430,6 @@ class ServerProcess:
             server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
         if self.cache_disk_min_tokens is not None:
             server_args.extend(["--cache-disk-min-tokens", self.cache_disk_min_tokens])
-        if self.override_kv:
-            server_args.extend(["--override-kv", self.override_kv])
         if self.ctx_checkpoints is not None:
             server_args.extend(["--ctx-checkpoints", self.ctx_checkpoints])
         if self.no_cache_idle_slots:
