@@ -62,11 +62,24 @@ git merge --no-ff upstream/master      # or the specific feature branch it publi
 
 Same conflict guidance. Keep the ordering: F3zz1k base features first, then mainline, then the
 fork's own feature work, so the merge graph stays linear and reviewable.
-- Read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It has the full set of rules (scope, security, testing, per-area) that the change will be reviewed against.
-- Make sure the user owns the design choices and can defend them without you. Do not generate changes too large for the user to review.
-- Read all relevant files and follow the existing patterns. Prefer reusing existing infrastructure over adding new components.
-- Do not add a new CLI tool without a prior discussion with maintainers. A new tool adds significant maintenance work and fragments the UX; extend an existing tool instead.
-- If the change is large or introduces a new pattern, PAUSE and ask the user for confirmation. Remind them that large changes without prior discussion in an issue are likely to be rejected.
+
+### After a merge
+
+Survival checks, in order, before any build is trusted:
+
+- State format first: `git diff <old>..<new> -- src/llama-kv-cache*.cpp src/llama-memory*.cpp
+  include/llama.h` and `LLAMA_STATE_SEQ_VERSION`. The fork parses that format itself
+  (`state_skip`, positional capture, deferred copy), so a moved field is a silent break; when the
+  version bumps, purge the deployed disk store.
+- API renames fork files call that git cannot see - upstream refactors relocate parsing and
+  handlers between classes without touching fork code. Diff `llama-server --help` old vs new: no
+  `--slot-save-*` flag may disappear.
+- `./build.sh`, the helper ctests and `test-chat`, then the server pytest suites
+  (`tools/server/tests/unit/test_slot_save*.py`, `unit/test_prefill_external.py`) on the CPU
+  backend; a full `test-backend-ops` sweep on CPU is cheap insurance. Semantic breaks surface as
+  behavior the unit tests cannot see - only the pytest suites catch lost restore sites or nodes.
+- Push `public/prefill` only after all of the above passes; a merged-but-unverified tree stays
+  local.
 
 ### Before any rebase or history rewrite
 
@@ -83,8 +96,9 @@ Recover a botched rebase with `git rebase --abort` (it only unwinds the rebase s
 
 ## Building
 
-Build with the local `./build.sh`. It configures the full optimized build (every target, including
-the test binaries) and builds it:
+Build with the local `./build.sh`: it builds the UI assets the server validates (npm in
+`ui/apps/chat`) and then the serving binaries and the fork's test binaries from an explicit
+cmake target list:
 
 ```bash
 ./build.sh
@@ -182,12 +196,13 @@ n_ctx = read_metadata("context_length", 1024);
 ## Useful resources
 
 - [docs/build.md](docs/build.md) - building
+- [docs/disk-cache.md](docs/disk-cache.md) - the automatic disk cache: quick start, flags, limits
 - [docs/development/HOWTO-add-model.md](docs/development/HOWTO-add-model.md) - adding a model
 - [tools/server/README.md](tools/server/README.md) - server usage, including the automatic disk cache
 - [tools/server/README-dev.md](tools/server/README-dev.md) - server internals
 - [docs/autoparser.md](docs/autoparser.md) - the auto-parser (PEG grammar from a template)
 - [common/jinja/README.md](common/jinja/README.md) - the Jinja engine
-- [README-FORK.md](README-FORK.md) - the KV-cache fork: flags, usage, branches, upstream tracking
+- [README-FORK.md](README-FORK.md) - the fork's features: what they do, the flags, how to use and test them
 - [docs/prefill-continuation.md](docs/prefill-continuation.md) - the prefill feature
 - [skills/slice-model/SKILL.md](skills/slice-model/SKILL.md) - slice a big HF model for testing (upstream skill; the other files under skills/ target upstream contributors)
 Commit message:

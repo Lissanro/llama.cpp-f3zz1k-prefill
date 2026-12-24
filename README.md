@@ -1,13 +1,13 @@
 # llama.cpp
 
-> **🔧 Fork note:** This is a patched fork of upstream llama.cpp based on
-> https://github.com/F3zz1k/llama.cpp/tree/main-patched
-> This prefill branch adds improved prefill support: [docs/prefill-continuation.md](docs/prefill-continuation.md)
-> It also add support for additional models (Kimi K3 including vision support, GigaChat 3.5)
-> Additionally, it adds improved auto disc caching on top of F3zz1k's work (refer to the commit
-> history for details). The original F3zz1k's main-patched branch adds **disk KV caching for
-> recurrent/hybrid models** (Qwen3.6, Qwen3-Next, Mamba, Falcon-H, Jamba, …) and **text-turn
-> caching on `--mmproj` servers**, including an opt-in automatic cross-process prompt cache.
+> **🔧 Fork note:** This is [Lissanro's fork](https://github.com/Lissanro/llama.cpp-f3zz1k-prefill)
+> of [F3zz1k/llama.cpp](https://github.com/F3zz1k/llama.cpp), which patches upstream llama.cpp
+> with **disk KV caching for recurrent/hybrid models** (Qwen3.6, Qwen3-Next, Mamba, Falcon-H,
+> Jamba, …), **text-turn caching on `--mmproj` servers**, and an opt-in automatic cross-process
+> prompt cache. The deployed **`prefill`** branch adds **prefill continuation**
+> ([docs/prefill-continuation.md](docs/prefill-continuation.md)), support for models mainline
+> does not cover (Inkling 1T, GigaChat 3.5, InstellaMoE), further auto disk-cache work (trailing
+> saves, deferred captures, background writer) and projection control vectors with `--decensor`.
 > See **[README-FORK.md](README-FORK.md)** for what it does, the new flags, and how to
 > use/test/update it. Everything below is stock upstream.
 
@@ -36,38 +36,30 @@ The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-or
 
 ## Quick start
 
-## ⚡ This fork — Fable's MoE-offload prefill optimizations
-
-Two **opt-in** optimizations for large MoE models whose experts are offloaded to system RAM
-(`--n-cpu-moe`), found and implemented by Fable. Both are **off by default**, toggled via
-environment variables, and produce **token-identical** output to mainline.
-
-| Env var | What it does |
-| --- | --- |
-| `GGML_CUDA_REGISTER_HOST=1` | Page-locks (pins) the mmap'd CPU expert weights so host→device copies go straight over DMA instead of through the driver's hidden bounce buffer (~6–7 → ~20 GB/s). |
-| `GGML_SCHED_PREFETCH_EXPERTS=1` | Prefetches each layer's experts on a second CUDA stream, so the weight uploads overlap compute instead of stalling the GPU. |
-
-### Benchmark
-
-Measured on an **RTX 3060 12GB** with **Qwen3.6-35B-A3B** (`--n-cpu-moe 26`), prompt-processing at 2048 (`MODEL` = path to your `.gguf`):
+A few options to get `llama.cpp` installed on your machine:
 
 ```bash
-# baseline (patches off):
-./build/bin/llama-bench -m MODEL -ngl 99 -ncmoe 26 -p 2048 -n 0 -r 5 -b 2048 -ub 2048
+# curl
+curl -LsSf https://llama.app/install.sh | sh
 
-# patched (both optimizations on):
-GGML_CUDA_REGISTER_HOST=1 GGML_SCHED_PREFETCH_EXPERTS=1 \
-./build/bin/llama-bench -m MODEL -ngl 99 -ncmoe 26 -p 2048 -n 0 -r 5 -b 2048 -ub 2048
+# powershell
+irm https://llama.app/install.ps1 | iex
 ```
 
-Result: **~1143 → ~1880 t/s** prefill (**+64%**) — same GPU, same settings, token-identical.
+- Visit https://llama.app and follow the instructions
+- Run with Docker - see our [Docker documentation](docs/docker.md)
+- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
+- Build from source by cloning this repository - check out [our build guide](docs/build.md)
 
-Branches: [`fable5/host-register`](https://github.com/thecodacus/llama.cpp/tree/fable5/host-register) (pinning only) · [`fable5/prefetch-experts`](https://github.com/thecodacus/llama.cpp/tree/fable5/prefetch-experts) (both — this branch).
+Once installed:
 
-## Recent API changes
+```sh
+# Download and run a model directly from Hugging Face
+llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
 
-- [Changelog for `libllama` API](https://github.com/ggml-org/llama.cpp/issues/9289)
-- [Changelog for `llama-server` REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+# Launch OpenAI-compatible API server
+llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```
 
 <table align="center">
     <tr>

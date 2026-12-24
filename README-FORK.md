@@ -1,8 +1,12 @@
-# llama.cpp: recurrent-model and mmproj KV caching fork
+# llama.cpp fork: disk KV caching, prefill continuation, projection control vectors
 
-This is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The
-`main-patched` branch is **upstream `master` plus a small set of llama-server patches**
-that make disk KV caching work for model types where it was previously broken or blocked.
+This repository is [Lissanro's fork](https://github.com/Lissanro/llama.cpp-f3zz1k-prefill)
+of [F3zz1k/llama.cpp](https://github.com/F3zz1k/llama.cpp), which is itself a fork of
+[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The deployed branch is
+**`prefill`**: F3zz1k's full KV-cache stack (disk caching that works for recurrent/hybrid
+and multimodal models, where upstream it was broken or blocked) plus this fork's own
+work - prefill continuation, ported projection control vectors with `--decensor`, and the
+Inkling/InstellaMoE model support.
 
 ## How I use it (start here)
 
@@ -12,7 +16,7 @@ at the same directory:
 
 ```bash
 llama-server -m model.gguf -c 32768 -ngl 999 -fa on \
-    --slot-save-path ~/kvcache/shared --slot-save-auto --slot-save-incremental \
+    --slot-save-path ~/kvcache/shared --slot-save-auto --slot-save-trailing 16 \
     --slot-save-max-mb 40960 --metrics
 ```
 
@@ -48,11 +52,10 @@ interrupted response can be resumed without re-prefilling it. See
 
 ## Upstream baseline
 
-`main-patched` currently carries upstream `master` at `1623d8ce` (2026-10-10). The previous
-baseline was `836d57176` (2026-10-03). **This merge crosses an upstream state-file bump
-(`LLAMA_STATE_SEQ_VERSION` 3 -> 4, upstream #28498, which writes the KV rotation after the layer
-count), so every unit in a disk store written by an earlier build is unreadable: purge the store at
-deploy.** Earlier bumps and what an operator has to do are in
+`prefill` carries mainline (`ggml-org/llama.cpp` `master`) at `71cc0a444` (2026-12-21) and the
+whole of F3zz1k's `master`. Whenever a merge raises `LLAMA_STATE_SEQ_VERSION` or changes unit
+naming, every unit in a disk store written by an earlier build is unreadable: purge the store at
+deploy. Past bumps and what an operator has to do are in
 [`docs/kv-cache/README.md`](docs/kv-cache/README.md#engine-state-file-format-bin-and-upstream-version-bumps)
 and the known limits in [`docs/disk-cache.md`](docs/disk-cache.md#known-limits).
 
@@ -139,31 +142,8 @@ Rules that keep it that way:
 - A struct upstream builds with a positional initialiser (`server_context_meta`,
   `server_chat_params`) can only take fork fields at its end; keep them few.
 
-Textual conflicts are no longer the main risk; **silent semantic breaks are**. After each merge:
-
-1. Read upstream's diff of the state format (`git diff <old>..<new> -- src/llama-kv-cache*.cpp
-   src/llama-memory*.cpp include/llama.h`), and check `LLAMA_STATE_SEQ_VERSION`. The fork parses that
-   format itself (`state_skip`, positional capture, deferred copy); the 2026-10-10 merge needed
-   `state_skip` taught the new rotation fields, which only `test-state-skip-positional-*` caught.
-2. Check upstream API renames that fork files use but git cannot see (the 2026-10-10 merge: the chat
-   session refactor, #30210, moved parsing out of `task_params`, changed specialised template
-   handlers to return function pointers, and stopped reading `message_delimiters` on raw
-   `/completion` prompts, which silently removed the system node for them; only
-   `test_slot_save_resend` and `test_slot_save_prefill_ckpt` caught that).
-3. Build CPU and SYCL, run `ctest` and `tools/server/tests/unit/test_slot_save*.py`, and compare with
-   the previous `main-patched` run.
-
-## TODO / not done yet
-
-- **Index mutex.** The internal index mutex is uncontended (single-threaded) and only matters if
-  saving is later threaded.
-- **A CI-sized M-RoPE vision fixture.** The pytest suite covers every cache code path with
-  tinygemma3 (a normal-position vision model); M-RoPE models (Qwen-VL class) are validated
-  on real hardware only. A tiny qwen2-vl GGUF would close that gap in CI.
-
-Full design write-ups (what changed, how it works, and why): see
-[`docs/kv-cache/`](docs/kv-cache/).
-
+Textual conflicts are no longer the main risk; **silent semantic breaks are**. The
+post-merge survival checks are in [AGENTS.md](AGENTS.md) ("After a merge").
 ---
 
 ## The new command-line flags
@@ -184,7 +164,14 @@ the `cold` prompt node, the reclaim save and the 60 s idle save. Add `--metrics`
 | `--slot-save-idle-seconds N` | 60 | Also flush an idle slot to disk after `N` seconds of inactivity, not only when the slot is reused — so a single request survives a restart or is picked up by another instance without waiting for more traffic. `-1` disables. Requires `--slot-save-auto`. |
 | `--slot-save-max-count N` | 0 (unlimited) | Bound the **`--slot-save-auto` cache** to at most `N` snapshots; oldest are deleted first. `0` = unlimited. No effect without `--slot-save-auto`. |
 | `--slot-save-max-mb N` | 0 (unlimited) | Bound the **`--slot-save-auto` cache** to `N` MiB total; oldest deleted first. `0` = unlimited. A single snapshot larger than this is refused (not allowed to wipe the rest). No effect without `--slot-save-auto`. |
-| `--slot-save-incremental` | off | Save a growing conversation as a small delta node chained to its previous snapshot instead of a whole snapshot each time. Every memory type except pure recurrent supports it (see `docs/kv-cache/incremental-disk-cache.md`). Requires `--slot-save-auto`. |
+| `--slot-save-incremental` | off | Save a growing conversation as a small delta node chained to its previous snapshot instead of a whole snapshot each time. Every memory type except pure recurrent supports it (see `docs/kv-cache/incremental-disk-cache.md`). Requires `--slot-save-auto`. For live chat workloads `--slot-save-trailing` is what keeps the newest turn durable; deltas mainly pay off for shared prefixes. |
+| `--slot-save-trailing N` | 0 (off) | Publish a generated tip after every response and wait for publication before the next request, so the newest turn survives a crash; then keep the `N` most recent trailing snapshots of a conversation chain. `N >= 1` compacts smaller exact-prefix whole-root snapshots (the old `--slot-save-compact`); `N >= 2` also keeps the 1-message-behind prompt node. Capture/publication failures retry while the slot holds the state. |
+| `--slot-save-flush-interval N` | 1800 | Minimum seconds between automatic flushes of a slot's KV on task completion. `0` flushes on every completion, `-1` disables the on-completion flush (idle/shutdown sites still apply). Requires `--slot-save-auto`. |
+| `--slot-save-staging-mb N` | 0 | Host memory (MiB) saves may hold between the device copy and the background writer's disk write, so the copy is all a request waits for; a save that does not fit streams when the writer is idle and is dropped (not stalled) when it is full (`llamacpp:auto_cache_dropped` counter). `> 0` enables the background writer and with it `--slot-save-defer`. |
+| `--slot-save-defer` | on | At a save, copy only the side-state (recurrent, sliding window, indexer, compressor) off the device at once and leave positional K/V to be copied while idle - the device copy leaves the request's time to first token. Saved units are byte-identical. Needs `--slot-save-staging-mb > 0`. |
+| `--slot-restore-selective` | on | On hybrid models, let a restore load only what the slot needs: the recurrent state alone when the attention cells are already held, and only the attention cells of a delta chain's inner nodes. `--no-slot-restore-selective` loads every unit whole. |
+| `--slot-save-auto-clean` | on | On low disk space, evict oldest auto-cache snapshots (LRU, tree-aware, pinned excluded) to make room for a new save; disabled, the server halts and retries until space is freed. Either way a save is never skipped silently. |
+| `--slot-save-image-boundary` | off | Additionally persist a whole snapshot of the pre-image text of a media prompt, so a resend with a different image restores the shared prefix on whole-prefix-only models (SWA/FULL/RS/recurrent). At most one extra snapshot per prompt. |
 | `--slot-save-context-min-tokens N` | 4096 | Whole-save a shared preamble (system prompt, tools, RAG) once, mid-prefill, as a base that later chats restore. The floor is `max(--slot-save-block, N)`. |
 | `--slot-restore-min-tokens N` | 0 | Skip a disk restore whose verified prefix is shorter than `N` tokens and re-prefill instead. `0` always restores. |
 | `--slot-save-node-system` | on | Node at the end of the system prompt (with tools and the template's own preamble, found by rendering the chat template, for every template) while a cold prompt prefills; a request carrying only a system prompt caches all of it. `--no-slot-save-node-system` turns it off. |
@@ -192,7 +179,11 @@ the `cold` prompt node, the reclaim save and the 60 s idle save. Add `--metrics`
 | `--slot-save-node-response` | off | Save the conversation as soon as each response completes, not only on idle, reclaim and shutdown. |
 | `--slot-save-node-tool` | off | Same, only for responses that end in tool calls. |
 | `--slot-save-on-reclaim` | on | Save a slot's conversation before a request from a different conversation takes the slot. `--no-slot-save-on-reclaim` turns it off. |
-| `--slot-save-prefill-interval N` | 0 (off) | While a prompt prefills, publish a checkpoint every `N` tokens, so an interrupted long prefill resumes from the last one. Must be 0 or at least `--slot-save-block`. Pair it with `--slot-save-incremental` and a higher `--slot-save-max-count`. |
+| `--slot-save-prefill-interval N` | 0 (off) | While a prompt prefills, publish a checkpoint every `N` tokens, so an interrupted long prefill resumes from the last one. Must be 0 or at least `--slot-save-block`. Pair it with `--slot-save-trailing` (or `--slot-save-incremental`) and a higher `--slot-save-max-count`. |
+
+> `--slot-save-compact` still parses as a deprecated alias for `--slot-save-trailing 1`; the old
+> default-ON compaction silently deleted useful snapshots, so compaction is opt-in through
+> `--slot-save-trailing` now.
 
 > **Eviction is opt-in.** Plain `--slot-save-path` (manual `/slots` save, upstream behaviour)
 > never deletes anything. The bounded LRU store only runs when `--slot-save-auto` owns the
@@ -231,6 +222,22 @@ settings restore each other's units normally.
 
 ---
 
+## Carried CUDA optimizations for MoE-offloaded experts
+
+For large MoE models whose experts are offloaded to system RAM (`--n-cpu-moe`), two opt-in
+environment variables overlap the host-to-device weight uploads with compute and speed up prefill.
+Both are off by default and produce token-identical output.
+
+- `GGML_CUDA_REGISTER_HOST=1` - page-locks the mapped CPU expert weights so host to device copies
+  go over DMA instead of the driver's bounce buffer. This is an **upstream** flag.
+- `GGML_SCHED_PREFETCH_EXPERTS=1` - prefetches each layer's experts on a second CUDA stream so the
+  uploads overlap compute. Carried from Anirban Kar's expert-prefetch work
+  ([thecodacus/llama.cpp](https://github.com/thecodacus/llama.cpp), `fable5/prefetch-experts`
+  branch), merged through F3zz1k's `main-patched`; this fork re-ported its trigger into mainline's
+  scheduler after upstream #29943 moved selective expert copying to user code.
+
+---
+
 ## How to use it
 
 ### Simplest: automatic cache, single server
@@ -243,6 +250,7 @@ mkdir -p ~/kvcache/mymodel
   -c 262144 -ngl 999 -fa on \
   --slot-save-path ~/kvcache/mymodel \
   --slot-save-auto \
+  --slot-save-trailing 16 \
   --slot-save-max-mb 40960          # 40 GiB budget for this model's snapshots
 ```
 
@@ -306,7 +314,7 @@ state. Details: `docs/kv-cache/03-multimodal-cache.md`.
 
 ### Pinning a snapshot (permanent, never-evicted cache)
 
-*(From the `auto-disk-kvcache-pin` branch; included in `main-patched`.)*
+*(From F3zz1k's `auto-disk-kvcache-pin` branch; carried in `prefill`.)*
 
 When a cap is set, the auto-cache evicts least-recently-used snapshots once `--slot-save-max-count` /
 `--slot-save-max-mb` are exceeded. To keep one snapshot **forever** — e.g. a large fixed
@@ -329,77 +337,23 @@ an instance to it. (The marker is a plain file; no flag or restart needed.)
 
 ## Branches
 
-- **`master`** — mirror of upstream `master`; every patch is cut from here.
-- **`kv-restore-reuse`** — recurrent/hybrid restore primitives (regenerate-from-logits + reusing a disk-restored slot).
-- **`auto-disk-kvcache`** — the above + the opt-in automatic cross-process disk cache (`--slot-save-auto`).
-- **`auto-disk-kvcache-pin`** — `auto-disk-kvcache` + the `.pin` eviction-exempt marker.
-- **`auto-disk-kvcache-mm`** — `auto-disk-kvcache` + full multimodal snapshots (image/audio prompts cached and verified by media identity records) + the per-slot manual `/slots` gate + the test suite.
-- **`l0-fattn-alloc`** — independent SYCL fix: route the flash-attention KV buffer through the Level-Zero device allocator so it isn't mirrored into host RAM under multi-GPU / P2P.
-- **`main-patched`** — the deployed integration: `master` + all the above merged.
+This repository (published as `public`):
 
-Each feature branch is a clean single-purpose delta, meant to be submittable upstream as its own PR (`kv-restore-reuse` and `l0-fattn-alloc` sit directly on `master`; `auto-disk-kvcache` stacks on `kv-restore-reuse`, and the `-pin` / `-mm` branches stack on `auto-disk-kvcache`).
+- **`prefill`** — the deployed branch: F3zz1k's whole KV-cache stack plus this fork's work (prefill
+  continuation, control vectors, extra models). Upstream is merged into it.
 
-## How to keep the fork up to date with upstream
+F3zz1k's single-purpose feature branches (`kv-restore-reuse`, `auto-disk-kvcache*`,
+`l0-fattn-alloc`, his `main-patched` deployment) live on the `upstream`/`origin` remote; this fork
+tracks his `master`, which already integrates them. The remotes of this checkout:
 
-`main-patched` is **never rebased and never force-pushed**. Upstream is merged into it, so every
-deployed release stays reachable and its commit hash keeps meaning the same thing. In this
-checkout `origin` is upstream (`ggml-org/llama.cpp`) and `fork` is this repository.
+| Remote | Points to | Role |
+|---|---|---|
+| `mainline` | `ggml-org/llama.cpp` | the real upstream; new features and fixes land here |
+| `origin` / `upstream` | `F3zz1k/llama.cpp` | the fork base; merge `upstream/master` |
+| `public` | `Lissanro/llama.cpp-f3zz1k-prefill` | this fork, as published |
 
-1. **Branch the refresh off `main-patched`** and merge upstream into it in one merge commit:
-
-   ```bash
-   git fetch origin master
-   git checkout -b merge-upstream-YYYYMMDD main-patched
-   git merge origin/master        # one merge, resolved by hand; rerere stays off
-   ```
-
-2. **Resolve against the PR heads, hunk by hunk.** Where a carried feature also exists as an
-   upstream PR (or as one of our feature branches), use the PR head as the reference for that
-   file, not "ours" or "theirs" wholesale. Upstream refactors in
-   `tools/server/server-context.cpp`, `src/llama-context.cpp` and `src/llama-kv-cache.cpp`
-   relocate code, and a 3-way merge can silently drop a disk-cache hunk or place it in the wrong
-   decode loop (this has caused a segfault). Carried code that upstream has since replaced is
-   dropped deliberately and recorded under "Retired carries" below.
-
-3. **Feature branches are re-merged, not rebased.** A fix that lives on its own branch (for
-   example `sycl-topk-unfilled-slot`, or an upstream PR head we carry) is merged into the refresh
-   branch after the upstream merge, as its own merge commit. Feature branches themselves are
-   brought forward by merging `master` into them when they need it, never by rebasing.
-
-4. **Survival audit**, mandatory before any build is trusted:
-   - every line the previous `main-patched` added over its upstream baseline
-     (`git diff <old-baseline> <old-main-patched>`) still exists in the merged tree, except an
-     explicit allow-list of retired carries;
-   - `llama-server --help` is diffed between the old and the new build: no `--slot-save-*` flag may
-     disappear;
-   - a symbol grep for the carried primitives (`state_write_range`,
-     `LLAMA_STATE_SEQ_FLAGS_NO_CLEAR`, `llama_state_seq_save_file_range`,
-     `llama_state_seq_load_file_ext`, the `.pin` marker, the logits sidecar, the l0-fattn allocator).
-
-5. **Gates**, in order:
-   - CPU build, `ctest`, and the server pytest suite (`tools/server/tests/unit/test_slot_save*.py`),
-     each compared against the previous baseline's known failures rather than expected clean;
-   - the GPU build, then `test-backend-ops test` on one drained card, compared against the
-     previous release's failure list;
-   - per served model: a request through the server, a disk save, a graceful stop, a fresh start and
-     `auto-restore: reused N tokens from disk` in the log, with delta nodes published where the
-     memory type supports them; vision and long-context needle checks where they apply;
-   - speculative decoding (MTP, draft models) t/s with the generated content recorded.
-
-6. **Promote**: fast-forward `main-patched` to the refresh branch, tag it
-   `main-patched-b<N>-<commit>`, and push without force:
-
-   ```bash
-   git checkout main-patched && git merge --ff-only merge-upstream-YYYYMMDD
-   git push fork main-patched merge-upstream-YYYYMMDD
-   ```
-
-   Purge the disk store at deploy whenever the refresh changed the state-file format or the unit
-   naming (see the known limits in `docs/disk-cache.md`).
-
-Never resolve with an octopus merge (several branches in one `git merge`): it cannot resolve
-any conflict. Merge one branch at a time. `docs/kv-cache/` explains what each carried commit
-touches.
+Merges into `prefill`, post-merge survival checks and the gates before publishing: in
+[AGENTS.md](AGENTS.md).
 
 ---
 
