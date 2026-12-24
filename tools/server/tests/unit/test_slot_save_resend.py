@@ -80,6 +80,9 @@ def _server(model: str, incr: bool = False, node_prompt: str | None = "off", cac
     # prompt node, which has its own floor (max(block, min-tokens) = B here)
     s.slot_save_context_min_tokens = 100000
     s.slot_save_idle_seconds = 3600
+    # the on-completion flush would persist a conversation before any reclaim: turn it off so the
+    # reclaim / release units below are written only by the sites this file is about
+    s.slot_save_flush_interval_sec = -1
     s.slot_save_node_prompt = node_prompt
     return s
 

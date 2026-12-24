@@ -107,6 +107,9 @@ def _server(name: str, cache: str | None, log_path: str | None = None, interval=
     s.slot_restore_min_tokens = 0
     s.slot_save_context_min_tokens = 100000   # no system node unless a test asks for one
     s.slot_save_idle_seconds = -1             # no idle flush: the store holds what the prefill wrote
+    s.slot_save_flush_interval_sec = -1       # no on-completion flush either, same reason: a peer that
+                                              # finishes a conversation must not leave its unit for the
+                                              # next phase to restore from
     s.slot_save_node_prompt = node_prompt
     s.slot_save_prefill_interval = interval
     s.slot_save_max_count = max_count
