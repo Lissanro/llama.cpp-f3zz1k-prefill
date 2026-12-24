@@ -249,7 +249,7 @@ def mmproj_server():
     mm_server.temperature = 0.0
     return mm_server
 
-def test_slot_save_rejected_when_slot_holds_image(mmproj_server):
+def test_slot_save_allowed_when_slot_holds_image(mmproj_server):
     server = mmproj_server
     server.start()
 
@@ -266,13 +266,12 @@ def test_slot_save_rejected_when_slot_holds_image(mmproj_server):
     })
     assert res.status_code == 200
 
-    # Saving a slot that holds image tokens must be rejected (HTTP 501,
-    # not_supported_error).
+    # This fork supports saving slots that hold image tokens: media chunks are serialized with their ids and restored as placeholders.
     res = server.make_request("POST", "/slots/1?action=save", data={
         "filename": "mm_slot_image.bin",
     })
-    assert res.status_code != 200
-    assert res.body["error"]["type"] == "not_supported_error"
+    assert res.status_code == 200
+    assert res.body["n_saved"] > 0
 
 
 def test_slot_erase_text_only_on_multimodal(mmproj_server):
