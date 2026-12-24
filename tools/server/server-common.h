@@ -435,6 +435,7 @@ struct server_chat_params {
     // "preamble_end_chars" for it (see server_preamble_cache)
     std::shared_ptr<server_preamble_cache> preamble_cache = nullptr;
     std::string json_schema;
+    bool prompt_hints = true;
 };
 
 // used by /completions endpoint

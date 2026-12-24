@@ -4,6 +4,16 @@
 // markers. The assistant turn opens with the bare "assistant<|role_sep|>\n" generation
 // prompt; the template may append a "<think>" opener and any continuation prefill, so
 // the parser anchors on the bare prompt and re-parses those as reasoning/content.
+namespace {
+
+struct gigachat35_dialect final : common_chat_dialect {
+    const char * name() const override { return "GigaChat3.5"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
 static autoparser::generation_params common_chat_gigachat35_render_inputs(
         const autoparser::generation_params & inputs) {
     auto render_inputs = inputs;
@@ -16,9 +26,9 @@ static autoparser::generation_params common_chat_gigachat35_render_inputs(
     return render_inputs;
 }
 
-common_chat_params common_chat_params_init_gigachat35(
+common_chat_params gigachat35_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
 
     auto render_inputs = common_chat_gigachat35_render_inputs(inputs);
 
@@ -183,4 +193,19 @@ common_chat_params common_chat_params_init_gigachat35(
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_gigachat35(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // GigaChat 3.5: role/message separators with GCML tool calls inside the assistant turn.
+    // Checked before the GigaChatV3 dialect, whose looser detection also matches this template.
+    if (src.find("<|role_sep|>") != std::string::npos &&
+        src.find("<|message_sep|>") != std::string::npos &&
+        src.find("GCML") != std::string::npos &&
+        src.find("tool_calls") != std::string::npos) {
+        return std::make_unique<gigachat35_dialect>();
+    }
+    return nullptr;
 }
