@@ -4136,7 +4136,10 @@
         // chain to the N most recent trailing snapshots. The tip's msg_count is the offset reference;
         // running it on a prompt-boundary or CONTEXT save would take the wrong count and shift every
         // older snapshot's offset by one, mis-placing the chain, so it is gated to the tip here.
-        if (published && !job.is_node && job.boundary == SLOT_BOUNDARY_GENERATED && job.msg_count > 0) {
+        // A text tip (msg_count 0) must still compact: auto_compact_trailing_after_save keeps the
+        // N-1 longest exact prefixes when no message counts are available, and a text-only server
+        // would otherwise leak every shorter whole snapshot.
+        if (published && !job.is_node && job.boundary == SLOT_BOUNDARY_GENERATED) {
             auto_compact_trailing_after_save(fname, *job.toks, job.media, job.msg_count);
         }
         if (published) {
