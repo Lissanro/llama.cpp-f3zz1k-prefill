@@ -27,31 +27,8 @@ SLOT_META_VERSION_NODE = 3
 
 
 def parse_meta(path: str):
-    """Parse a .meta sidecar (v1 whole/partial-root snapshot or v3 delta node)."""
-    with open(path, "rb") as f:
-        data = f.read()
-    magic, version = struct.unpack_from("<II", data, 0)
-    assert magic == SLOT_META_MAGIC, f"bad magic in {path}"
-    assert version in (1, 3), f"unexpected .meta version {version} in {path}"
-    tok_count = struct.unpack_from("<I", data, SLOT_META_TOKS_OFF)[0]
-    chain_hash = struct.unpack_from("<Q", data, SLOT_META_TOKS_OFF + 4)[0]
-    off = SLOT_META_TOKS_OFF + 4 + 8  # skip tok_count + chain_hash
-    toks = list(struct.unpack_from(f"<{tok_count}i", data, off))
-    off += 4 * tok_count
-    parent_id, range_lo, range_hi = 0, 0, tok_count
-    if version == SLOT_META_VERSION_NODE:
-        parent_id, range_lo, range_hi = struct.unpack_from("<QII", data, off)
-        off += 16
-    assert off == len(data), f"trailing bytes in {path}"
-    return {
-        "version": version,
-        "toks": toks,
-        "tok_count": tok_count,
-        "chain_hash": chain_hash,
-        "parent_id": parent_id,
-        "range_lo": range_lo,
-        "range_hi": range_hi,
-    }
+    """Parse a .meta sidecar (v1-v8) via the canonical utils.parse_slot_meta."""
+    return parse_slot_meta(path)
 
 
 CACHE_DIR = "./tmp/slot_save_context_ckpt" + os.environ.get("PYTEST_XDIST_WORKER", "main")
@@ -103,11 +80,11 @@ def _wait_for_metas(n: int, timeout_s: float):
 
 
 def _roots(metas):
-    return [m for m in metas if parse_meta(m)["version"] == 1]
+    return [m for m in metas if not parse_meta(m)["is_node"]]
 
 
 def _deltas(metas):
-    return [m for m in metas if parse_meta(m)["version"] == SLOT_META_VERSION_NODE]
+    return [m for m in metas if parse_meta(m)["is_node"]]
 
 
 def _has_strict_prefix_base(metas) -> bool:
@@ -115,7 +92,7 @@ def _has_strict_prefix_base(metas) -> bool:
     i.e. a shared-context base was written. This is the direct, delta-mechanics-independent definition
     of "a base was written", used to assert the base is absent when there is no user boundary."""
     parsed = [parse_meta(m) for m in metas]
-    roots = [p for p in parsed if p["version"] == 1]
+    roots = [p for p in parsed if not p["is_node"]]
     for r in roots:
         rt = r["toks"]
         for other in parsed:
@@ -151,6 +128,9 @@ def _mk_attn_server(context_min: int = CONTEXT_MIN, restore_min: int = 0):
     s.slot_save_block = BLOCK
     s.slot_save_min_tokens = 0
     s.slot_save_context_min_tokens = context_min
+    # raw /completion prompts are spanless: the prompt-node site would arm at the block-aligned
+    # end of every cold prompt and add a unit these ctx-boundary tests do not model
+    s.slot_save_node_prompt = "off"
     s.slot_restore_min_tokens = restore_min
     s.slot_save_idle_seconds = IDLE_SECONDS
     return s
