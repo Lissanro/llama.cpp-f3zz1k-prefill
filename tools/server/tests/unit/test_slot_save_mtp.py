@@ -400,7 +400,9 @@ def test_mtp_prompt_node_resend(tmp_path, spec):
 
 
 def test_ram_disk_warm_classification(tmp_path):
-    model = os.path.join(os.environ["LLAMA_TEST_MODELS_DIR"], "llama-dense.gguf")
+    model = os.path.join(default_models_dir(), "llama-dense.gguf")
+    if not os.path.isfile(model):
+        pytest.skip(f"{model} not found (set LLAMA_TEST_MODELS_DIR or run the generate-models ctest)")
     s = ServerProcess()
     s.model_hf_repo = None
     s.model_hf_file = None
