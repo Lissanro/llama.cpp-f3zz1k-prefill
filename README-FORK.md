@@ -370,9 +370,10 @@ binaries. Machine-specific settings go in an untracked `./build.env` (see `build
 
 ### Quick built-in checks
 
-The fork adds unit tests for its pure helpers — the `.meta` sidecar parser (including a
-fuzz mode over mutated inputs), the media-aware block chain hashing, and the
-`server_tokens` cell accessors — which run as part of the standard suite:
+The fork adds unit tests for its pure helpers - the `.meta` sidecar parser (including a
+fuzz mode over mutated inputs), the media-aware block chain hashing, the
+`server_tokens` cell accessors, and the projection control-vector application
+(`test-cvec-project`) - which run as part of the standard suite:
 
 ```bash
 ctest --test-dir build --output-on-failure     # unit tests incl. test-slot-meta / test-auto-hash / test-server-tokens
