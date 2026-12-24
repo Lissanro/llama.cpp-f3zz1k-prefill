@@ -81,6 +81,9 @@ def _mk(incremental: bool, compact: bool = True, n_ctx: int = 512, n_slots: int 
     s.slot_save_compact = compact
     s.slot_save_block = 16        # small block so short test prompts clear the boundary
     s.slot_save_min_tokens = 0    # keep the floor at the hash block size
+    # the prompt-node site arms on a cold spanless prompt (block-aligned n_prompt-1) and adds a
+    # PROMPT-boundary unit this suite does not model; these tests target compaction of idle saves
+    s.slot_save_node_prompt = "off"
     s.slot_save_idle_seconds = -1  # rely on the deterministic shutdown flush, not the idle timer
     return s
 
@@ -173,8 +176,10 @@ def test_manual_save_survives_compaction():
     assert res.status_code == 200
     server.stop()
     assert os.path.exists(os.path.join(CACHE_DIR, "keep.bin"))
-    assert os.path.exists(os.path.join(CACHE_DIR, "keep.bin.meta"))
-    assert len(_metas()) == 1  # the auto P1 snapshot
+    assert os.path.exists(os.path.join(CACHE_DIR, "keep.bin.fp"))
+    m1 = _metas()
+    assert len(m1) == 1  # the auto P1 snapshot
+    p1_len = parse_meta(m1[0])["tok_count"]
 
     # session 2: extend to P2; the auto P2 save compacts the auto P1 but spares the manual save.
     server = _mk(incremental=False)
@@ -184,29 +189,29 @@ def test_manual_save_survives_compaction():
 
     # the manual save (a prefix of P2) survives compaction
     assert os.path.exists(os.path.join(CACHE_DIR, "keep.bin")), "a manual save must never be compacted"
-    assert os.path.exists(os.path.join(CACHE_DIR, "keep.bin.meta")), \
-        "a manual save's .meta sidecar must never be compacted"
+    assert os.path.exists(os.path.join(CACHE_DIR, "keep.bin.fp")), \
+        "a manual save's .fp sidecar must never be compacted"
     # exactly one auto snapshot remains (P2); the auto P1 was compacted
     metas = _metas()
     assert len(metas) == 1, "the auto P1 prefix must be compacted, leaving the auto P2"
-    assert parse_meta(metas[0])["tok_count"] > parse_meta(os.path.join(CACHE_DIR, "keep.bin.meta"))["tok_count"]
+    assert parse_meta(metas[0])["tok_count"] > p1_len, "the survivor must be the longer P2 snapshot"
 
 
 # --- (4) incremental mode never compacts (deltas + roots coexist) ----------------
 
 def test_incremental_mode_does_not_compact():
-    """With --slot-save-incremental ON, compaction is a no-op even though P2 strict-extends P1:
-    the base root and the delta node both survive (delta trees manage their own space via LRU
-    and parent/child refcounting, not prefix compaction)."""
+    """--slot-save-trailing is rejected at parse time together with --slot-save-incremental, so
+    an incremental server has no compaction at all: the base root and the delta node both
+    survive (delta trees manage their own space via LRU and parent/child refcounting)."""
     global server
 
-    server = _mk(incremental=True)
+    server = _mk(incremental=True, compact=False)
     server.start()
     _complete(server, P1, n_predict=0)
     server.stop()
     assert len(_metas()) == 1  # P1 root
 
-    server = _mk(incremental=True)
+    server = _mk(incremental=True, compact=False)
     server.start()
     _complete(server, P2, n_predict=4)
     server.stop()
@@ -241,11 +246,11 @@ def test_delta_nodes_and_their_parents_survive_non_incremental_restart():
     p4 = _join(s1, 20)   # p3 is an exact prefix of p4
 
     # build an incremental tree: p1 root + p2 delta (n_predict=0 => snapshots are pure prompts).
-    server = _mk(incremental=True)
+    server = _mk(incremental=True, compact=False)
     server.start()
     _complete(server, p1, n_predict=0)
     server.stop()
-    server = _mk(incremental=True)
+    server = _mk(incremental=True, compact=False)
     server.start()
     _complete(server, p2, n_predict=0)
     server.stop()
