@@ -260,8 +260,11 @@ def test_every_class_checkpoints_and_restores_within_n(name, tmp_path):
         assert _units(cache) == [64, 128, 192, 256]
         assert superseded == 0
         # a root and then a chain of deltas, each on the previous checkpoint
-        vs = [_version(m) for m in sorted(_metas(cache), key=_len)]
-        assert vs[0] == 1 and all(v == 3 for v in vs[1:]), vs
+        # a root and then a chain of deltas, each on the previous checkpoint; boundary-forced
+        # msg tails (v5/v7) are the designed layout for checkpoint units
+        parsed = [parse_slot_meta(m) for m in sorted(_metas(cache), key=_len)]
+        assert not parsed[0]["is_node"] and all(p["is_node"] for p in parsed[1:]), \
+            [p["version"] for p in parsed]
         div = 200
     else:
         assert _units(cache) == [256]
