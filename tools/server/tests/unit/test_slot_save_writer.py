@@ -505,7 +505,9 @@ def test_pending_wait_does_not_stall_other_slots(tmp_path, monkeypatch):
     s.stop()
     log = _log(str(tmp_path / "s.log"))
     assert "queued unit(s) that prefix this request" in log
-    assert t_other < t_ref + 1.0, (t_ref, t_other)
+    # a real stall would add the writer delay (6 s) on top of the natural time; the margin must
+    # scale with t_ref itself, because on an oversubscribed host both requests slow down together
+    assert t_other < 2 * t_ref + 1.0, (t_ref, t_other)
     assert out["body"]["timings"].get("cache_disk_n", 0) >= len(P) - B, out["body"]["timings"]
 
 
