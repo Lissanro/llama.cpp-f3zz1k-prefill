@@ -176,6 +176,9 @@ struct server_slot_disk_cache {
     // the unit behind n_auto_restored_pending: its length, the files on its chain, and 1 = whole state loaded,
     // 2 = side-state only (the slot's positional cells kept)
     uint32_t disk_unit_pending  = 0;
+    // the restored unit's meta boundary (SLOT_BOUNDARY_*), next to its length: a whole PROMPT-boundary
+    // unit inside the prompt is a checkpoint or node cut, so a restore ending there resumes the prefill
+    uint32_t disk_unit_boundary = SLOT_BOUNDARY_GENERATED;
     uint32_t disk_nodes_pending = 0;
     uint8_t  disk_mode_pending  = 0;
 

@@ -1462,8 +1462,9 @@
         uint64_t disk_parent_id = 0;
         uint32_t disk_range_lo  = 0;
         uint32_t disk_range_hi  = 0;
+        uint32_t disk_boundary  = SLOT_BOUNDARY_GENERATED;
         if (!slot_meta_read(cand.state_path, cur_fp.fp_mmproj, disk_fp, disk_toks, disk_media,
-                            &disk_parent_id, &disk_range_lo, &disk_range_hi)) {
+                            &disk_parent_id, &disk_range_lo, &disk_range_hi, nullptr, &disk_boundary)) {
             return 0; // invariant 4
         }
         if (!disk_fp.restore_compatible(cur_fp, !disk_media.empty())) {
@@ -1621,6 +1622,7 @@
             if (r > 0) {
                 auto_touch_unit(cand.state_path);
                 slot.disk_unit_pending  = (uint32_t) disk_toks.size();
+                slot.disk_unit_boundary = disk_boundary;
                 slot.disk_nodes_pending = 1; // only the tip's side-state is read
                 slot.disk_mode_pending  = 2;
                 SLT_INF(slot, "auto-restore: reused %d tokens from disk, side-state only, the slot's own %d positional cells kept (in-memory match was %d, usable %d), file=%s\n",
@@ -1744,6 +1746,7 @@
             auto_touch_unit(node_path);
         }
         slot.disk_unit_pending  = (uint32_t) disk_toks.size();
+        slot.disk_unit_boundary = disk_boundary;
         slot.disk_nodes_pending = (uint32_t) chain.size();
         slot.disk_mode_pending  = 1;
         SLT_INF(slot, "auto-restore: reused %d tokens from disk (in-memory match was %d), file=%s\n",
@@ -5771,16 +5774,18 @@
             // only, so the default behaviour is unchanged): the prompt that was cut short never reached
             // its prompt node. Recognised by (a) this slot still holding all of an unfinished cold
             // prefill, (b) a disk restore of a whole unit (not trimmed) whose length is a multiple of the
-            // interval, which is what a periodic checkpoint is (any other unit ends there only by
-            // coincidence, about once in N/block system nodes, at the cost of one extra node), or
-            // (c) a reuse that already reaches into the last user message, which only a checkpoint
-            // inside it (or a warm slot that prefilled part of it) can give. A warm or RAM reuse that
-            // happens to end on a multiple of N is not a resume.
+            // interval or whose meta marks it a PROMPT-boundary unit (a checkpoint is cut down to a
+            // text-safe position, which need not stay a multiple; a node cut is likewise safe to resume
+            // from: the node and checkpoint arms below skip positions the slot already holds), which is
+            // what a periodic checkpoint is, or (c) a reuse that already reaches into the last user
+            // message, which only a checkpoint inside it (or a warm slot that prefilled part of it) can
+            // give. A warm or RAM reuse that happens to end on a multiple of N is not a resume.
             const int32_t interval = params_base.slot_save_prefill_interval;
             const int32_t user_pos = spans.last_user_message_pos();
             const bool    resumed  = interval > 0 && n_past > 0 && (
                     (cold_prefill_was_open && !restored_now && n_past == n_resident) ||
-                    (restored_now && restored_unit == n_past && n_past % interval == 0) ||
+                    (restored_now && restored_unit == n_past &&
+                        (n_past % interval == 0 || slot.disk_unit_boundary == SLOT_BOUNDARY_PROMPT)) ||
                     (user_pos > 0 && n_past > user_pos));
             const bool    is_cold  = n_past < std::max(B, params_base.slot_save_min_tokens) || resumed;
             if (params_base.slot_save_node_prompt != COMMON_SLOT_SAVE_NODE_PROMPT_OFF) {
@@ -5836,6 +5841,11 @@
                     SLT_INF(slot, "auto-save: %zu prefill checkpoint(s) armed every %d tokens, first at %d (reuse %d of %d)%s\n",
                             slot.ckpt_save_pos.size(), interval, slot.ckpt_save_pos.front(), n_past, n_prompt,
                             resumed ? ", resuming an interrupted prefill" : "");
+                } else if (resumed) {
+                    // a resume with nothing left to checkpoint: the reuse already passed the last
+                    // armed position, so the prefill just continues - log it, the resume happened
+                    SLT_INF(slot, "auto-save: resuming an interrupted prefill, nothing left to checkpoint (reuse %d of %d)\n",
+                            n_past, n_prompt);
                 }
             }
 
