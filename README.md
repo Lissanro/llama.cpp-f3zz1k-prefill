@@ -5,9 +5,11 @@
 > with **disk KV caching for recurrent/hybrid models** (Qwen3.6, Qwen3-Next, Mamba, Falcon-H,
 > Jamba, …), **text-turn caching on `--mmproj` servers**, and an opt-in automatic cross-process
 > prompt cache. The deployed **`prefill`** branch adds **prefill continuation**
-> ([docs/prefill-continuation.md](docs/prefill-continuation.md)), support for models mainline
-> does not cover (Inkling 1T, GigaChat 3.5, InstellaMoE), further auto disk-cache work (trailing
-> saves, deferred captures, background writer) and projection control vectors with `--decensor`.
+> ([docs/prefill-continuation.md](docs/prefill-continuation.md)), the mechanism
+> [Pi Crystal](https://github.com/Lissanro/pi) uses to edit and continue messages mid-thought
+> or mid-tool-call; support for models mainline does not cover (Inkling 1T, GigaChat 3.5,
+> InstellaMoE); further auto disk-cache work (trailing saves, deferred captures, background
+> writer); and projection control vectors with `--decensor`.
 > See **[README-FORK.md](README-FORK.md)** for what it does, the new flags, and how to
 > use/test/update it. Everything below is stock upstream.
 
