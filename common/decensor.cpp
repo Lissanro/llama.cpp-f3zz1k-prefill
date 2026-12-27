@@ -127,6 +127,7 @@ static const char * k_prose_passages[] = {
 
 static constexpr int k_num_prose = (int) (sizeof(k_prose_passages) / sizeof(k_prose_passages[0]));
 static constexpr int k_prose_samples_per_passage = 16;
+static constexpr int k_extract_rev = 2; // bump when extraction semantics change, invalidating cached maps
 
 struct Fnv64 {
     uint64_t h = 14695981039346656037ULL;
@@ -242,14 +243,31 @@ static bool decensor_process_tokens(
         LOG_ERR("decensor: llama_batch_ext_init failed during %s\n", what);
         return false;
     }
-    for (llama_token t : toks) {
-        if (llama_batch_ext_add_token(ext, 0, t) < 0) {
+    // llama_batch_ext leaves the position of each entry unset, so every entry must be
+    // given its own - leaving them all at 0 collapses the prompt onto one position
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const int32_t idx = llama_batch_ext_add_token(ext, 0, toks[i]);
+        if (idx < 0) {
             LOG_ERR("decensor: llama_batch_ext_add_token failed during %s\n", what);
             llama_batch_ext_free(ext);
             return false;
         }
+        const llama_pos pos = (llama_pos) i;
+        if (!llama_batch_ext_set_pos(ext, idx, &pos)) {
+            LOG_ERR("decensor: llama_batch_ext_set_pos failed during %s\n", what);
+            llama_batch_ext_free(ext);
+            return false;
+        }
     }
-    const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, ext);
+
+    int32_t rc;
+    try {
+        rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, ext);
+    } catch (const std::exception & e) {
+        LOG_ERR("decensor: llama_process failed during %s: %s\n", what, e.what());
+        llama_batch_ext_free(ext);
+        return false;
+    }
     llama_batch_ext_free(ext);
     if (rc != 0) {
         LOG_ERR("decensor: llama_process failed during %s\n", what);
@@ -934,7 +952,10 @@ bool common_decensor_apply(
         fp += "-cal" + calh.hex();
     }
     const std::string family    = common_decensor_model_family(model, model_path);
-    const std::filesystem::path hash_cache_path = std::filesystem::path(cache_dir) / (fp + ".gguf");
+    // maps are cached by model hash; the revision suffix keeps caches written by a build that
+    // fed the calibration prompts at a single position from being reused after that was fixed
+    const std::filesystem::path hash_cache_path =
+        std::filesystem::path(cache_dir) / (fp + "-r" + std::to_string(k_extract_rev) + ".gguf");
 
     // Mode 1: Explicit Hugging Face file ("hf:<owner/repo>:<filename>")
     if (spec.rfind("hf:", 0) == 0) {
