@@ -1096,6 +1096,7 @@ bool common_decensor_apply(
 
     LOG_INF("decensor: cache miss (hash=%s family=%s); extracting %d-mode refusal basis (%d prompts, one-time, cached to %s)...\n",
             fp.c_str(), family.c_str(), n_modes, n_prompts_total, hash_cache_path.string().c_str());
+    LOG_INF("decensor: extraction runs inside initialization - the server accepts no requests until it finishes\n");
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t max_tok = std::max<int32_t>(32, std::min<int32_t>((int32_t) llama_n_ubatch(ctx), (int32_t) llama_n_ctx(ctx) - 8));
@@ -1127,6 +1128,25 @@ bool common_decensor_apply(
     bool ok = true;
     int32_t harmless_slot = 0;
     int32_t done_count = 0;
+
+    // Long extractions used to go quiet for minutes at server init. The first completed
+    // prompt gives a per-prompt baseline, then a report about every 5% of the work.
+    const auto t_extract_start = std::chrono::steady_clock::now();
+    const int32_t n_progress_total = n_prompts_total + n_prose;
+    const int32_t progress_every   = std::max<int32_t>(1, n_progress_total / 20);
+
+    auto report_progress = [&]() {
+        if (done_count != 1 && done_count != n_progress_total && done_count % progress_every != 0) {
+            return;
+        }
+        const double sec        = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_extract_start).count();
+        const double per_prompt = sec / (double) done_count;
+        const double eta_sec    = per_prompt * (double) (n_progress_total - done_count);
+        LOG_INF("decensor: extraction progress %d/%d prompts (%.0f%%) in %.1fs, ~%.2fs per prompt, ETA %.0fs\n",
+                done_count, n_progress_total, 100.0 * (double) done_count / (double) n_progress_total,
+                sec, per_prompt, eta_sec);
+        common_log_flush(common_log_main());
+    };
 
     auto run_prompt = [&](const std::string & text, bool first_prompt, bool capture_mid) -> bool {
         std::vector<llama_token> toks = common_tokenize(vocab, text, false, true);
@@ -1171,6 +1191,7 @@ bool common_decensor_apply(
                 sum_harmful[m][idx] += (double) cap.cur_acts[idx];
             }
             done_count++;
+            report_progress();
         }
 
         for (int32_t p = 0; p < n_harmless && ok; ++p) {
@@ -1199,6 +1220,7 @@ bool common_decensor_apply(
                 harmless_slot++;
             }
             done_count++;
+            report_progress();
         }
     }
 
@@ -1207,6 +1229,8 @@ bool common_decensor_apply(
     for (int32_t pp = 0; pp < n_prose && ok; ++pp) {
         std::vector<llama_token> toks = common_tokenize(vocab, cal.prose[pp].c_str(), true, false);
         if (toks.size() < 4) {
+            done_count++;
+            report_progress();
             continue;
         }
         if ((int32_t) toks.size() > max_tok) {
@@ -1242,6 +1266,8 @@ bool common_decensor_apply(
             }
             harmless_slot++;
         }
+        done_count++;
+        report_progress();
     }
     cap.multi_pos.clear();
 

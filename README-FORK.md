@@ -262,7 +262,10 @@ decensor: loaded cached map .../7b0603943b94ae69-r2.gguf (n_dir=3, strength=1.00
 Any other outcome leaves the server running unprojected with a `decensor: ...; continuing without
 it` warning - a bad calibration file, an unreadable map, a map whose dimensions do not match the
 model, or an internal failure during extraction. Check the log for a `decensor:` line naming the
-reason if the behavior looks unprojected.
+reason if the behavior looks unprojected. A cold extraction reports progress after the first
+prompt (which gives the per-prompt baseline) and about every 5% of the prompts, with elapsed time
+and an ETA, and flushes each line - on a large model that is minutes of work with the port still
+closed, so the first ETA line is the earliest sign that anything is happening at all.
 
 ### Authoring a calibration file
 
