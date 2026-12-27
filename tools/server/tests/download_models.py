@@ -74,8 +74,18 @@ def cache_dir():
     return d
 
 
+def split_repo_tag(repo_id):
+    """Strip a trailing quant tag (repo:Q4_0); the server caches by bare repo id."""
+    if ":" in repo_id:
+        repo, tag = repo_id.rsplit(":", 1)
+        if "/" not in tag:
+            return repo, tag
+    return repo_id, None
+
+
 def repo_folder(repo_id):
-    return cache_dir() / ("models--" + repo_id.replace("/", "--"))
+    repo, _ = split_repo_tag(repo_id)
+    return cache_dir() / ("models--" + repo.replace("/", "--"))
 
 
 def read_cached_commit(repo_id):
@@ -110,7 +120,9 @@ def tuple_cached(repo, file):
     if not files:
         return False
     if file is None:
-        return any(p.suffix == ".gguf" for p in files)
+        # a preset-only repo (e.g. the router tests) caches just preset.ini;
+        # the server reaching listening means its referenced models loaded
+        return any(p.suffix == ".gguf" or p.name == "preset.ini" for p in files)
     snap = snapshot_dir(repo, read_cached_commit(repo))
     return any(p.relative_to(snap).as_posix() == file for p in files)
 
