@@ -1118,6 +1118,12 @@ bool common_decensor_apply(
 
     llama_set_eval_callback(ctx, decensor_eval_cb, &cap);
 
+    // the callback holds a pointer to cap - clear it on any exit, including a throw from llama_process
+    struct EvalCbGuard {
+        llama_context * ctx;
+        ~EvalCbGuard() { llama_set_eval_callback(ctx, nullptr, nullptr); }
+    } eval_guard{ ctx };
+
     bool ok = true;
     int32_t harmless_slot = 0;
     int32_t done_count = 0;

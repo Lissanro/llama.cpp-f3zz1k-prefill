@@ -2027,8 +2027,12 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         dp.layer_end     = params.control_vector_layer_end;
         dp.offline       = params.offline;
         dp.is_embedding  = params.embedding;
-        if (!common_decensor_apply(model, lctx, params.model.path, dp)) {
-            COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");
+        try {
+            if (!common_decensor_apply(model, lctx, params.model.path, dp)) {
+                COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");
+            }
+        } catch (const std::exception & e) {
+            COM_WRN("decensor: applying the map failed: %s - continuing without it\n", e.what());
         }
     }
 
