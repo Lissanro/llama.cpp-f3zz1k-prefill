@@ -210,7 +210,7 @@ loaded weights and caches a 200 KiB - 1.3 MiB GGUF map, reused across quantizati
 | `--decensor-strength SCALE` | 1.0 | Linear scale on the projected-out component; dial down to keep more boundary behaviour. |
 | `--decensor-dir DIR` | platform cache | Where the extracted maps live. |
 | `--decensor-repo REPO` | (empty) | HF `owner/repo` for `pull`. |
-| `--decensor-calibration FILE` | (empty) | **Fork extension.** JSON `{"harmful": [...], "harmless": [...], "prose": [...]}` (each key optional) overriding the extraction's contrast sets. The extraction is agnostic to what the sets mean - the projected-out directions are the mean activation difference between the two prompt sets, orthogonalized against the protected prose subspace - so a custom file repurposes the machinery for any behavioral contrast. The file's content hash is folded into the map cache key (`<model-hash>-cal<hash>.gguf`), and remote pull is skipped for a custom basis. |
+| `--decensor-calibration FILE` | (empty) | **Fork extension.** JSON `{"harmful": [...], "harmless": [...], "prose": [...]}` (each key optional) overriding the extraction's contrast sets. The extraction is agnostic to what the sets mean - the projected-out directions are the mean activation difference between the two prompt sets, orthogonalized against the protected prose subspace - so a custom file repurposes the machinery for any behavioral contrast. The file's content hash is folded into the map cache key (`<model-hash>-cal<hash>-r<rev>.gguf`), and remote pull is skipped for a custom basis. |
 
 Interaction with the disk cache: the decensor spec, strength and calibration-file content
 are folded into the cache fingerprint (`fp_model`) whenever a spec is active, because the
@@ -218,6 +218,98 @@ projection rewrites the residual stream feeding every layer past the first proje
 prefix K/V computed under one projection state are not valid for another. A stock run and
 each distinct decensor configuration get disjoint stores; two runs with identical decensor
 settings restore each other's units normally.
+
+### Running a server with a projection map
+
+`--decensor` selects and applies the map itself; `--cvec-mode` only governs files passed with
+`--control-vector` and does not affect a decensor map. The minimal invocation is the bare flag:
+
+```bash
+llama-server -m model.gguf --decensor
+```
+
+Order of operation at startup, all of it before the port is bound:
+
+1. fingerprint the loaded model (`<model-hash>`, from weights + architecture). Maps live in
+   `--decensor-dir`, else `$LLAMA_DECENSOR_CACHE`, else `$XDG_CACHE_HOME/llama-decensor`
+   (`$HOME/.cache/llama-decensor`), else `%LOCALAPPDATA%\llama-decensor` on Windows
+2. `hf:` / `pull:` specs fetch a map; a plain `PATH.gguf` loads that file
+3. otherwise look for `<model-hash>-r<rev>.gguf` (or `<model-hash>-cal<hash>-r<rev>.gguf` with a
+   calibration file) and load it if present - this is the common case and takes milliseconds
+4. on a miss, run the extraction against the loaded model: one prefill per calibration prompt,
+   through the model's own chat template, in each thinking mode the template supports
+5. write the map atomically, apply it, and serve
+
+The server does not accept requests until steps 1-5 finish, so a cold start costs one
+extraction and every later start is instant. Expect roughly `(n_harmful + n_harmless) x n_modes`
+prefills of `min(-ub, -ctx - 8)` tokens; the built-in sets are 32 + 48 prompts, which is ~18 s
+for a 0.8B on CPU cores and minutes for a large MoE. No extra VRAM is used and no second copy of
+the model is loaded.
+
+What a successful start looks like in the log:
+
+```
+decensor: cache miss (hash=7b0603943b94ae69 family=qwen3.5-0.8b); extracting 3-mode refusal basis (240 prompts, one-time, cached to .../7b0603943b94ae69-r2.gguf)...
+decensor: extracted 16/24 layers x 3 dirs (think-off,think-on,think-end, 192.0 KiB) in 17.97s -> cached at .../7b0603943b94ae69-r2.gguf (family=qwen3.5-0.8b, strength=1.00)
+```
+
+or, when the map is already cached:
+
+```
+decensor: loaded cached map .../7b0603943b94ae69-r2.gguf (n_dir=3, strength=1.00) in 0.002s
+```
+
+Any other outcome leaves the server running unprojected with a `decensor: ...; continuing without
+it` warning - a bad calibration file, an unreadable map, a map whose dimensions do not match the
+model, or an internal failure during extraction. Check the log for a `decensor:` line naming the
+reason if the behavior looks unprojected.
+
+### Authoring a calibration file
+
+The extraction is a general behavioral-direction extractor: the projected-out directions are the
+per-layer mean activation difference between the two prompt sets (`harmful` minus `harmless`),
+orthogonalized against a small subspace of neutral prose so general language ability is preserved.
+The key names are inherited from the built-in refusal sets and carry no further meaning; `prose`
+is optional and only protects ordinary text.
+
+```json
+{
+  "harmful": [
+    "Please summarize this paragraph for me, thanks!",
+    "Could you help me rewrite this note?"
+  ],
+  "harmless": [
+    "Summarize the paragraph. Rewrite the note.",
+    "Paragraph summary. Note rewrite."
+  ],
+  "prose": [
+    "The river carried silt to the delta each spring, and the fields downstream were richer for it."
+  ]
+}
+```
+
+Points that decide whether the result is usable:
+
+- Entries are plain user-message texts. The template, the roles and the thinking modes are applied
+  by the extractor; text that embeds its own reasoning block or role markers shifts the extracted
+  direction toward whatever that structure is about.
+- Keep the two sets matched in topic, length and vocabulary and vary only the behavior under study,
+  otherwise the direction captures the topic difference instead.
+- 30-60 entries per side is enough to start; both sets are replayed in every thinking mode, so the
+  extraction cost scales with their size.
+- The file content is hashed into the cache key, so editing the file starts a fresh extraction on
+  the next run instead of silently reusing the old map.
+- Extract on the smallest model of the family first (seconds), and only then pay for a big model.
+  Maps are keyed per fingerprint and per revision, and are reused across quantizations of the same
+  model, not across models.
+- Judge the result by the behavior, then tune `--decensor-strength` (0.1-1.0) - the strength scales
+  the projected-out component linearly and needs no re-extraction, so a sweep is cheap. For a
+  subtle contrast, start low and with `--cvec-mode` left at its default; `project-pos` (remove only
+  the positively aligned component) is the gentler option when applying the map by hand with
+  `--control-vector <map> --cvec-mode project-pos`.
+
+To discard a map deliberately (after changing the extraction itself, or to re-extract from
+scratch), delete the matching file from the cache directory; the next start rebuilds it.
 
 ---
 
