@@ -1296,8 +1296,8 @@ bool common_decensor_apply(
     std::vector<float> basis_buf(layer_stride);
 
     const int32_t k_harmless_pcs = std::max<int32_t>(8, std::min<int32_t>(32, harmless_slot / 4));
-    const double inv_h = 1.0 / (double) k_num_refusal;
-    const double inv_b = 1.0 / (double) k_num_harmless;
+    const double inv_h = 1.0 / (double) n_refusal;
+    const double inv_b = 1.0 / (double) n_harmless;
 
     for (int32_t il : active_layers) {
         for (int32_t m = 0; m < n_modes; ++m) {
