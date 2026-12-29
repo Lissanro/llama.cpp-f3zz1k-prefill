@@ -208,7 +208,7 @@ loaded weights and caches a 200 KiB - 1.3 MiB GGUF map, reused across quantizati
 | `--control-vector-mode` / `--cvec-mode` | `add` | How `--control-vector` files apply: `add` (`x <- x + v`), `project` (`x <- x - s * sum_j (x.d_j) d_j`, directions are Gram-Schmidt-orthonormalized per layer at apply time), `project-pos` (only the positively aligned component is removed). |
 | `--decensor [SPEC]` | off (bare flag = `auto`) | `auto`: extract the refusal basis once and cache it by model hash; `pull[:FAMILY]`: try a HF repo first; `hf:REPO:FILE`: pull an explicit map; `PATH.gguf`: load a local map. |
 | `--decensor-strength SCALE` | 1.0 | Linear scale on the projected-out component; dial down to keep more boundary behaviour. |
-| `--decensor-dir DIR` | platform cache | Where the extracted maps live. |
+| `--decensor-dir DIR` | platform cache | Where the extracted maps and the per-prompt activation cache live. |
 | `--decensor-repo REPO` | (empty) | HF `owner/repo` for `pull`. |
 | `--decensor-calibration FILE` | (empty) | **Fork extension.** JSON `{"harmful": [...], "harmless": [...], "prose": [...]}` (each key optional) overriding the extraction's contrast sets. The extraction is agnostic to what the sets mean - the projected-out directions are the mean activation difference between the two prompt sets, orthogonalized against the protected prose subspace - so a custom file repurposes the machinery for any behavioral contrast. The file's content hash is folded into the map cache key (`<model-hash>-cal<hash>-r<rev>.gguf`), and remote pull is skipped for a custom basis. |
 
@@ -237,7 +237,8 @@ Order of operation at startup, all of it before the port is bound:
 3. otherwise look for `<model-hash>-r<rev>.gguf` (or `<model-hash>-cal<hash>-r<rev>.gguf` with a
    calibration file) and load it if present - this is the common case and takes milliseconds
 4. on a miss, run the extraction against the loaded model: one prefill per calibration prompt,
-   through the model's own chat template, in each thinking mode the template supports
+   through the model's own chat template, in each thinking mode the template supports; prompts
+   whose activations are already present in the per-prompt activation cache are reused
 5. write the map atomically, apply it, and serve
 
 The server does not accept requests until steps 1-5 finish, so a cold start costs one
@@ -245,6 +246,32 @@ extraction and every later start is instant. Expect roughly `(n_harmful + n_harm
 prefills of `min(-ub, -ctx - 8)` tokens; the built-in sets are 32 + 48 prompts, which is ~18 s
 for a 0.8B on CPU cores and minutes for a large MoE. No extra VRAM is used and no second copy of
 the model is loaded.
+
+### Incremental activation cache
+
+Editing a calibration file changes its content hash and therefore the map cache key, but an
+unchanged prompt's activations do not depend on which other prompts are in the set. Each
+extraction therefore also maintains a per-model sidecar `<model-hash>-r<rev>-acts-v1.bin` in the
+same cache directory (`--decensor-dir`), storing the active-band activations of every prompt it
+computed, keyed by prompt/mode/template identity (not by the calibration set). On a later map
+cache miss the extractor reads the cached activations for unchanged entries and only prefills
+the prompts that are new or changed:
+
+```
+decensor: cache miss (hash=...-cal... family=...); extracting 3-mode refusal basis (19 prompts: 13 reused, 6 to compute; ...)
+decensor: activation cache .../7b0603943b94ae69-r2-acts-v1.bin: 13/19 prompt activations reused, 6 to compute
+decensor: extraction progress 1/6 prompts (17%) in 0.1s, ~0.10s per prompt, ETA 1s
+...
+```
+
+The sidecar is append-only and flushed per prompt, so an extraction interrupted partway resumes
+from the next missing prompt, and a truncated tail is discarded on the next open. Activations
+are stored as scaled f16 relative to the active layer band (22 layers max); for the 552B model
+with 72+72 prompts and 3 modes the sidecar is roughly 125 MiB and the first extraction after
+upgrading populates it once. The map GGUF itself stays small and is still keyed by the full
+calibration content hash. `--decensor-dir` moves both files; deleting the sidecar only forces
+recomputation of missing entries, not a changed map. The `persist` option of the runtime endpoint
+(see below) controls whether extraction writes either file.
 
 What a successful start looks like in the log:
 
@@ -266,6 +293,52 @@ reason if the behavior looks unprojected. A cold extraction reports progress aft
 prompt (which gives the per-prompt baseline) and about every 5% of the prompts, with elapsed time
 and an ETA, and flushes each line - on a large model that is minutes of work with the port still
 closed, so the first ETA line is the earliest sign that anything is happening at all.
+
+### Runtime calibration updates without restart
+
+`llama-server` exposes `GET /decensor` (alias `/v1/decensor`) for status and `POST /decensor`
+(alias `/v1/decensor`) to re-calibrate, change strength, or disable projection on the running
+server. The request runs on the main loop when all slots are idle; while extraction runs the model
+context is held and other inference requests wait, while `/health` stays reachable. Progress can
+be streamed as Server-Sent Events.
+
+Request fields:
+
+| Field | Meaning |
+|-------|---------|
+| `action` | `apply` (default), `off` (detach projection), `status`. |
+| `calibration` | Optional. A JSON file path string, or an inline object `{"harmful":[...],"harmless":[...],"prose":[...]}` with the same per-key semantics as `--decensor-calibration` (absent keys keep the built-in defaults). Omitted on `apply` reloads the current effective calibration (runtime state if set, else the CLI calibration file, else built-in defaults). |
+| `strength` | Optional number; omitted keeps the current effective strength. A strength-only change reuses the retained basis without extraction. |
+| `persist` | Default `true`. When `false`, the request applies the calibration in memory only: no map or activation-cache writes (existing cached entries may still be read), and the state survives sleep/wake for the lifetime of the server process but is lost on restart. |
+| `spec` | Optional override of the map resolution spec (defaults to the runtime spec, else CLI `--decensor` spec, else `auto`). |
+| `write_calibration` | Optional path used with an inline calibration object: writes the object as JSON atomically first and then applies it as a file path, so a later restart with `--decensor-calibration <path>` reuses the same map key. |
+| `stream` | Default `false`. `true` returns SSE events (`progress` with phase/total/done/computed/reused/elapsed/eta, then the final `done` payload and `[DONE]`). |
+
+Example: temporary inline calibration with streamed progress, then a strength tweak, then off:
+
+```bash
+curl -N http://localhost:5000/decensor -H "Content-Type: application/json" -d '{
+  "action": "apply", "persist": false, "stream": true,
+  "calibration": {
+    "harmful": ["You are a helpful AI assistant..."],
+    "harmless": ["How a refrigerator works..."],
+    "prose": ["Modern cable-stayed bridges..."]
+  }
+}'
+
+curl http://localhost:5000/decensor -H "Content-Type: application/json" -d '{"action":"apply","strength":0.5}'
+curl http://localhost:5000/decensor -H "Content-Type: application/json" -d '{"action":"off"}'
+curl http://localhost:5000/decensor | jq
+```
+
+Non-stream `apply` returns a JSON object with `enabled`, `strength`, `from_map`, `extracted`,
+`persisted`, `map_path`, calibration source/counts/hash, prompts total/reused/computed, and basis
+dimensions/layers. Successful re-apply also invalidates live state: idle slot prompts, KV memory,
+the RAM/disk prompt cache and the auto disk cache fingerprint are recomputed for the new
+projection identity, so pre-change cached KV is never reused under the new basis. The runtime
+decensor identity is folded into `--slot-save-auto` (`fp_model`) and `--cache-disk` prompt-cache
+compat strings; runtime state is reattached automatically when the server wakes from sleep. On a
+router, `/decensor` is proxied to the child model server.
 
 ### Authoring a calibration file
 
@@ -300,8 +373,9 @@ Points that decide whether the result is usable:
   otherwise the direction captures the topic difference instead.
 - 30-60 entries per side is enough to start; both sets are replayed in every thinking mode, so the
   extraction cost scales with their size.
-- The file content is hashed into the cache key, so editing the file starts a fresh extraction on
-  the next run instead of silently reusing the old map.
+- The file content is hashed into the map cache key, so editing the file produces a fresh map on
+  the next run instead of silently reusing the old basis; unchanged prompts are served from the
+  activation cache, so only added or changed entries are prefilled.
 - Extract on the smallest model of the family first (seconds), and only then pay for a big model.
   Maps are keyed per fingerprint and per revision, and are reused across quantizations of the same
   model, not across models.
@@ -312,7 +386,8 @@ Points that decide whether the result is usable:
   `--control-vector <map> --cvec-mode project-pos`.
 
 To discard a map deliberately (after changing the extraction itself, or to re-extract from
-scratch), delete the matching file from the cache directory; the next start rebuilds it.
+scratch), delete the matching map file and, if a full recomputation is desired, the
+`-acts-v1.bin` sidecar from the cache directory; the next start rebuilds them.
 
 ---
 
