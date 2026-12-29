@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "llama.h"
+#include "decensor.h"
 
 #include <string>
 #include <unordered_set>
@@ -32,6 +33,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_DECENSOR,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -346,6 +348,21 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
+
+    // used by SERVER_TASK_TYPE_DECENSOR
+    struct decensor_req {
+        int32_t action = 0; // 0 apply, 1 off, 2 status
+        std::string spec;
+        bool has_calibration_file = false;
+        std::string calibration_file;
+        bool has_inline_sets = false;
+        common_decensor_sets inline_sets;
+        bool strength_set = false;
+        float strength = 1.0f;
+        bool persist = true;
+        std::string write_calibration;
+    };
+    decensor_req decensor;
 
     server_task() = default;
 
@@ -868,6 +885,20 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+// used by SERVER_TASK_TYPE_DECENSOR: progress events and the final result
+struct server_task_result_decensor : server_task_result {
+    json payload;
+    bool final = false;
+
+    virtual bool is_stop() override {
+        return final;
+    }
+
+    virtual json to_json() override {
+        return payload;
+    }
 };
 
 // used exclusively by router mode

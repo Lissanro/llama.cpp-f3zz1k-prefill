@@ -604,7 +604,23 @@ static void compat_add_file(std::string & buf, const std::string & path) {
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
-std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
+static void compat_add_file_content(std::string & buf, const std::string & path) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    std::ifstream fin(path, std::ios::binary);
+    if (fin) {
+        char cbuf[65536];
+        while (fin.read(cbuf, sizeof(cbuf)) || fin.gcount() > 0) {
+            for (int32_t i = 0; i < (int32_t) fin.gcount(); ++i) {
+                h ^= (uint64_t) (unsigned char) cbuf[i];
+                h *= 1099511628211ULL;
+            }
+        }
+    }
+    compat_add(buf, h);
+}
+
+std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft,
+        const std::string & decensor_override) {
     std::string buf;
 
     compat_add(buf, id_tgt);
@@ -633,6 +649,21 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
     compat_add(buf, params.control_vector_layer_end);
 
     compat_add(buf, (uint8_t) params.swa_full);
+
+    // decensor identity: a projected run computes different prefix K/V, so prompt
+    // states must not cross projection configurations. Stock runs add nothing
+    // (existing compat strings stay byte-identical).
+    if (!decensor_override.empty()) {
+        compat_add(buf, std::string("rt-decensor"));
+        compat_add(buf, decensor_override);
+    } else if (!params.decensor_spec.empty()) {
+        compat_add(buf, std::string("cli-decensor"));
+        compat_add(buf, params.decensor_spec);
+        compat_add(buf, params.decensor_strength);
+        if (!params.decensor_calibration.empty()) {
+            compat_add_file_content(buf, params.decensor_calibration);
+        }
+    }
 
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }

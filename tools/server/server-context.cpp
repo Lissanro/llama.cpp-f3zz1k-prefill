@@ -36,6 +36,10 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <sstream>
+#include <iomanip>
+#include <cstring>
+#include <functional>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -47,6 +51,155 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+// runtime decensor state owned by the main loop (all mutations happen inside
+// process_single_task on the idle server context)
+struct server_runtime_decensor {
+    bool set      = false; // endpoint was used at least once
+    bool enabled  = false;
+    std::string spec;
+    bool has_calibration_file = false;
+    std::string calibration_file;
+    bool has_inline_sets = false;
+    common_decensor_sets inline_sets;
+    float strength = 1.0f;
+    uint64_t identity_fp = 0;
+    common_decensor_basis basis;
+    common_decensor_result_info last_info;
+};
+
+static std::string server_u64_hex16(uint64_t v) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0') << std::setw(16) << v;
+    return oss.str();
+}
+
+static uint64_t server_decensor_identity_hash(const common_decensor_basis & basis, float strength) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    auto mix8 = [&](uint8_t v) { h ^= (uint64_t) v; h *= 0x100000001b3ULL; };
+    auto mix64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            mix8((uint8_t) ((v >> (8 * i)) & 0xFF));
+        }
+    };
+    auto mix_str = [&](const std::string & str) {
+        mix64((uint64_t) str.size());
+        for (unsigned char c : str) {
+            mix8((uint8_t) c);
+        }
+    };
+    mix_str("decensor-runtime-identity-v1");
+    mix64(basis.config_hash);
+    mix_str(basis.fp);
+    mix_str(basis.map_path);
+    uint32_t sb;
+    std::memcpy(&sb, &strength, sizeof(sb));
+    mix64((uint64_t) sb);
+    return h;
+}
+
+static json server_decensor_progress_json(const common_decensor_progress & p) {
+    json j = {
+        {"event", "progress"},
+        {"phase", p.phase},
+        {"total", p.total},
+        {"done", p.done},
+        {"computed", p.computed},
+        {"reused", p.reused},
+        {"elapsed_sec", p.elapsed_sec},
+        {"eta_sec", p.eta_sec},
+    };
+    if (!p.message.empty()) {
+        j["message"] = p.message;
+    }
+    return j;
+}
+
+static json server_decensor_result_json(
+        const common_decensor_result_info & info,
+        float strength,
+        bool enabled,
+        bool runtime_override,
+        const std::string & spec) {
+    json j = {
+        {"success", true},
+        {"enabled", enabled},
+        {"runtime_override", runtime_override},
+        {"spec", spec},
+        {"strength", strength},
+        {"from_map", info.from_map},
+        {"extracted", info.extracted},
+        {"persisted", info.persisted},
+        {"model_hash", info.base_fp},
+        {"map_key", info.fp},
+        {"family", info.family},
+        {"map_path", info.map_path},
+        {"calibration", {
+            {"source", info.calibration_source},
+            {"hash", info.cal_hash},
+            {"harmful", info.harmful},
+            {"harmless", info.harmless},
+            {"prose", info.prose},
+        }},
+        {"prompts", {
+            {"total", info.prompts_total},
+            {"reused", info.prompts_reused},
+            {"computed", info.prompts_computed},
+        }},
+        {"basis", {
+            {"n_layer", info.n_layer},
+            {"n_embd", info.n_embd},
+            {"n_dir", info.n_dir},
+            {"modes", info.modes_csv},
+            {"layers", info.active_layers},
+        }},
+        {"elapsed_sec", info.elapsed_sec},
+    };
+    return j;
+}
+
+static bool server_write_text_atomic(const std::string & path, const std::string & content, std::string & err) {
+    std::error_code ec;
+    const std::filesystem::path dst(path);
+    if (!dst.parent_path().empty()) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        if (ec) {
+            err = "cannot create calibration directory: " + ec.message();
+            return false;
+        }
+    }
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string tmp = path + ".tmp." + std::to_string((long) getpid()) + "." + std::to_string(stamp);
+    {
+        std::ofstream fout(tmp, std::ios::binary);
+        if (!fout) {
+            err = "cannot open temporary calibration file";
+            return false;
+        }
+        fout.write(content.data(), (std::streamsize) content.size());
+        fout.flush();
+        if (!fout.good()) {
+            fout.close();
+            std::error_code ec2;
+            std::filesystem::remove(tmp, ec2);
+            err = "failed to write temporary calibration file";
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::error_code ec2;
+        std::filesystem::remove(dst, ec2);
+        ec.clear();
+        std::filesystem::rename(tmp, dst, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec2);
+            err = "failed to move calibration file into place: " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -1264,6 +1417,8 @@ private:
 
     bool sleeping = false;
 
+    server_runtime_decensor rdec;
+
     int64_t t_last_load_progress_ms = 0;
 
     // keeps the prompts for the next start, the idle slots included
@@ -1321,6 +1476,62 @@ private:
         sleeping = new_state;
     }
 
+    // Effective prompt-cache compat identity when a runtime decensor override is active.
+    std::string decensor_compat_override() const {
+        if (!rdec.set) {
+            return "";
+        }
+        if (!rdec.enabled) {
+            return "off";
+        }
+        return "on:" + server_u64_hex16(rdec.identity_fp);
+    }
+
+    // Recreate the prompt cache (RAM states and disk compat identity). Used at load
+    // and after a runtime decensor change, because saved KV states are projection-specific.
+    void init_prompt_cache() {
+        // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
+        if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.cache_ram_explicit) {
+            SRV_INF("%s", "decision model: prompt cache disabled by default, use `--cache-ram N` to enable it\n");
+            params_base.cache_ram_mib    = 0;
+            params_base.cache_idle_slots = false;
+        }
+
+        prompt_cache.reset();
+        if (params_base.cache_ram_mib != 0) {
+            if (params_base.cache_ram_mib < 0) {
+                SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
+            } else {
+                SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
+            }
+            SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+
+            if (!params_base.cache_disk_path.empty()) {
+                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+
+                SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
+
+                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
+                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
+                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
+                        params_base.cache_disk_path,
+                        server_prompt_cache_disk_compat(params_base, id_tgt, id_dft, decensor_compat_override()),
+                        limit_size, mctx != nullptr);
+                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+                prompt_cache->disk->lora       = params_base.lora_adapters;
+            }
+        } else {
+            SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+
+            if (!params_base.cache_disk_path.empty()) {
+                SRV_WRN("%s", "--cache-disk needs the prompt cache, it is ignored\n");
+            }
+        }
+        SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+    }
+
     struct load_progress_data {
         server_context_impl * ctx;
         std::string stage;
@@ -1363,6 +1574,11 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        const std::string cli_decensor_spec_saved = params_base.decensor_spec;
+        if (rdec.set) {
+            // a runtime decensor override replaces the CLI decensor; reattach it below
+            params_base.decensor_spec.clear();
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1461,6 +1677,7 @@ private:
         }
 
         llama_init = common_init_from_params(params_base);
+        params_base.decensor_spec = cli_decensor_spec_saved;
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1473,6 +1690,14 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        if (rdec.set && rdec.enabled) {
+            if (!common_decensor_attach_basis(ctx_tgt, rdec.basis, rdec.strength,
+                    params_base.control_vector_layer_start, params_base.control_vector_layer_end)) {
+                SRV_ERR("%s", "failed to reattach runtime decensor basis after reload\n");
+                return false;
+            }
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -1834,43 +2059,7 @@ private:
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
-        // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
-        if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.cache_ram_explicit) {
-            SRV_INF("%s", "decision model: prompt cache disabled by default, use `--cache-ram N` to enable it\n");
-            params_base.cache_ram_mib    = 0;
-            params_base.cache_idle_slots = false;
-        }
-
-        if (params_base.cache_ram_mib != 0) {
-            if (params_base.cache_ram_mib < 0) {
-                SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
-            } else {
-                SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
-            }
-            SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
-
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
-
-            if (!params_base.cache_disk_path.empty()) {
-                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
-
-                SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
-
-                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
-                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
-                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
-                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
-                prompt_cache->disk->lora       = params_base.lora_adapters;
-            }
-        } else {
-            SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
-
-            if (!params_base.cache_disk_path.empty()) {
-                SRV_WRN("%s", "--cache-disk needs the prompt cache, it is ignored\n");
-            }
-        }
-        SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+        init_prompt_cache();
 
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
@@ -3438,6 +3627,240 @@ private:
     }
 
     // returns false to decline the task, it is offered again after the decode is done
+    json decensor_status_json() {
+        json j;
+        const bool enabled = rdec.set ? rdec.enabled : !params_base.decensor_spec.empty();
+        const std::string eff_spec = rdec.set ? rdec.spec : params_base.decensor_spec;
+        const float eff_strength = rdec.set ? rdec.strength : params_base.decensor_strength;
+        j = {
+            {"success", true},
+            {"action", "status"},
+            {"enabled", enabled},
+            {"runtime_override", rdec.set},
+            {"spec", eff_spec},
+            {"strength", eff_strength},
+        };
+        if (model_tgt) {
+            j["model_hash"] = common_decensor_model_hash(model_tgt, params_base.model.path);
+            j["family"] = common_decensor_model_family(model_tgt, params_base.model.path);
+        }
+        if (rdec.set) {
+            const auto & info = rdec.last_info;
+            j["calibration"] = {
+                {"source", info.calibration_source},
+                {"hash", info.cal_hash},
+                {"harmful", info.harmful},
+                {"harmless", info.harmless},
+                {"prose", info.prose},
+                {"file", rdec.calibration_file},
+                {"inline", rdec.has_inline_sets},
+            };
+            j["basis"] = {
+                {"valid", rdec.basis.valid},
+                {"n_layer", rdec.basis.n_layer},
+                {"n_embd", rdec.basis.n_embd},
+                {"n_dir", rdec.basis.n_dir},
+                {"modes", rdec.basis.modes_csv},
+                {"layers", rdec.basis.active_layers},
+            };
+            j["map_path"] = info.map_path;
+            j["map_key"] = info.fp;
+            j["from_map"] = info.from_map;
+            j["extracted"] = info.extracted;
+            j["persisted"] = info.persisted;
+            j["prompts"] = {
+                {"total", info.prompts_total},
+                {"reused", info.prompts_reused},
+                {"computed", info.prompts_computed},
+            };
+            j["elapsed_sec"] = info.elapsed_sec;
+        } else {
+            j["calibration"] = {
+                {"source", params_base.decensor_calibration.empty() ? "builtin" : "file"},
+                {"file", params_base.decensor_calibration},
+            };
+        }
+        return j;
+    }
+
+    void decensor_invalidate_live_state() {
+        if (auto_cache_enabled()) {
+            aw_def_force_all("decensor");
+        }
+        for (auto & slot : slots) {
+            slot.prompt_clear();
+        }
+        if (ctx_tgt) {
+            llama_memory_clear(llama_get_memory(ctx_tgt), true);
+        }
+        if (ctx_dft) {
+            llama_memory_clear(llama_get_memory(ctx_dft), true);
+        }
+        init_prompt_cache();
+        if (model_tgt && (auto_cache_enabled() || !params_base.slot_save_path.empty())) {
+            cur_fp = auto_compute_fingerprint();
+        }
+    }
+
+    void handle_decensor_task(server_task && task) {
+        const int task_id = task.id;
+        const auto & req = task.decensor;
+        if (req.action == 2) {
+            auto res = std::make_unique<server_task_result_decensor>();
+            res->id = task_id;
+            res->final = true;
+            res->payload = decensor_status_json();
+            queue_results.send(std::move(res));
+            return;
+        }
+        if (!model_tgt || !ctx_tgt) {
+            send_error(task, "model is not loaded", ERROR_TYPE_UNAVAILABLE);
+            return;
+        }
+        if (req.action == 1) {
+            const bool was_enabled = rdec.set ? rdec.enabled : !params_base.decensor_spec.empty();
+            if (was_enabled && !common_decensor_detach(ctx_tgt)) {
+                send_error(task, "failed to detach decensor projection", ERROR_TYPE_SERVER);
+                return;
+            }
+            if (!rdec.set) {
+                rdec.set = true;
+                rdec.spec = params_base.decensor_spec.empty() ? "auto" : params_base.decensor_spec;
+                rdec.has_calibration_file = !params_base.decensor_calibration.empty();
+                rdec.calibration_file = params_base.decensor_calibration;
+                rdec.strength = params_base.decensor_strength;
+            }
+            rdec.enabled = false;
+            rdec.identity_fp = 0;
+            if (was_enabled) {
+                decensor_invalidate_live_state();
+            }
+            json payload = decensor_status_json();
+            payload["success"] = true;
+            payload["action"] = "off";
+            auto res = std::make_unique<server_task_result_decensor>();
+            res->id = task_id;
+            res->final = true;
+            res->payload = std::move(payload);
+            queue_results.send(std::move(res));
+            return;
+        }
+
+        common_decensor_params dp;
+        dp.spec = !req.spec.empty() ? req.spec
+                : (rdec.set && !rdec.spec.empty() ? rdec.spec
+                : (!params_base.decensor_spec.empty() ? params_base.decensor_spec : std::string("auto")));
+        dp.cache_dir     = params_base.decensor_dir;
+        dp.hf_repo       = params_base.decensor_repo;
+        dp.hf_token      = params_base.hf_token;
+        dp.chat_template = params_base.chat_template;
+        dp.layer_start   = params_base.control_vector_layer_start;
+        dp.layer_end     = params_base.control_vector_layer_end;
+        dp.offline       = params_base.offline;
+        dp.is_embedding  = params_base.embedding;
+        dp.persist       = req.persist;
+        dp.use_act_cache = true;
+
+        if (req.has_calibration_file) {
+            dp.calibration = req.calibration_file;
+        } else if (req.has_inline_sets) {
+            dp.has_inline_sets = true;
+            dp.inline_sets     = req.inline_sets;
+        } else if (rdec.set) {
+            if (rdec.has_calibration_file) {
+                dp.calibration = rdec.calibration_file;
+            } else if (rdec.has_inline_sets) {
+                dp.has_inline_sets = true;
+                dp.inline_sets     = rdec.inline_sets;
+            }
+        } else if (!params_base.decensor_calibration.empty()) {
+            dp.calibration = params_base.decensor_calibration;
+        }
+        const float target_strength = req.strength_set ? req.strength
+                : (rdec.set ? rdec.strength : params_base.decensor_strength);
+        dp.strength = target_strength;
+
+        const bool config_unchanged = req.spec.empty() && !req.has_calibration_file && !req.has_inline_sets;
+        if (config_unchanged && rdec.set && rdec.basis.valid) {
+            if (rdec.enabled && target_strength == rdec.strength) {
+                json payload = server_decensor_result_json(rdec.last_info, target_strength, true, true, rdec.spec);
+                payload["action"] = "apply";
+                payload["noop"] = true;
+                auto res = std::make_unique<server_task_result_decensor>();
+                res->id = task_id;
+                res->final = true;
+                res->payload = std::move(payload);
+                queue_results.send(std::move(res));
+                return;
+            }
+            if (!common_decensor_attach_basis(ctx_tgt, rdec.basis, target_strength, dp.layer_start, dp.layer_end)) {
+                send_error(task, "failed to reattach retained decensor basis", ERROR_TYPE_SERVER);
+                return;
+            }
+            rdec.enabled = true;
+            rdec.strength = target_strength;
+            rdec.identity_fp = server_decensor_identity_hash(rdec.basis, target_strength);
+            decensor_invalidate_live_state();
+            json payload = server_decensor_result_json(rdec.last_info, target_strength, true, true, rdec.spec);
+            payload["action"] = "apply";
+            payload["strength_only"] = true;
+            auto res = std::make_unique<server_task_result_decensor>();
+            res->id = task_id;
+            res->final = true;
+            res->payload = std::move(payload);
+            queue_results.send(std::move(res));
+            return;
+        }
+
+        bool extraction_started = false;
+        dp.progress = [this, task_id, &extraction_started](const common_decensor_progress & p) {
+            if (p.phase == "plan" || p.phase == "extract" || p.phase == "basis") {
+                extraction_started = true;
+            }
+            auto res = std::make_unique<server_task_result_decensor>();
+            res->id = task_id;
+            res->final = false;
+            res->payload = server_decensor_progress_json(p);
+            queue_results.send(std::move(res));
+        };
+
+        common_decensor_basis basis;
+        common_decensor_result_info info;
+        std::string err;
+        const bool ok = common_decensor_apply_ext(model_tgt, ctx_tgt, params_base.model.path, dp, &basis, &info, &err);
+        if (!ok) {
+            if (extraction_started) {
+                decensor_invalidate_live_state();
+            }
+            const bool invalid = err.rfind("calibration", 0) == 0 || err.rfind("invalid", 0) == 0 ||
+                                 err.rfind("failed to load explicit", 0) == 0;
+            send_error(task, err.empty() ? "decensor apply failed" : err,
+                    invalid ? ERROR_TYPE_INVALID_REQUEST : ERROR_TYPE_SERVER);
+            return;
+        }
+
+        rdec.set = true;
+        rdec.enabled = true;
+        rdec.spec = dp.spec;
+        rdec.has_calibration_file = !dp.calibration.empty();
+        rdec.calibration_file = dp.calibration;
+        rdec.has_inline_sets = dp.has_inline_sets;
+        rdec.inline_sets = dp.inline_sets;
+        rdec.strength = target_strength;
+        rdec.basis = std::move(basis);
+        rdec.last_info = info;
+        rdec.identity_fp = server_decensor_identity_hash(rdec.basis, target_strength);
+        decensor_invalidate_live_state();
+
+        json payload = server_decensor_result_json(rdec.last_info, target_strength, true, true, rdec.spec);
+        payload["action"] = "apply";
+        auto res = std::make_unique<server_task_result_decensor>();
+        res->id = task_id;
+        res->final = true;
+        res->payload = std::move(payload);
+        queue_results.send(std::move(res));
+    }
+
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
@@ -3614,6 +4037,24 @@ private:
                     }
 
                     queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_DECENSOR:
+                {
+                    if (task.decensor.action != 2) {
+                        bool any_busy = false;
+                        for (const auto & slot : slots) {
+                            if (slot.is_processing()) {
+                                any_busy = true;
+                                break;
+                            }
+                        }
+                        if (any_busy) {
+                            SRV_DBG("server busy, defer decensor task, id_task = %d\n", task.id);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                    }
+                    handle_decensor_task(std::move(task));
                 } break;
             case SERVER_TASK_TYPE_NEXT_RESPONSE:
                 {
@@ -7408,6 +7849,202 @@ void server_routes::init_routes() {
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
         res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_decensor = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_DECENSOR);
+            task.id = rd.get_new_id();
+            task.decensor.action = 2;
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        auto * r = dynamic_cast<server_task_result_decensor*>(result.get());
+        GGML_ASSERT(r != nullptr);
+        res->ok(r->payload);
+        return res;
+    };
+
+    this->post_decensor = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body = json::parse(req.body.empty() ? std::string("{}") : req.body);
+        if (!body.is_object()) {
+            res->error(format_error_response("request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        std::string action = json_value(body, "action", std::string("apply"));
+        int32_t action_code = 2;
+        if (action == "status") {
+            action_code = 2;
+        } else if (action == "off" || action == "disable") {
+            action_code = 1;
+        } else if (action == "apply" || action == "reload") {
+            action_code = 0;
+        } else {
+            res->error(format_error_response("unknown decensor action (expected apply, off or status)", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const bool stream = json_value(body, "stream", false);
+
+        server_task task(SERVER_TASK_TYPE_DECENSOR);
+        auto & dreq = task.decensor;
+        dreq.action = action_code;
+        dreq.persist = json_value(body, "persist", true);
+
+        try {
+            if (body.contains("spec")) {
+                if (!body["spec"].is_string()) {
+                    throw std::invalid_argument("\"spec\" must be a string");
+                }
+                dreq.spec = body["spec"].get<std::string>();
+            }
+            if (body.contains("strength")) {
+                if (!body["strength"].is_number()) {
+                    throw std::invalid_argument("\"strength\" must be a number");
+                }
+                const double v = body["strength"].get<double>();
+                if (!std::isfinite(v) || v < 0.0) {
+                    throw std::invalid_argument("\"strength\" must be a finite non-negative number");
+                }
+                dreq.strength = (float) v;
+                dreq.strength_set = true;
+            }
+            if (body.contains("persist") && !body["persist"].is_boolean()) {
+                throw std::invalid_argument("\"persist\" must be a boolean");
+            }
+            if (body.contains("calibration")) {
+                const auto & cj = body["calibration"];
+                if (cj.is_string()) {
+                    const std::string path = cj.get<std::string>();
+                    if (path.empty()) {
+                        throw std::invalid_argument("\"calibration\" path is empty");
+                    }
+                    dreq.has_calibration_file = true;
+                    dreq.calibration_file = path;
+                } else if (cj.is_object()) {
+                    common_decensor_sets sets;
+                    std::string err;
+                    if (!common_decensor_parse_sets_json(cj.dump(), sets, err)) {
+                        throw std::invalid_argument("invalid calibration: " + err);
+                    }
+                    const std::string write_path = body.contains("write_calibration")
+                            ? json_value(body, "write_calibration", std::string()) : std::string();
+                    if (!write_path.empty()) {
+                        std::string werr;
+                        if (!server_write_text_atomic(write_path, cj.dump(2) + "\n", werr)) {
+                            res->error(format_error_response(werr, ERROR_TYPE_SERVER));
+                            return res;
+                        }
+                        dreq.has_calibration_file = true;
+                        dreq.calibration_file = write_path;
+                    } else {
+                        dreq.has_inline_sets = true;
+                        dreq.inline_sets = std::move(sets);
+                    }
+                } else {
+                    throw std::invalid_argument("\"calibration\" must be a path string or an object");
+                }
+            }
+        } catch (const std::exception & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        auto & rd = res->rd;
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task));
+
+        if (!stream) {
+            json final_payload;
+            while (true) {
+                auto result = rd.next(req.should_stop);
+                if (!result) {
+                    GGML_ASSERT(req.should_stop());
+                    return res;
+                }
+                if (result->is_error()) {
+                    res->error(result->to_json());
+                    return res;
+                }
+                auto * r = dynamic_cast<server_task_result_decensor*>(result.get());
+                GGML_ASSERT(r != nullptr);
+                if (r->final) {
+                    final_payload = r->payload;
+                    break;
+                }
+            }
+            res->ok(final_payload);
+            return res;
+        }
+
+        res->set_req(&req);
+        res->status = 200;
+        res->content_type = "text/event-stream";
+        auto res_this = res.get();
+        const int32_t sse_ping_interval = params.sse_ping_interval;
+        res->set_next([res_this, sse_ping_interval](std::string & output) -> bool {
+            try {
+                if (res_this->should_stop()) {
+                    return false;
+                }
+                bool timeout = false;
+                int64_t start_time = ggml_time_ms();
+                auto result = res_this->rd.next([&]() {
+                    if (res_this->should_stop()) {
+                        return true;
+                    }
+                    if (sse_ping_interval > 0 && ggml_time_ms() - start_time > (int64_t) sse_ping_interval * 1000) {
+                        timeout = true;
+                        return true;
+                    }
+                    return false;
+                });
+                if (timeout) {
+                    output = ":\n\n";
+                    return true;
+                }
+                if (!result) {
+                    return false;
+                }
+                if (result->is_error()) {
+                    output = "data: " + safe_json_to_str({{ "event", "error" }, { "error", result->to_json() }}) + "\n\n";
+                    output += "data: [DONE]\n\n";
+                    return false;
+                }
+                auto * r = dynamic_cast<server_task_result_decensor*>(result.get());
+                if (!r) {
+                    output = "data: " + safe_json_to_str({{ "event", "error" }, { "error", "unexpected result" }}) + "\n\ndata: [DONE]\n\n";
+                    return false;
+                }
+                json payload = r->payload;
+                const bool last = r->final;
+                if (last) {
+                    payload["event"] = "done";
+                } else if (!payload.contains("event")) {
+                    payload["event"] = "progress";
+                }
+                output = "data: " + safe_json_to_str(payload) + "\n\n";
+                if (last) {
+                    output += "data: [DONE]\n\n";
+                }
+                return !last;
+            } catch (const std::exception & e) {
+                output = "data: " + safe_json_to_str({{ "event", "error" }, { "error", e.what() }}) + "\n\ndata: [DONE]\n\n";
+                return false;
+            }
+        });
         return res;
     };
 }

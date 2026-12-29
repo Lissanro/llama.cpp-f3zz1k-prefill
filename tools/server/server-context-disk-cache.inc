@@ -440,7 +440,18 @@
         // restoring fine; a differing spec, strength or path must split the store. An empty spec
         // (stock run) contributes nothing, keeping fp_model and the byte-frozen sidecars identical
         // to the pre-decensor layout.
-        if (!params_base.decensor_spec.empty()) {
+        if (rdec.set) {
+            // a runtime calibration override owns the decensor identity; disabled
+            // runtime projection contributes nothing (stock identity)
+            if (rdec.enabled) {
+                static const char rt_dec_marker[] = "decensor-runtime-v1";
+                for (const char * p = rt_dec_marker; *p; ++p) {
+                    h ^= (uint64_t) (unsigned char) *p; h *= 0x100000001b3ULL;
+                }
+                h = auto_hash_mix(h, (int32_t) (rdec.identity_fp & 0xFFFFFFFFu));
+                h = auto_hash_mix(h, (int32_t) (rdec.identity_fp >> 32));
+            }
+        } else if (!params_base.decensor_spec.empty()) {
             for (const char * p = params_base.decensor_spec.c_str(); *p; ++p) {
                 h ^= (uint64_t) (unsigned char) *p; h *= 0x100000001b3ULL;
             }

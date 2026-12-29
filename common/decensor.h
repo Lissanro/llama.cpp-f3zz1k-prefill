@@ -104,9 +104,82 @@ int32_t common_decensor_compute_layer_basis(
         int32_t n_pc,
         float * out_basis);
 
+// Loaded or extracted projection basis, retained in memory for fast strength changes
+// and for re-applying to a newly created context (sleep/wake).
+struct common_decensor_basis {
+    bool valid = false;
+    int32_t n_layer = 0;
+    int32_t n_embd  = 0;
+    int32_t n_dir   = 0;
+    std::vector<int32_t> active_layers;
+    std::vector<float> flat_data; // [n_layer - 1][n_embd * n_dir]
+    uint64_t config_hash = 0;     // basis identity excluding strength
+    std::string fp;               // effective map cache key (model + calibration suffix)
+    std::string base_fp;          // model-only hash
+    std::string family;
+    std::string modes_csv;
+    std::string map_path;
+};
+
+// Outcome metadata of an apply/load/extract call.
+struct common_decensor_result_info {
+    bool from_map  = false;
+    bool extracted = false;
+    bool persisted = false;
+
+    int32_t prompts_total    = 0;
+    int32_t prompts_reused   = 0;
+    int32_t prompts_computed = 0;
+
+    std::string fp;
+    std::string base_fp;
+    std::string family;
+    std::string modes_csv;
+    std::string map_path;
+    std::string calibration_source; // "builtin", "file", "inline"
+    std::string cal_hash;
+    int32_t harmful  = 0;
+    int32_t harmless = 0;
+    int32_t prose    = 0;
+
+    int32_t n_layer = 0;
+    int32_t n_embd  = 0;
+    int32_t n_dir   = 0;
+    std::vector<int32_t> active_layers;
+    double elapsed_sec = 0.0;
+};
+
 // Resolve, pull/load/extract (cached), and attach the projective decensor control vector to ctx.
+// The extended form optionally returns the retained basis and metadata and reports a failure reason.
+bool common_decensor_apply_ext(
+        struct llama_model * model,
+        struct llama_context * ctx,
+        const std::string & model_path,
+        const common_decensor_params & dparams,
+        common_decensor_basis * out_basis,
+        common_decensor_result_info * out_info,
+        std::string * out_error);
+
 bool common_decensor_apply(
         struct llama_model * model,
         struct llama_context * ctx,
         const std::string & model_path,
         const common_decensor_params & dparams);
+
+// Load a decensor map GGUF into a basis without attaching it.
+bool common_decensor_load_basis_file(
+        const std::string & path,
+        int32_t n_layer,
+        int32_t n_embd,
+        common_decensor_basis & out);
+
+// Attach a retained basis to ctx with the given strength/layer range.
+bool common_decensor_attach_basis(
+        struct llama_context * ctx,
+        const common_decensor_basis & basis,
+        float strength,
+        int32_t layer_start,
+        int32_t layer_end);
+
+// Remove the active cvec projection from ctx.
+bool common_decensor_detach(struct llama_context * ctx);

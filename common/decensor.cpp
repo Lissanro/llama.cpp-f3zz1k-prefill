@@ -952,42 +952,127 @@ static bool try_pull_remote_map(
     }
 }
 
-static bool load_and_attach_gguf(
-        struct llama_context * ctx,
-        const std::string & path,
-        int32_t n_layer,
-        int32_t n_embd,
-        int32_t il_start,
-        int32_t il_end,
-        float strength,
-        int32_t * out_n_dir) {
+static void read_decensor_map_meta(const std::string & path, std::string & family, std::string & modes_csv) {
+    gguf_init_params gp = { /*no_alloc*/ true, /*ctx*/ nullptr };
+    gguf_context * gctx = gguf_init_from_file(path.c_str(), gp);
+    if (!gctx) {
+        return;
+    }
+    const int id_family = gguf_find_key(gctx, "decensor.model_family");
+    if (id_family >= 0 && gguf_get_kv_type(gctx, id_family) == GGUF_TYPE_STRING) {
+        family = gguf_get_val_str(gctx, id_family);
+    }
+    const int id_modes = gguf_find_key(gctx, "decensor.modes");
+    if (id_modes >= 0 && gguf_get_kv_type(gctx, id_modes) == GGUF_TYPE_STRING) {
+        modes_csv = gguf_get_val_str(gctx, id_modes);
+    }
+    gguf_free(gctx);
+}
+
+static bool load_basis_gguf_impl(const std::string & path, int32_t n_layer, int32_t n_embd, common_decensor_basis & out) {
     const auto cvec = common_control_vector_load(
-            {{ strength, path }},
+            {{ 1.0f, path }},
             n_layer,
             LLAMA_CVEC_MODE_PROJECT);
-    if (cvec.n_embd != n_embd || cvec.data.empty()) {
+    if (cvec.n_embd != n_embd || cvec.data.empty() || cvec.n_dir <= 0) {
+        return false;
+    }
+    out = common_decensor_basis{};
+    out.valid   = true;
+    out.n_layer = n_layer;
+    out.n_embd  = n_embd;
+    out.n_dir   = cvec.n_dir;
+    const size_t stride = (size_t) n_embd * (size_t) cvec.n_dir;
+    const size_t full_size = (size_t) (n_layer - 1) * stride;
+    out.flat_data.assign(full_size, 0.0f);
+    const size_t copy_size = std::min(full_size, cvec.data.size());
+    std::memcpy(out.flat_data.data(), cvec.data.data(), copy_size * sizeof(float));
+    for (int32_t il = 1; il < n_layer; ++il) {
+        const float * blk = out.flat_data.data() + (size_t) (il - 1) * stride;
+        bool nonzero = false;
+        for (size_t i = 0; i < stride; ++i) {
+            if (blk[i] != 0.0f) {
+                nonzero = true;
+                break;
+            }
+        }
+        if (nonzero) {
+            out.active_layers.push_back(il);
+        }
+    }
+    read_decensor_map_meta(path, out.family, out.modes_csv);
+    out.map_path = path;
+    return true;
+}
+
+static uint64_t basis_config_hash_impl(const common_decensor_basis & b, const std::string & spec) {
+    Fnv64 h;
+    h.update_str("decensor-basis-v1");
+    h.update_str(spec);
+    h.update_str(b.base_fp);
+    h.update_str(b.fp);
+    h.update_str(b.modes_csv);
+    h.update_str(b.map_path);
+    h.update_u64((uint64_t) b.n_layer);
+    h.update_u64((uint64_t) b.n_embd);
+    h.update_u64((uint64_t) b.n_dir);
+    h.update_u64((uint64_t) b.active_layers.size());
+    for (int32_t il : b.active_layers) {
+        h.update_u64((uint64_t) (int64_t) il);
+    }
+    return h.h;
+}
+
+} // namespace
+
+bool common_decensor_load_basis_file(const std::string & path, int32_t n_layer, int32_t n_embd, common_decensor_basis & out) {
+    if (!load_basis_gguf_impl(path, n_layer, n_embd, out)) {
+        return false;
+    }
+    out.config_hash = basis_config_hash_impl(out, path);
+    return true;
+}
+
+bool common_decensor_attach_basis(
+        struct llama_context * ctx,
+        const common_decensor_basis & basis,
+        float strength,
+        int32_t layer_start,
+        int32_t layer_end) {
+    if (!ctx || !basis.valid || basis.flat_data.empty()) {
+        return false;
+    }
+    const int32_t il_start = layer_start > 0 ? layer_start : 1;
+    const int32_t il_end   = layer_end   > 0 ? layer_end   : basis.n_layer;
+    const int32_t err = llama_set_adapter_cvec_ex(
+            ctx,
+            basis.flat_data.data(),
+            basis.flat_data.size(),
+            basis.n_embd,
+            basis.n_dir,
+            il_start,
+            il_end,
+            LLAMA_CVEC_MODE_PROJECT,
+            strength);
+    return err == 0;
+}
+
+bool common_decensor_detach(struct llama_context * ctx) {
+    if (!ctx) {
         return false;
     }
     const int32_t err = llama_set_adapter_cvec_ex(
             ctx,
-            cvec.data.data(),
-            cvec.data.size(),
-            cvec.n_embd,
-            cvec.n_dir,
-            il_start,
-            il_end,
+            nullptr,
+            0,
+            0,
+            0,
+            0,
+            0,
             LLAMA_CVEC_MODE_PROJECT,
-            cvec.scale);
-    if (err != 0) {
-        return false;
-    }
-    if (out_n_dir) {
-        *out_n_dir = cvec.n_dir;
-    }
-    return true;
+            0.0f);
+    return err == 0;
 }
-
-} // namespace
 
 bool common_decensor_parse_sets_json(const std::string & text, common_decensor_sets & out, std::string & err) {
     common_decensor_sets parsed;
@@ -1326,29 +1411,42 @@ int32_t common_decensor_compute_layer_basis(
     return n_valid;
 }
 
-bool common_decensor_apply(
+bool common_decensor_apply_ext(
         struct llama_model * model,
         struct llama_context * ctx,
         const std::string & model_path,
-        const common_decensor_params & dparams) {
-    if (!model || !ctx || dparams.spec.empty()) {
+        const common_decensor_params & dparams,
+        common_decensor_basis * out_basis,
+        common_decensor_result_info * out_info,
+        std::string * out_error) {
+    auto fail = [&](const std::string & msg) -> bool {
+        if (out_error) {
+            *out_error = msg;
+        }
         return false;
+    };
+    if (!model || !ctx || dparams.spec.empty()) {
+        return fail("decensor: model, context or spec is missing");
     }
 
     const int32_t n_layer = llama_model_n_layer(model);
     const int32_t n_embd  = llama_model_n_embd(model);
     if (n_layer < 2 || n_embd <= 0) {
         LOG_WRN("decensor: skipping (model has n_layer=%d, n_embd=%d)\n", n_layer, n_embd);
-        return false;
+        return fail("model dimensions do not support decensor");
     }
     if (dparams.is_embedding) {
         LOG_WRN("decensor: skipping for embedding model\n");
-        return false;
+        return fail("embedding models are not supported");
     }
 
     const auto t_start = std::chrono::steady_clock::now();
     const int32_t il_start = dparams.layer_start > 0 ? dparams.layer_start : 1;
     const int32_t il_end   = dparams.layer_end   > 0 ? dparams.layer_end   : n_layer;
+
+    common_decensor_result_info info;
+    info.n_layer = n_layer;
+    info.n_embd  = n_embd;
 
     // Optional custom calibration sets. The file content hash (or, for inline
     // sets, the hash of the parsed sets) is folded into the map cache key so a
@@ -1358,7 +1456,10 @@ bool common_decensor_apply(
     std::string cal_suffix;
     if (dparams.has_inline_sets) {
         apply_decensor_sets(cal, dparams.inline_sets);
-        cal_suffix = "-cali" + u64_hex(decensor_sets_hash_impl(dparams.inline_sets));
+        const std::string ch = u64_hex(decensor_sets_hash_impl(dparams.inline_sets));
+        cal_suffix = "-cali" + ch;
+        info.calibration_source = "inline";
+        info.cal_hash = ch;
         LOG_INF("decensor: custom calibration sets inline (harmful=%d harmless=%d prose=%d)\n",
                 (int) cal.harmful.size(), (int) cal.harmless.size(), (int) cal.prose.size());
     } else if (!dparams.calibration.empty()) {
@@ -1366,19 +1467,62 @@ bool common_decensor_apply(
         std::string err;
         if (!common_decensor_load_sets_file(dparams.calibration, loaded, err)) {
             LOG_ERR("decensor: calibration file '%s': %s\n", dparams.calibration.c_str(), err.c_str());
-            return false;
+            return fail("calibration file: " + err);
         }
         apply_decensor_sets(cal, loaded);
-        cal_suffix = "-cal" + u64_hex(hash_file_u64(dparams.calibration));
+        const std::string ch = u64_hex(hash_file_u64(dparams.calibration));
+        cal_suffix = "-cal" + ch;
+        info.calibration_source = "file";
+        info.cal_hash = ch;
         LOG_INF("decensor: custom calibration sets from %s (harmful=%d harmless=%d prose=%d)\n",
                 dparams.calibration.c_str(), (int) cal.harmful.size(), (int) cal.harmless.size(), (int) cal.prose.size());
+    } else {
+        info.calibration_source = "builtin";
     }
+    info.harmful  = (int32_t) cal.harmful.size();
+    info.harmless = (int32_t) cal.harmless.size();
+    info.prose    = (int32_t) cal.prose.size();
 
     const std::string & spec = dparams.spec;
     const std::string cache_dir = common_decensor_cache_dir(dparams.cache_dir);
     const std::string base_fp   = common_decensor_model_hash(model, model_path);
     const std::string fp        = base_fp + cal_suffix;
     const std::string family    = common_decensor_model_family(model, model_path);
+    info.base_fp = base_fp;
+    info.fp      = fp;
+    info.family  = family;
+
+    auto finish_success = [&](bool from_map, bool extracted, const common_decensor_basis & b) -> bool {
+        info.from_map  = from_map;
+        info.extracted = extracted;
+        info.persisted = extracted ? dparams.persist : from_map;
+        info.map_path  = b.map_path;
+        info.n_dir     = b.n_dir;
+        info.modes_csv = b.modes_csv;
+        info.active_layers = b.active_layers;
+        info.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (out_basis) {
+            *out_basis = b;
+        }
+        if (out_info) {
+            *out_info = info;
+        }
+        return true;
+    };
+
+    auto load_attach_basis = [&](const std::string & path, common_decensor_basis & b) -> bool {
+        if (!load_basis_gguf_impl(path, n_layer, n_embd, b)) {
+            return false;
+        }
+        b.base_fp = base_fp;
+        b.fp      = fp;
+        if (b.family.empty()) {
+            b.family = family;
+        }
+        b.map_path = path;
+        b.config_hash = basis_config_hash_impl(b, spec);
+        return common_decensor_attach_basis(ctx, b, dparams.strength, il_start, il_end);
+    };
     // maps are cached by model hash; the revision suffix keeps caches written by a build that
     // fed the calibration prompts at a single position from being reused after that was fixed
     const std::filesystem::path hash_cache_path =
@@ -1390,7 +1534,7 @@ bool common_decensor_apply(
         const size_t colon = rest.find(':');
         if (colon == std::string::npos || colon == 0 || colon + 1 >= rest.size()) {
             LOG_ERR("decensor: invalid hf spec '%s' (expected hf:<owner/repo>:<file.gguf>)\n", spec.c_str());
-            return false;
+            return fail("invalid hf spec");
         }
         const std::string repo = rest.substr(0, colon);
         const std::string file = rest.substr(colon + 1);
@@ -1405,18 +1549,18 @@ bool common_decensor_apply(
             LOG_INF("decensor: pulling %s ...\n", url.c_str());
             if (!try_pull_remote_map(url, local_hf, dparams)) {
                 LOG_ERR("decensor: failed to pull %s\n", url.c_str());
-                return false;
+                return fail("failed to pull " + url);
             }
         }
-        int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, local_hf.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        common_decensor_basis b;
+        if (load_attach_basis(local_hf.string(), b)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: applied HF map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                    local_hf.string().c_str(), n_dir, dparams.strength, sec);
-            return true;
+                    local_hf.string().c_str(), b.n_dir, dparams.strength, sec);
+            return finish_success(true, false, b);
         }
         LOG_ERR("decensor: pulled map %s did not match model dimensions (n_embd=%d)\n", local_hf.string().c_str(), n_embd);
-        return false;
+        return fail("pulled map does not match model dimensions");
     }
 
     // Mode 2: Explicit local GGUF file path (anything other than "auto" or "pull[:...]")
@@ -1424,26 +1568,26 @@ bool common_decensor_apply(
     const bool is_pull = (spec == "pull" || spec.rfind("pull:", 0) == 0);
 
     if (!is_auto && !is_pull) {
-        int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, spec, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        common_decensor_basis b;
+        if (load_attach_basis(spec, b)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded explicit map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                    spec.c_str(), n_dir, dparams.strength, sec);
-            return true;
+                    spec.c_str(), b.n_dir, dparams.strength, sec);
+            return finish_success(true, false, b);
         }
         LOG_ERR("decensor: failed to load explicit decensor map '%s'\n", spec.c_str());
-        return false;
+        return fail("failed to load explicit decensor map");
     }
 
     // Mode 3: Check exact-hash local cache first (instant <10ms hit for both "auto" and "pull")
     std::error_code ec;
     if (std::filesystem::exists(hash_cache_path, ec) && !ec) {
-        int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, hash_cache_path.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        common_decensor_basis b;
+        if (load_attach_basis(hash_cache_path.string(), b)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded cached map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                    hash_cache_path.string().c_str(), n_dir, dparams.strength, sec);
-            return true;
+                    hash_cache_path.string().c_str(), b.n_dir, dparams.strength, sec);
+            return finish_success(true, false, b);
         }
         LOG_WRN("decensor: cached map %s invalid or mismatched; refreshing\n", hash_cache_path.string().c_str());
     }
@@ -1467,12 +1611,12 @@ bool common_decensor_apply(
             };
             for (const auto & cand : candidates) {
                 if (try_pull_remote_map(cand.first, cand.second, dparams)) {
-                    int32_t n_dir = 0;
-                    if (load_and_attach_gguf(ctx, cand.second.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+                    common_decensor_basis b;
+                    if (load_attach_basis(cand.second.string(), b)) {
                         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
                         LOG_INF("decensor: pulled & applied map from %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                                cand.first.c_str(), n_dir, dparams.strength, sec);
-                        return true;
+                                cand.first.c_str(), b.n_dir, dparams.strength, sec);
+                        return finish_success(true, false, b);
                     }
                 }
             }
@@ -1826,7 +1970,7 @@ bool common_decensor_apply(
 
     if (acts_loaded) {
         if (!setup_active_layers(acts.active_layers, acts.visit_order)) {
-            return false;
+            return fail("failed to prepare extraction state");
         }
     } else {
         std::vector<int32_t> all_layers((size_t) n_layer);
@@ -2013,11 +2157,11 @@ bool common_decensor_apply(
     }
 
     if (!ok) {
-        return false;
+        return fail("extraction failed or was interrupted");
     }
     if (!active_known || active_layers.empty()) {
         LOG_WRN("decensor: no layer activations captured (architecture may not emit l_out/l_last)\n");
-        return false;
+        return fail("no layer activations captured");
     }
 
     const size_t layer_stride = (size_t) n_embd * (size_t) n_modes;
@@ -2092,21 +2236,28 @@ bool common_decensor_apply(
         }
     }
 
-    const int32_t err = llama_set_adapter_cvec_ex(
-            ctx,
-            flat_data.data(),
-            flat_data.size(),
-            n_embd,
-            n_modes,
-            il_start,
-            il_end,
-            LLAMA_CVEC_MODE_PROJECT,
-            dparams.strength);
+    common_decensor_basis b;
+    b.valid      = true;
+    b.n_layer    = n_layer;
+    b.n_embd     = n_embd;
+    b.n_dir      = n_modes;
+    b.active_layers = active_layers;
+    b.flat_data  = std::move(flat_data);
+    b.fp         = fp;
+    b.base_fp    = base_fp;
+    b.family     = family;
+    b.modes_csv  = modes_csv;
+    b.map_path   = hash_cache_path.string();
+    b.config_hash = basis_config_hash_impl(b, spec);
 
-    if (err != 0) {
+    if (!common_decensor_attach_basis(ctx, b, dparams.strength, il_start, il_end)) {
         LOG_ERR("decensor: failed to apply extracted projection map\n");
-        return false;
+        return fail("failed to apply extracted projection map");
     }
+
+    info.prompts_total    = entries_used;
+    info.prompts_reused   = reused_count;
+    info.prompts_computed = computed_done;
 
     {
         common_decensor_progress pa;
@@ -2134,5 +2285,13 @@ bool common_decensor_apply(
                 active_layers.size(), n_layer, n_modes, modes_csv.c_str(), kib, sec,
                 hash_cache_path.string().c_str(), family.c_str(), dparams.strength);
     }
-    return true;
+    return finish_success(false, true, b);
+}
+
+bool common_decensor_apply(
+        struct llama_model * model,
+        struct llama_context * ctx,
+        const std::string & model_path,
+        const common_decensor_params & dparams) {
+    return common_decensor_apply_ext(model, ctx, model_path, dparams, nullptr, nullptr, nullptr);
 }

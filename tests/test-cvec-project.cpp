@@ -263,6 +263,18 @@ static void test_gguf_loader_and_cli() {
         CHECK(cv.data.size() == (size_t) n_layers * n_embd * 4, "PROJECT multi-file concat size");
     }
 
+    // 4b. Basis loader (retained basis for runtime strength changes / reattach)
+    {
+        common_decensor_basis b;
+        CHECK(common_decensor_load_basis_file(p3, n_layers, n_embd, b), "load decensor basis from gguf");
+        CHECK(b.valid && b.n_dir == 3 && b.n_embd == n_embd && b.n_layer == n_layers, "basis dimensions");
+        CHECK(b.flat_data.size() == (size_t) (n_layers - 1) * n_embd * 3, "basis flat size");
+        CHECK((b.active_layers == std::vector<int32_t>{1, 2, 3}), "basis active layers");
+        common_decensor_basis b2;
+        CHECK(common_decensor_load_basis_file(p3, n_layers, n_embd, b2), "load basis again");
+        CHECK(b.config_hash == b2.config_hash, "basis config hash stable");
+    }
+
     // 5. CLI flag parsing
     {
         common_params params;
