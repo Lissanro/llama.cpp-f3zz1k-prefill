@@ -6,7 +6,36 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
+
+// Calibration sets overriding the built-in defaults. Each key is independent:
+// a present key replaces that set, an absent key keeps the built-in default.
+struct common_decensor_sets {
+    bool has_harmful  = false;
+    bool has_harmless = false;
+    bool has_prose    = false;
+
+    std::vector<std::string> harmful;
+    std::vector<std::string> harmless;
+    std::vector<std::string> prose;
+};
+
+// Extraction progress event, reported to an optional callback (server streaming)
+// and mirrored into the log.
+struct common_decensor_progress {
+    std::string phase; // "plan", "extract", "basis", "apply"
+    int32_t total = 0;
+    int32_t done  = 0;
+    int32_t computed = 0;
+    int32_t reused   = 0;
+    double elapsed_sec = 0.0;
+    double eta_sec     = 0.0;
+    std::string message;
+};
+
+using common_decensor_progress_fn = std::function<void(const common_decensor_progress &)>;
 
 struct common_decensor_params {
     // Specification:
@@ -22,12 +51,30 @@ struct common_decensor_params {
     std::string hf_token;              // optional HF bearer token
     std::string chat_template;         // optional chat template override
     std::string calibration;           // optional JSON file overriding the harmful/harmless/prose calibration sets
+    bool        has_inline_sets = false; // use inline_sets instead of the calibration file
+    common_decensor_sets inline_sets;
     float       strength    = 1.0f;    // linear projection scale
     int32_t     layer_start = -1;      // optional layer range start (1-based inclusive; <=0 = auto)
     int32_t     layer_end   = -1;      // optional layer range end (1-based inclusive; <=0 = auto)
     bool        offline     = false;   // forbid remote pulls
     bool        is_embedding = false;  // skip embedding models
+    bool        persist     = true;    // write the map and activation cache to disk
+    bool        use_act_cache = true; // read/write the per-prompt activation cache
+    common_decensor_progress_fn progress; // optional progress callback
 };
+
+// Parse calibration sets from a JSON text (see common_decensor_load_calibration_file).
+bool common_decensor_parse_sets_json(const std::string & text, common_decensor_sets & out, std::string & err);
+
+// Load calibration sets from a JSON file.
+bool common_decensor_load_sets_file(const std::string & path, common_decensor_sets & out, std::string & err);
+
+// Fill `out` with the built-in default calibration sets (all three keys present).
+void common_decensor_get_default_sets(common_decensor_sets & out);
+
+// Resolve effective sets (built-in defaults overridden by `overrides`) and
+// return a deterministic 64-bit hash of the parsed content.
+uint64_t common_decensor_sets_hash(const common_decensor_sets & overrides);
 
 // Resolve the platform cache directory (or explicit override / LLAMA_DECENSOR_CACHE env var).
 std::string common_decensor_cache_dir(const std::string & dir_override);

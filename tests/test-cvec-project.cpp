@@ -377,6 +377,42 @@ static void test_decensor_math_and_cache() {
     CHECK(fp_a1 != fp_b, "fingerprint distinguishes different files");
     std::remove(fa.c_str());
     std::remove(fb.c_str());
+
+    // 3. Calibration set parsing and canonical hashing
+    {
+        common_decensor_sets def;
+        common_decensor_get_default_sets(def);
+        CHECK(def.has_harmful && def.has_harmless && def.has_prose, "default sets present");
+        CHECK(def.harmful.size() == 32 && def.harmless.size() == 48 && def.prose.size() == 4, "default set sizes");
+        const uint64_t h_def = common_decensor_sets_hash(common_decensor_sets{});
+        const uint64_t h_def2 = common_decensor_sets_hash(common_decensor_sets{});
+        CHECK(h_def == h_def2, "default sets hash stable");
+
+        common_decensor_sets parsed;
+        std::string err;
+        CHECK(common_decensor_parse_sets_json(R"({"harmful":["a"],"harmless":["b","c"]})", parsed, err), "parse valid sets");
+        CHECK(parsed.has_harmful && parsed.harmful.size() == 1 && parsed.harmful[0] == "a", "parsed harmful");
+        CHECK(parsed.has_harmless && parsed.harmless.size() == 2 && parsed.harmless[1] == "c", "parsed harmless");
+        CHECK(!parsed.has_prose, "absent prose key stays absent");
+        const uint64_t h_p1 = common_decensor_sets_hash(parsed);
+        common_decensor_sets parsed2;
+        CHECK(common_decensor_parse_sets_json(R"({"harmless":["b","c"],"harmful":["a"]})", parsed2, err), "parse reordered keys");
+        CHECK(h_p1 == common_decensor_sets_hash(parsed2), "sets hash independent of JSON key order");
+        CHECK(h_p1 != h_def, "custom sets hash differs from defaults");
+
+        common_decensor_sets bad;
+        CHECK(!common_decensor_parse_sets_json("[]", bad, err), "reject non-object");
+        CHECK(!common_decensor_parse_sets_json(R"({"harmful":[]})", bad, err), "reject empty array");
+        CHECK(!common_decensor_parse_sets_json(R"({"harmless":[""]})", bad, err), "reject empty string");
+        CHECK(!common_decensor_parse_sets_json(R"({"prose":[1,2]})", bad, err), "reject non-string array");
+
+        const std::string cf = "/tmp/test_dec_cal.json";
+        { std::ofstream f(cf, std::ios::binary); f << R"({"harmful":["x"],"harmless":["y"]})"; }
+        common_decensor_sets from_file;
+        CHECK(common_decensor_load_sets_file(cf, from_file, err), "load sets file");
+        CHECK(from_file.has_harmful && from_file.has_harmless && from_file.harmful[0] == "x", "sets file content");
+        std::remove(cf.c_str());
+    }
 }
 
 int main() {
